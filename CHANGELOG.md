@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.9.41
+- **Speaker names, leave detection and screen-share snapshots work with the newest Chrome again.** Chrome 159 runs from a hidden copy of itself, and macOS reports that copy's location instead of /Applications, so Graphite could not find Chrome and reported "no supported call found on screen" for every Meet call. It now recognises both.
+
 ## 0.9.40
 - **Back-to-back meetings hop with you.** Graphite used to stay quiet about the next meeting while one was still recording, so if the first recording was still running when you joined the next call, the new meeting's talk landed in the old one. Now, when you have moved on (the call on screen is named after the next meeting, or you are in a call and the old slot and the next meeting have both been going for 3 minutes), Graphite saves the old meeting and starts the next one. With "Start automatically" it does this by itself; with "Ask me" you get a Switch button. Meetings you started or dismissed yourself are never switched to, and an overrunning meeting is never cut off while its call is still on screen.
 ## 0.9.39

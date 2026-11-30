@@ -110,7 +110,12 @@ impl CallApp {
                     || path.ends_with("/Microsoft Teams.app/Contents/MacOS/Teams")
                     || path.ends_with("/Microsoft Teams (work or school).app/Contents/MacOS/MSTeams")
             }
-            Self::Chrome => path.ends_with("/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            // Newer Chrome runs from a hidden copy of itself (".../com.google.Chrome.code_sign_clone/
+            // .../Google Chrome.app.bundle/..."), so macOS reports that path, not /Applications.
+            Self::Chrome => {
+                path.ends_with("/Google Chrome.app/Contents/MacOS/Google Chrome")
+                    || path.ends_with("/Google Chrome.app.bundle/Contents/MacOS/Google Chrome")
+            }
         }
     }
 }
@@ -484,6 +489,13 @@ mod tests {
             "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
         ));
         assert!(CallApp::Chrome.matches_exe("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+        // Chrome 159 and newer: the running copy lives in a code-sign clone.
+        assert!(CallApp::Chrome.matches_exe(
+            "/private/var/folders/p7/n97_q26535gf6y7lkf15wx340000gn/X/com.google.Chrome.code_sign_clone/code_sign_clone.AKbn2u/Google Chrome.app.bundle/Contents/MacOS/Google Chrome"
+        ));
+        assert!(!CallApp::Chrome.matches_exe(
+            "/private/var/folders/p7/x/X/com.google.Chrome.code_sign_clone/code_sign_clone.AKbn2u/Google Chrome.app.bundle/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
+        ));
         assert!(CallApp::Teams.matches_exe("/Applications/Microsoft Teams.app/Contents/MacOS/Teams"));
         assert_eq!(CallApp::parse("Meet"), Some(CallApp::Chrome));
     }
