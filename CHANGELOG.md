@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.9.40
+- **Back-to-back meetings hop with you.** Graphite used to stay quiet about the next meeting while one was still recording, so if the first recording was still running when you joined the next call, the new meeting's talk landed in the old one. Now, when you have moved on (the call on screen is named after the next meeting, or you are in a call and the old slot and the next meeting have both been going for 3 minutes), Graphite saves the old meeting and starts the next one. With "Start automatically" it does this by itself; with "Ask me" you get a Switch button. Meetings you started or dismissed yourself are never switched to, and an overrunning meeting is never cut off while its call is still on screen.
 ## 0.9.39
 - **Update and restart is in the menu bar.** When a newer Graphite is found, the menu shows "Update and restart (version)". One click installs it if it isn't already and restarts. During a recording the item is greyed out ("ready, after your meeting"), so a meeting is never interrupted.
 

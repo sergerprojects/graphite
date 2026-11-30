@@ -183,9 +183,12 @@ pub fn matching_event(events: &[CalendarEvent], now: DateTime<Utc>) -> Option<&C
 }
 
 pub fn pick_event<'a>(events: &'a [CalendarEvent], now: DateTime<Utc>, call_title: Option<&str>) -> Option<&'a CalendarEvent> {
+    pick_from(events.iter(), now, call_title)
+}
+
+fn pick_from<'a>(events: impl Iterator<Item = &'a CalendarEvent>, now: DateTime<Utc>, call_title: Option<&str>) -> Option<&'a CalendarEvent> {
     let named = |e: &CalendarEvent| call_title.map(|t| e.summary.trim().eq_ignore_ascii_case(t.trim())).unwrap_or(false);
     events
-        .iter()
         .filter(|e| e.video_url.is_some())
         .filter_map(|e| e.bounds().map(|b| (e, b)))
         .filter(|(_, (s, end))| *s - MATCH_SLACK <= now && now <= *end + MATCH_SLACK)
@@ -197,6 +200,47 @@ pub fn pick_event<'a>(events: &'a [CalendarEvent], now: DateTime<Utc>, call_titl
             (!named(e), others == 0, (*s - now).num_seconds().abs() / 120, e.attendees.len())
         })
         .map(|(e, _)| e)
+}
+
+/// Frontend: "B is starting, switch from A?" (payload `{ event, from }`), in Ask-me mode.
+pub const HOP_PROMPT_EVENT: &str = "calendar-meeting-hop";
+/// Without the call on screen naming the next meeting, move on this long after both the old
+/// meeting's slot ended and the new one started.
+const HOP_AFTER: Duration = Duration::minutes(3);
+
+/// Back-to-back meetings: the recording belongs to `current`, but you have moved on. Returns the
+/// meeting to switch to. Two signals, never one alone against a clear "still here":
+/// - the call on screen is named after the next meeting (and not the current one), or
+/// - you are in a call, the current slot has been over for 3 minutes, and the next meeting has
+///   been going for 3 minutes (no call title needed: works for Zoom and Teams too).
+/// A meeting that was started or dismissed already (`excluded`) is never switched to, so a meeting
+/// you recorded by hand is left alone.
+pub fn hop_target<'a>(
+    events: &'a [CalendarEvent],
+    current: &CalendarEvent,
+    excluded: &HashSet<String>,
+    joined: bool,
+    now: DateTime<Utc>,
+    call_title: Option<&str>,
+) -> Option<&'a CalendarEvent> {
+    let named = |e: &CalendarEvent| call_title.map(|t| e.summary.trim().eq_ignore_ascii_case(t.trim())).unwrap_or(false);
+    let next = pick_from(events.iter().filter(|e| e.id != current.id), now, call_title)?;
+    if excluded.contains(&next.id) {
+        return None;
+    }
+    let (cur_start, cur_end) = current.bounds()?;
+    let (next_start, _) = next.bounds()?;
+    // Only a meeting that begins after the current one: never a long earlier one you are also invited to.
+    if next_start <= cur_start {
+        return None;
+    }
+    if named(current) {
+        return None; // the call on screen is still the current meeting
+    }
+    if named(next) {
+        return Some(next);
+    }
+    (joined && now >= cur_end.max(next_start) + HOP_AFTER).then_some(next)
 }
 
 /// Default name for an unmatched call.
@@ -219,6 +263,18 @@ pub fn should_stop_after_call(recording: bool, paused: bool, call_seen: bool, ca
 }
 
 impl AutoRecorder {
+    /// A recording for `event` was just started by a hop: treat it like an auto-start (it ends when
+    /// you leave the call or the slot is over), and never start it a second time.
+    pub fn adopt(&mut self, event: &CalendarEvent, now: DateTime<Utc>) {
+        self.handled.insert(event.id.clone());
+        self.session = Some(AutoSession {
+            title: event.summary.clone(),
+            event_end: event.bounds().map(|(_, e)| e).unwrap_or(now),
+            requested_at: now,
+            confirmed: false,
+        });
+    }
+
     pub fn is_auto_session(&self) -> bool {
         self.session.is_some()
     }
@@ -316,6 +372,9 @@ pub fn start(app: AppHandle<Wry>) {
         let mut debounce = MicDebounce::default();
         let mut recorder = AutoRecorder::default();
         let mut joined_told: HashSet<String> = HashSet::new();
+        // Meetings already offered or switched to by "moving on", and when this recording began.
+        let mut hop_told: HashSet<String> = HashSet::new();
+        let mut rec_started: Option<DateTime<Utc>> = None;
         // A call app was holding the mic at some point during this recording.
         let mut call_seen = false;
         loop {
@@ -339,8 +398,12 @@ pub fn start(app: AppHandle<Wry>) {
 
             if !is_recording {
                 call_seen = false;
-            } else if debounce.is_joined() {
-                call_seen = true;
+                rec_started = None;
+            } else {
+                rec_started.get_or_insert(now);
+                if debounce.is_joined() {
+                    call_seen = true;
+                }
             }
 
             let events = STATE.upcoming.read().await.clone();
@@ -354,6 +417,26 @@ pub fn start(app: AppHandle<Wry>) {
                     crate::meeting_alert::close_for(&app, Some(&ev.id));
                     if joined_told.insert(ev.id.clone()) {
                         let _ = app.emit(MEETING_JOINED_EVENT, serde_json::json!({ "id": &ev.id }));
+                    }
+                }
+            }
+
+            // Back-to-back meetings: you moved on from the one being recorded. Hop with you.
+            if is_recording && current_mode() != RecordMode::Off {
+                if let Some(cur) = recording_event(rec_started).await {
+                    let title = super::call_title();
+                    let target = hop_target(&events, &cur, &excluded, debounce.is_joined(), now, title.as_deref()).cloned();
+                    if let Some(next) = target {
+                        if hop_told.insert(next.id.clone()) {
+                            if current_mode() == RecordMode::Auto {
+                                perform_hop(&app, &next).await;
+                                recorder.adopt(&next, Utc::now());
+                                continue;
+                            }
+                            log::info!("Calendar: offering to move on from {} to {}", cur.summary, next.summary);
+                            let _ = app.emit(HOP_PROMPT_EVENT, serde_json::json!({ "event": &next, "from": &cur.summary }));
+                            notify(&app, format!("{} is starting. Switch notes from {}? Open Graphite", next.summary, cur.summary)).await;
+                        }
                     }
                 }
             }
@@ -383,6 +466,51 @@ pub fn start(app: AppHandle<Wry>) {
             }
         }
     });
+}
+
+/// Save the recording that is running, wait until it is saved, then start `event`. The save has to
+/// finish first: it is what takes the old meeting's calendar link, so starting sooner would hand the
+/// old recording the new meeting's name.
+pub(crate) async fn perform_hop(app: &AppHandle<Wry>, event: &CalendarEvent) {
+    log::info!("Calendar: moving on to {} ({})", event.summary, event.id);
+    STATE.excluded.lock().await.insert(event.id.clone());
+    if crate::audio::recording_commands::is_recording().await {
+        if let Err(e) = crate::tray::stop_recording_and_save(app).await {
+            log::error!("Calendar: hop could not stop the old recording: {}", e);
+            return;
+        }
+    }
+    // Recorder stopped, then the page's save takes the old meeting's calendar link.
+    for _ in 0..120 {
+        let stopped = !crate::audio::recording_commands::is_recording().await;
+        let saved = STATE.pending.lock().await.is_none() && STATE.attach_running.lock().await.is_none();
+        if stopped && saved {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let payload = serde_json::json!({ "event": event, "title": &event.summary });
+    if let Err(e) = app.emit(RECORD_REQUEST_EVENT, payload) {
+        log::warn!("Calendar: failed to emit {}: {}", RECORD_REQUEST_EVENT, e);
+    }
+    notify(app, format!("Moved on to {} (click the menu bar icon to stop)", event.summary)).await;
+}
+
+/// The "Switch" button of the hop prompt (Ask-me mode).
+#[tauri::command]
+pub async fn calendar_hop(app: AppHandle<Wry>, event: CalendarEvent) {
+    perform_hop(&app, &event).await;
+}
+
+/// The meeting the recording in progress belongs to, when it was started for one. A link made
+/// before this recording began (an old prompt that was never saved) is not trusted.
+async fn recording_event(rec_started: Option<DateTime<Utc>>) -> Option<CalendarEvent> {
+    if let Some(e) = STATE.attach_running.lock().await.clone() {
+        return Some(e);
+    }
+    let (event, clicked) = STATE.pending.lock().await.clone()?;
+    let started = rec_started?;
+    ((started - clicked).num_seconds().abs() <= 5 * 60).then_some(event)
 }
 
 async fn perform(app: &AppHandle<Wry>, action: Action) {
@@ -666,5 +794,91 @@ mod concurrent_pick_tests {
         let group = ev("group", 60, &[("me", true), ("a", false), ("b", false), ("c", false)]);
         let events = vec![solo, group, one_on_one];
         assert_eq!(matching_event(&events, now).unwrap().id, "one-on-one");
+    }
+}
+
+#[cfg(test)]
+mod hop_tests {
+    use super::*;
+
+    fn ev(id: &str, start: &str, end: &str) -> CalendarEvent {
+        CalendarEvent {
+            id: id.to_string(),
+            summary: format!("Meeting {id}"),
+            start: start.to_string(),
+            end: end.to_string(),
+            attendees: vec![],
+            organizer: None,
+            html_link: None,
+            location: None,
+            description: None,
+            video_url: Some("https://meet.google.com/x".to_string()),
+        }
+    }
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    fn day() -> (Vec<CalendarEvent>, HashSet<String>) {
+        let events = vec![
+            ev("a", "2026-11-30T15:00:00Z", "2026-11-30T15:30:00Z"),
+            ev("b", "2026-11-30T15:30:00Z", "2026-11-30T16:00:00Z"),
+        ];
+        (events, ["a".to_string()].into_iter().collect())
+    }
+
+    #[test]
+    fn the_call_on_screen_naming_the_next_meeting_moves_on_at_once() {
+        let (events, excluded) = day();
+        let now = at("2026-11-30T15:31:00Z");
+        let hop = hop_target(&events, &events[0], &excluded, true, now, Some("Meeting b"));
+        assert_eq!(hop.map(|e| e.id.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn still_in_the_old_call_never_moves_on() {
+        let (events, excluded) = day();
+        // The slot ran over; the screen still says the old meeting.
+        let now = at("2026-11-30T15:50:00Z");
+        assert!(hop_target(&events, &events[0], &excluded, true, now, Some("Meeting a")).is_none());
+    }
+
+    #[test]
+    fn without_a_title_it_waits_three_minutes_past_both() {
+        let (events, excluded) = day();
+        assert!(hop_target(&events, &events[0], &excluded, true, at("2026-11-30T15:32:59Z"), None).is_none());
+        assert_eq!(hop_target(&events, &events[0], &excluded, true, at("2026-11-30T15:33:00Z"), None).map(|e| e.id.as_str()), Some("b"));
+        // Not in a call at all: leave the recording alone.
+        assert!(hop_target(&events, &events[0], &excluded, false, at("2026-11-30T15:40:00Z"), None).is_none());
+    }
+
+    #[test]
+    fn a_meeting_already_started_or_dismissed_is_left_alone() {
+        let (events, mut excluded) = day();
+        excluded.insert("b".to_string());
+        assert!(hop_target(&events, &events[0], &excluded, true, at("2026-11-30T15:40:00Z"), Some("Meeting b")).is_none());
+    }
+
+    #[test]
+    fn only_a_later_meeting_counts() {
+        // The recording is of the later one; the all-morning one that began earlier is never "next".
+        let events = vec![ev("long", "2026-11-30T14:00:00Z", "2026-11-30T17:00:00Z"), ev("a", "2026-11-30T15:00:00Z", "2026-11-30T15:30:00Z")];
+        let excluded: HashSet<String> = ["a".to_string()].into_iter().collect();
+        assert!(hop_target(&events, &events[1], &excluded, true, at("2026-11-30T15:40:00Z"), Some("Meeting long")).is_none());
+    }
+
+    #[test]
+    fn a_hopped_recording_is_not_started_twice_and_ends_with_its_slot() {
+        let (events, _) = day();
+        let mut r = AutoRecorder::default();
+        r.adopt(&events[1], at("2026-11-30T15:31:00Z"));
+        assert!(r.is_auto_session());
+        let excluded = HashSet::new();
+        let tick = |r: &mut AutoRecorder, now: &str, rec: bool| {
+            r.tick(&TickInput { now: at(now), mode: RecordMode::Auto, joined: true, transition: None, mic_active_for: Some(Duration::seconds(300)), is_recording: rec, events: &events, excluded: &excluded })
+        };
+        assert!(tick(&mut r, "2026-11-30T15:31:05Z", true).is_empty());
+        assert!(tick(&mut r, "2026-11-30T15:45:00Z", true).is_empty());
+        assert_eq!(tick(&mut r, "2026-11-30T16:10:00Z", true), vec![Action::AutoStop { title: "Meeting b".into() }]);
     }
 }

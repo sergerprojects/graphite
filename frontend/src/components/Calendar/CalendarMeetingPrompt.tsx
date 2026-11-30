@@ -7,11 +7,13 @@ import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import {
   CALENDAR_ADHOC_CALL_EVENT,
+  CALENDAR_HOP_EVENT,
   CALENDAR_MEETING_STARTING_EVENT,
   CALENDAR_RECORD_REQUEST_EVENT,
   CalendarEvent,
   dismissCalendarEvent,
   formatEventTime,
+  hopToMeeting,
   startRecordingForEvent,
   startRecordingWithTitle,
 } from '@/lib/calendar';
@@ -43,8 +45,21 @@ export function CalendarMeetingPrompt() {
     shownRef.current.clear();
     toast.dismiss('calendar-adhoc-call');
   };
+  // A start request that arrives while the previous recording is still winding down (moving on to
+  // the next meeting) waits here and starts the moment that recording is over.
+  const queuedRef = useRef<{ event: CalendarEvent | null; title: string; at: number } | null>(null);
   useEffect(() => {
-    if (isRecording) clearStartPrompts();
+    if (isRecording) {
+      clearStartPrompts();
+      return;
+    }
+    const q = queuedRef.current;
+    queuedRef.current = null;
+    if (q && Date.now() - q.at < 90_000) {
+      if (q.event) startRecordingForEvent(q.event, pathnameRef.current, () => router.push('/'));
+      else startRecordingWithTitle(q.title, pathnameRef.current, () => router.push('/'));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isRecording]);
 
   useEffect(() => {
@@ -79,6 +94,28 @@ export function CalendarMeetingPrompt() {
         });
       });
 
+      const unlistenHop = await listen<{ event: CalendarEvent; from: string }>(CALENDAR_HOP_EVENT, ({ payload }) => {
+        const event = payload?.event;
+        if (!event) return;
+        toast(`${event.summary} is starting`, {
+          id: `calendar-hop-${event.id}`,
+          description: `Switch your notes from ${payload.from}? ${payload.from} is saved first.`,
+          duration: 10 * 60 * 1000,
+          action: {
+            label: 'Switch',
+            onClick: () => {
+              hopToMeeting(event).catch((e) => toast.error('Could not switch', { description: String(e) }));
+            },
+          },
+          cancel: {
+            label: 'Stay',
+            onClick: () => {
+              dismissCalendarEvent(event.id);
+            },
+          },
+        });
+      });
+
       const unlistenAdhoc = await listen<{ title: string }>(CALENDAR_ADHOC_CALL_EVENT, ({ payload }) => {
         const title = payload?.title;
         if (!title || isRecordingRef.current) return;
@@ -97,7 +134,11 @@ export function CalendarMeetingPrompt() {
       const unlistenRequest = await listen<{ event: CalendarEvent | null; title: string }>(
         CALENDAR_RECORD_REQUEST_EVENT,
         ({ payload }) => {
-          if (!payload || isRecordingRef.current) return;
+          if (!payload) return;
+          if (isRecordingRef.current) {
+            queuedRef.current = { event: payload.event, title: payload.title, at: Date.now() };
+            return;
+          }
           if (payload.event) {
             toast.dismiss(`calendar-${payload.event.id}`);
             startRecordingForEvent(payload.event, pathnameRef.current, goHome);
@@ -115,7 +156,7 @@ export function CalendarMeetingPrompt() {
         toast.dismiss('calendar-adhoc-call');
       });
 
-      const fns = [unlistenStarting, unlistenAdhoc, unlistenRequest, unlistenJoined];
+      const fns = [unlistenStarting, unlistenHop, unlistenAdhoc, unlistenRequest, unlistenJoined];
       if (cancelled) fns.forEach(fn => fn());
       else unlisten = () => fns.forEach(fn => fn());
     })();

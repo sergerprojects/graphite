@@ -31,6 +31,12 @@ export interface CalendarStatus {
 export const CALENDAR_MEETING_STARTING_EVENT = 'calendar-meeting-starting';
 /** Rust (tray click / auto-record) asks to start a recording. */
 export const CALENDAR_RECORD_REQUEST_EVENT = 'calendar-record-request';
+/** Rust: you moved on to the next meeting while one is recording ("Switch notes to B?"). */
+export const CALENDAR_HOP_EVENT = 'calendar-meeting-hop';
+/** Save the recording in progress, then start notes for this meeting. */
+export async function hopToMeeting(event: CalendarEvent): Promise<void> {
+  await invoke('calendar_hop', { event });
+}
 /** Rust detected an unmatched call (mic in use) — ask "Record this call?". */
 export const CALENDAR_ADHOC_CALL_EVENT = 'calendar-adhoc-call';
 

@@ -963,6 +963,7 @@ pub fn run() {
             capture::edit::relabel_speaker,
             calendar::autorecord::set_ignored_apps,
             calendar::autorecord::set_calendar_record_mode,
+            calendar::autorecord::calendar_hop,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
