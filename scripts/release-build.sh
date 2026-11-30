@@ -20,6 +20,16 @@ rm -rf "$APP"   # never package a stale bundle from an earlier build
 (cd frontend && npx pnpm@10 run tauri:build -- --bundles app) || echo "(updater key error at the end is expected)"
 [ -d "$APP" ] || { echo "BUILD FAILED: no app bundle was produced"; exit 1; }
 WANT=$(grep -m1 '"version"' frontend/package.json | sed 's/[^0-9.]//g')
+# Write this version and today's date onto the install page (docs/index.html).
+python3 - "$WANT" "$(date '+%b %-d, %Y')" <<'PY'
+import re, sys
+v, d = sys.argv[1], sys.argv[2]
+p = "docs/index.html"
+s = open(p).read()
+s = re.sub(r'(<strong id="ver">)[^<]*(</strong>)', r'\g<1>' + v + r'\g<2>', s, count=1)
+s = re.sub(r'(<span id="ver-date">)[^<]*(</span>)', r'\g<1>(' + d + r')\g<2>', s, count=1)
+open(p, "w").write(s)
+PY
 GOT=$(defaults read "$PWD/$APP/Contents/Info.plist" CFBundleShortVersionString)
 [ "$WANT" = "$GOT" ] || { echo "BUILD FAILED: bundle is $GOT, expected $WANT"; exit 1; }
 for f in "$APP"/Contents/MacOS/*; do

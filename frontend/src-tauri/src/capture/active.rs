@@ -125,9 +125,17 @@ pub fn without_tile_strip(stage: [f64; 4], tiles: &[Tile]) -> [f64; 4] {
     };
     let in_bottom: Vec<&Tile> = tiles.iter().filter(|t| t.rect[1] >= bottom_from - 4.0 && t.rect[1] < bottom_edge).collect();
     let in_right: Vec<&Tile> = tiles.iter().filter(|t| t.rect[0] >= right_from - 4.0 && t.rect[0] < right_edge).collect();
+    // A big call in a wide window puts the people in a grid down the right side: several columns
+    // AND three or more rows reaching up the stage. Every row of that grid is "a row of three",
+    // so without this check the bottom of the slide would be cut off at the grid's lowest rows.
+    let mut tops: Vec<f64> = in_right.iter().map(|t| t.rect[1]).collect();
+    tops.sort_by(|a, b| a.total_cmp(b));
+    tops.dedup_by(|a, b| (*a - *b).abs() <= 6.0);
+    let grid_at_right = tops.len() >= 3 && tops.iter().any(|y| *y < bottom_from - 4.0);
     // A row of three or more wins: in a two-row strip the far-right tiles share a left edge but
     // are not a column. Otherwise two tiles down the right side (a 1:1 or a small call) are one.
-    if let Some(y) = lined_up(in_bottom.iter().map(|t| t.rect[1]).collect(), 3) {
+    let row_y = if grid_at_right { None } else { lined_up(in_bottom.iter().map(|t| t.rect[1]).collect(), 3) };
+    if let Some(y) = row_y {
         out[3] = (y - 2.0 - stage[1]).max(0.0);
     } else if let Some(x) = lined_up(in_right.iter().map(|t| t.rect[0]).collect(), 2) {
         out[2] = (x - 2.0 - stage[0]).max(0.0);
@@ -476,6 +484,30 @@ mod tests {
         assert_eq!(without_tile_strip(stage, &column), [0.0, 0.0, 1398.0, 1000.0]);
         // no strip: unchanged
         assert_eq!(without_tile_strip(stage, &[tile(300.0, 100.0), tile(600.0, 100.0)]), stage);
+    }
+
+    #[test]
+    fn a_multi_column_grid_down_the_right_is_cut_by_width_not_height() {
+        // A 30-person call in a wide window (rectangles from a live call): four columns of tiles
+        // down the right, seven rows. Every row is "three or more", but it is a grid, not a strip.
+        let cols = [629.0, 788.0, 947.0, 1106.0];
+        let rows = [-1251.0, -1117.0, -983.0, -849.0, -715.0, -581.0, -447.0];
+        let tiles: Vec<Tile> = rows
+            .iter()
+            .flat_map(|y| cols.iter().map(move |x| Tile { name: "x".into(), classes: HashSet::new(), area: 0.0, rect: [*x, *y, 147.0, 122.0] }))
+            .collect();
+        let stage = [-1113.0, -1251.0, 2365.0, 1059.0];
+        let r = without_tile_strip(stage, &tiles);
+        assert_eq!(r, [-1113.0, -1251.0, 1740.0, 1059.0], "only the grid is cut off; the whole slide height stays");
+        // The same call in a narrower window: tiles move to two rows along the bottom.
+        let narrow = [-1113.0, -1251.0, 1440.0, 1059.0];
+        let strip: Vec<Tile> = [-452.0, -316.0]
+            .iter()
+            .flat_map(|y| (0..7).map(move |i| Tile { name: "x".into(), classes: HashSet::new(), area: 0.0, rect: [-1113.0 + 162.0 * i as f64, *y, 149.0, 124.0] }))
+            .collect();
+        let r = without_tile_strip(narrow, &strip);
+        assert_eq!(r[2], 1440.0, "full width kept");
+        assert_eq!(r[3], -454.0 + 1251.0, "cut above the first row");
     }
 
     #[test]

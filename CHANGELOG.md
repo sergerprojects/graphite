@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.9.42
+- **Screen-share pictures keep the whole slide in a big call.** When your Chrome window was wide, Meet puts the people in a grid of several columns down the right, and Graphite took each row of that grid for a strip along the bottom, so it cut the bottom third off every slide. It now tells a grid from a strip: a grid only costs the width it takes, a strip only the height.
+- **The install page shows the current version.** It reads the latest release from GitHub and falls back to the version written in when each release is built.
 ## 0.9.41
 - **Speaker names, leave detection and screen-share snapshots work with the newest Chrome again.** Chrome 159 runs from a hidden copy of itself, and macOS reports that copy's location instead of /Applications, so Graphite could not find Chrome and reported "no supported call found on screen" for every Meet call. It now recognises both.
 
