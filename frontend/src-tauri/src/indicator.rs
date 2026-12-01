@@ -49,7 +49,7 @@ pub async fn indicator_open(app: AppHandle<Wry>) {
 
 #[tauri::command]
 pub async fn indicator_stop(app: AppHandle<Wry>) -> Result<(), String> {
-    crate::tray::stop_recording_and_save(&app).await
+    crate::tray::stop_recording_and_save(&app, crate::capture::trace::StopTrigger::Indicator).await
 }
 
 #[tauri::command]

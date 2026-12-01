@@ -1,10 +1,11 @@
 //! Stop a recording after a stretch with no speech.
 //!
-//! "No speech" = no new transcript line for N minutes (the call ended, everyone
-//! left, or the mic and the call audio both went quiet). Applies to every
+//! "No speech" = no detected speech or new transcript line for N minutes
+//! (the call ended, everyone left, or the mic and call audio went quiet). Applies to every
 //! recording, manual or automatic, and never while paused. N defaults to 10
 //! minutes; 0 turns it off. Stopping saves the recording like a normal stop.
 
+use crate::capture::{leave, trace::StopTrigger};
 use chrono::Utc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use tauri::{AppHandle, Wry};
@@ -19,7 +20,7 @@ static LAST_SPEECH_MS: AtomicI64 = AtomicI64::new(0);
 static LIMIT_MINUTES: AtomicI64 = AtomicI64::new(DEFAULT_MINUTES);
 static CANCEL: once_cell::sync::Lazy<CancellationToken> = once_cell::sync::Lazy::new(CancellationToken::new);
 
-/// Called for every transcript line the app produces.
+/// Called when the live audio pipeline detects speech or produces a transcript line.
 pub fn note_speech() {
     LAST_SPEECH_MS.store(Utc::now().timestamp_millis(), Ordering::Relaxed);
 }
@@ -103,23 +104,26 @@ pub fn start(app: AppHandle<Wry>) {
             let paused = crate::audio::recording_commands::is_recording_paused().await;
             let silent_secs = (now_ms - LAST_SPEECH_MS.load(Ordering::Relaxed)) / 1000;
             let limit = LIMIT_MINUTES.load(Ordering::Relaxed);
-            // Why to stop, if at all. A sleep or a finished calendar slot always
-            // counts; the silence limit only when the user left it on.
-            let reason: Option<String> = if woke && !paused {
-                Some("the Mac went to sleep".to_string())
+            // A live call is stronger evidence than the calendar or a missing transcript.
+            let live = leave::has_live_call()
+                || super::mic_activity::sample() == Some(super::mic_activity::MicSample::OtherProcesses(true));
+            let reason = if woke && !paused {
+                Some((StopTrigger::Sleep, "the Mac went to sleep".to_string()))
+            } else if live {
+                None
             } else if should_stop(recording, paused, silent_secs, limit) {
-                Some(format!("no speech for {} min", limit))
+                Some((StopTrigger::Silence, format!("no speech for {} min", limit)))
             } else if limit > 0 {
                 let end = super::calendar_current_event().await.and_then(|e| e.bounds()).map(|(_, end)| end.timestamp_millis());
                 end.filter(|end| should_stop_after_event(recording, paused, now_ms, *end, silent_secs))
-                    .map(|_| "the meeting is over".to_string())
+                    .map(|_| (StopTrigger::CalendarQuiet, "the calendar slot ended and the call went quiet".to_string()))
             } else {
                 None
             };
-            if let Some(reason) = reason {
+            if let Some((trigger, reason)) = reason {
                 stop_sent = true;
                 log::info!("Auto-stop: {}, stopping recording", reason);
-                match crate::tray::stop_recording_and_save(&app).await {
+                match crate::tray::stop_recording_and_save(&app, trigger).await {
                     Ok(()) => super::poller::notify(&app, format!("Stopped transcribing: {}", reason)).await,
                     Err(e) => log::error!("Auto-stop failed: {}", e),
                 }

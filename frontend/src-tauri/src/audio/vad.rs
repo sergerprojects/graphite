@@ -164,6 +164,10 @@ impl ContinuousVadProcessor {
         Ok(resampled)
     }
 
+    pub(super) fn speech_active(&self) -> bool {
+        self.in_speech
+    }
+
     /// Flush any remaining audio and return final speech segments
     pub fn flush(&mut self) -> Result<Vec<SpeechSegment>> {
         debug!("VAD flush: in_speech={}, current_speech_len={}, buffer_len={}, speech_segments_queued={}",
@@ -661,12 +665,13 @@ mod tests {
 
         let mut processor =
             ContinuousVadProcessor::new(16000, 2000).expect("Failed to create processor");
+        assert!(!processor.speech_active());
         processor
             .process_audio(&audio)
             .expect("process_audio failed");
 
         assert!(
-            processor.in_speech,
+            processor.speech_active(),
             "expected to still be mid-speech at the end of the buffer; the invariant \
              below would not be exercised otherwise"
         );

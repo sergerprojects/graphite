@@ -24,8 +24,6 @@ pub struct Span {
 
 /// A sample only vouches for this long after it was taken.
 const SAMPLE_REACH: f64 = 1.0;
-/// Two spans of one name closer than this are one span.
-const MERGE_GAP: f64 = 1.2;
 
 /// Samples (in time order) to spans. Each sample covers up to the next sample, at
 /// most `SAMPLE_REACH` seconds, so a gap in sampling never invents speech.
@@ -36,7 +34,7 @@ pub fn collapse(samples: &[Sample]) -> Vec<Span> {
         let end = next_t.min(s.t + SAMPLE_REACH).max(s.t);
         for name in &s.speaking {
             match spans.iter_mut().rev().find(|sp| &sp.name == name) {
-                Some(sp) if s.t - sp.end <= MERGE_GAP => sp.end = sp.end.max(end),
+                Some(sp) if s.t <= sp.end => sp.end = sp.end.max(end),
                 _ => spans.push(Span { start: s.t, end, name: name.clone() }),
             }
         }
@@ -118,7 +116,7 @@ pub fn assign(lines: &[Line], spans: &[Span], skip: &[String]) -> Vec<(String, S
         .iter()
         .filter(|l| is_placeholder(&l.speaker))
         .filter_map(|l| {
-            let name = name_for(spans, l.start, l.end, 0.5)?;
+            let name = name_for(spans, l.start, l.end, 0.65)?;
             (!skip.iter().any(|s| s.eq_ignore_ascii_case(&name))).then(|| (l.id.clone(), name))
         })
         .collect()
@@ -129,18 +127,23 @@ pub fn assign(lines: &[Line], spans: &[Span], skip: &[String]) -> Vec<(String, S
 /// voice (and fill the "who is who" picker) from the lines we could match.
 pub fn voice_names(lines: &[Line], named: &[(String, String)], min_agree: f64) -> HashMap<String, String> {
     let by_id: HashMap<&str, &str> = named.iter().map(|(i, n)| (i.as_str(), n.as_str())).collect();
-    let mut per_label: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+    let mut per_label: HashMap<&str, (usize, HashMap<&str, usize>)> = HashMap::new();
     for l in lines.iter().filter(|l| l.speaker.starts_with("Speaker ")) {
+        let (line_count, counts) = per_label.entry(l.speaker.as_str()).or_default();
+        *line_count += 1;
         if let Some(name) = by_id.get(l.id.as_str()) {
-            *per_label.entry(l.speaker.as_str()).or_default().entry(name).or_default() += 1;
+            *counts.entry(name).or_default() += 1;
         }
     }
     per_label
         .into_iter()
-        .filter_map(|(label, counts)| {
-            let total: usize = counts.values().sum();
-            let (name, n) = counts.into_iter().max_by_key(|(_, n)| *n)?;
-            (total >= 2 && n as f64 / total as f64 >= min_agree).then(|| (label.to_string(), name.to_string()))
+        .filter_map(|(label, (line_count, counts))| {
+            // A conflicting confirmed line is evidence this voice label mixed speakers.
+            if counts.len() != 1 {
+                return None;
+            }
+            let (name, n) = counts.into_iter().next()?;
+            (n >= 2 && n as f64 / line_count as f64 >= min_agree).then(|| (label.to_string(), name.to_string()))
         })
         .collect()
 }
@@ -172,9 +175,10 @@ mod tests {
     }
 
     #[test]
-    fn short_pauses_merge() {
-        let spans = collapse(&[samp(0.0, &["Priya"]), samp(0.5, &[]), samp(1.0, &["Priya"]), samp(1.5, &["Priya"])]);
-        assert_eq!(spans.len(), 1);
+    fn a_short_turn_between_spans_is_not_attributed_to_the_first_speaker() {
+        let spans = collapse(&[samp(0.0, &["Priya"]), samp(0.5, &["Sam"]), samp(1.0, &["Priya"]), samp(1.5, &["Priya"])]);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(name_for(&spans, 0.5, 1.0, 0.65).as_deref(), Some("Sam"));
     }
 
     #[test]

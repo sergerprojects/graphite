@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.43
+- Live notes stay visible while you use chat or the transcript. Open the transcript from the recording dock, close chat without losing your place, or use **Join meeting** below the title when the calendar event has a call link.
+- Google Meet auto-stop now checks for an end screen in the meeting Graphite was watching. A missing Chrome recording indicator or a calendar slot ending is no longer enough to stop a call.
+- Graphite matches speaker names to the time the words were spoken, keeps your own name off remote speech, and combines calendar aliases when they identify one person.
+- The recorder keeps the final partial audio window, and Whisper keeps spoken lines that contain words such as “laughter” or “applause.”
+- Stop reasons are saved in the local capture log without meeting content.
+
 ## 0.9.42
 - **Screen-share pictures keep the whole slide in a big call.** When your Chrome window was wide, Meet puts the people in a grid of several columns down the right, and Graphite took each row of that grid for a strip along the bottom, so it cut the bottom third off every slide. It now tells a grid from a strip: a grid only costs the width it takes, a strip only the height.
 - **The install page shows the current version.** It reads the latest release from GitHub and falls back to the version written in when each release is built.

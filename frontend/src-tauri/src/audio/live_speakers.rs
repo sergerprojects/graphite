@@ -54,8 +54,7 @@ fn python() -> Option<PathBuf> {
 pub async fn start() {
     stop().await;
     // Calendar knows how many people are on the call. A 1:1 has one remote voice, so
-    // there is nothing to tell apart (the UI shows the other person's name); a group
-    // call can never have more remote voices than other attendees.
+    // there is nothing to tell apart (the UI shows the other person's name).
     let others = crate::calendar::current_other_count().await;
     if others == Some(1) {
         log::info!("Live speakers: off (1:1, one remote voice)");
@@ -75,7 +74,6 @@ pub async fn start() {
         .envs(crate::platform::base_env())
         // Saved voices are only used (and only saved) when the person switched that on.
         .env("GRAPHITE_VOICE_PROFILES", if crate::beta::remember_voices() { dirs::home_dir().unwrap_or_default().join(".graphite/voices.json") } else { std::path::PathBuf::from("/nonexistent") })
-        .env("GRAPHITE_MAX_SPEAKERS", others.filter(|n| *n >= 2).map(|n| n.to_string()).unwrap_or_default())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -117,8 +115,8 @@ pub async fn stop() {
     }
 }
 
-/// "Speaker N" for this stretch of call audio, or None when unsure / off.
-pub async fn label(samples: &[f32], sample_rate: u32) -> Option<String> {
+/// "Speaker N" and its optional remembered name for this stretch of call audio.
+pub async fn label(samples: &[f32], sample_rate: u32, start: f64) -> Option<(String, Option<String>)> {
     if !enabled() || samples.len() < MIN_SAMPLES * sample_rate as usize / 16_000 {
         return None;
     }
@@ -143,15 +141,12 @@ pub async fn label(samples: &[f32], sample_rate: u32) -> Option<String> {
             let n = r.speaker?;
             let label = format!("Speaker {}", n + 1);
             if let Some(emb) = r.emb {
-                if let Some(t1) = crate::capture::clock::stream_now() {
-                    let dur = samples.len() as f64 / sample_rate as f64;
-                    if let Some(j) = JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                        j.entries.push(crate::capture::voices::Entry { t0: (t1 - dur).max(0.0), t1, label: label.clone(), emb });
-                    }
+                if let Some(j) = JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    let end = start + samples.len() as f64 / sample_rate as f64;
+                    j.entries.push(crate::capture::voices::Entry { t0: start, t1: end, label: label.clone(), emb });
                 }
             }
-            // A voice the helper already knows from earlier meetings comes back by name.
-            Some(r.name.unwrap_or(label))
+            Some((label, r.name))
         }
         _ => {
             // Helper died or stalled: stop using it for this recording.

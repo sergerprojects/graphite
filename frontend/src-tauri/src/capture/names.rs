@@ -4,11 +4,11 @@
 //! only say "Others" or "Speaker N".
 
 use super::ax::{self, CallApp, Limits};
-use super::speakers::{assign, collapse, is_placeholder, self_names, voice_names, Line, Sample, Span};
+use super::speakers::{assign, collapse, is_placeholder, name_for, self_names, voice_names, Line, Sample, Span};
 use super::{active, clock, meet, perms, voices};
 use sqlx::{Row, SqlitePool};
 use std::path::{Path, PathBuf};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Wry};
@@ -24,25 +24,20 @@ pub const FILE: &str = "active_speakers.json";
 // one name in the call app gets that name straight away.
 // ---------------------------------------------------------------------------
 
-const FRESH: Duration = Duration::from_millis(2500);
+const HISTORY_SECONDS: f64 = 90.0;
 const MIN_OBS: u32 = 2;
-const MIN_SHARE: f64 = 0.7;
+const MIN_SHARE: f64 = 0.8;
+const LINE_COVERAGE: f64 = 0.65;
 
 #[derive(Default)]
 struct Live {
-    at: Option<Instant>,
-    speaking: Vec<String>,
-    /// Who was marked speaking over the last half minute: (when, names).
-    history: Vec<(Instant, Vec<String>)>,
+    history: VecDeque<Sample>,
     per_voice: HashMap<String, HashMap<String, u32>>,
-    /// Times a name was lit while your own microphone was the one talking.
-    mine: HashMap<String, u32>,
-    /// Times a name was lit while a remote voice was talking.
-    remote: HashMap<String, u32>,
     /// Everyone the call app lists, as it last said.
     roster: Vec<String>,
-    /// Voices whose name has already been announced to the screen.
-    announced: std::collections::HashSet<String>,
+    self_labels: HashSet<String>,
+    attendees: Vec<crate::calendar::CalendarAttendee>,
+    announced: HashMap<String, String>,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
@@ -57,100 +52,117 @@ pub fn live_roster() -> Vec<String> {
     with_live(|l| l.roster.clone())
 }
 
-fn live_reset() {
+pub(super) fn live_reset() {
     *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live::default());
 }
 
-fn live_publish(speaking: &[String]) {
-    with_live(|l| {
-        let now = Instant::now();
-        l.at = Some(now);
-        l.speaking = speaking.to_vec();
-        l.history.push((now, speaking.to_vec()));
-        l.history.retain(|(t, _)| now.duration_since(*t) <= Duration::from_secs(30));
-    });
+fn identity_key(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-fn fresh_speaking(l: &Live) -> Vec<String> {
-    match l.at {
-        Some(t) if t.elapsed() <= FRESH => l.speaking.clone(),
-        _ => Vec::new(),
+fn matches_attendee(label: &str, attendee: &crate::calendar::CalendarAttendee) -> bool {
+    if label.contains('@') {
+        return label.eq_ignore_ascii_case(&attendee.email);
+    }
+    let key = identity_key(label);
+    !key.is_empty() && (key == identity_key(&attendee.name)
+        || attendee.email.split_once('@').is_some_and(|(handle, _)| key == identity_key(handle)))
+}
+
+/// Match only unique calendar aliases. Explicit self markers and the calendar owner cannot
+/// supply a remote name, even before the mic has produced a single line.
+fn remote_name(live: &Live, label: &str) -> Option<String> {
+    let label = label.trim();
+    if label.is_empty() || label.eq_ignore_ascii_case("You")
+        || label.to_ascii_lowercase().ends_with(" (me)")
+        || label.to_ascii_lowercase().ends_with(" (you)")
+        || live.self_labels.contains(&identity_key(label))
+    {
+        return None;
+    }
+    let mut matches = live.attendees.iter().filter(|a| matches_attendee(label, a));
+    match matches.next() {
+        Some(a) if a.is_self || matches.next().is_some() => None,
+        Some(a) if !a.name.trim().is_empty() => Some(a.name.trim().to_string()),
+        _ => Some(label.to_string()),
     }
 }
 
-fn is_me(l: &Live, name: &str) -> bool {
-    let mine = l.mine.get(name).copied().unwrap_or(0);
-    mine >= MIN_OBS && mine >= l.remote.get(name).copied().unwrap_or(0)
+pub fn is_calendar_one_on_one() -> bool {
+    with_live(|l| l.attendees.iter().any(|a| a.is_self)
+        && l.attendees.iter().filter(|a| !a.is_self).count() == 1)
 }
 
-/// Your microphone just produced a line: whoever the call app shows speaking right now is you.
-pub fn live_note_mine() {
+fn live_publish(t: f64, speaking: &[String], self_labels: &[String]) -> Vec<String> {
     with_live(|l| {
-        for n in fresh_speaking(l) {
-            *l.mine.entry(n).or_default() += 1;
-        }
-    });
-}
-
-/// Name for a stretch of call audio that has no voice label ("Others"): the one person the
-/// call app marked as speaking for nearly all of the last `secs` seconds. None when two
-/// people alternated, nobody was marked, or the marked person is you.
-pub fn live_name_for_chunk(secs: f64) -> Option<String> {
-    with_live(|l| {
-        let now = Instant::now();
-        let window = Duration::from_secs_f64(secs.clamp(1.0, 25.0) + 1.0);
-        let mut counts: HashMap<&str, u32> = HashMap::new();
-        let mut marked = 0u32;
-        for (t, who) in l.history.iter().filter(|(t, _)| now.duration_since(*t) <= window) {
-            let _ = t;
-            let others: Vec<&String> = who.iter().filter(|n| !is_me(l, n)).collect();
-            if others.len() == 1 {
-                *counts.entry(others[0].as_str()).or_default() += 1;
-                marked += 1;
-            } else if !who.is_empty() {
-                marked += 1; // several marked at once: ambiguous
+        l.self_labels.extend(self_labels.iter().map(|name| identity_key(name)));
+        let mut names: Vec<String> = speaking.iter().filter_map(|name| {
+            if l.self_labels.contains(&identity_key(name)) || l.attendees.iter().any(|a| a.is_self && matches_attendee(name, a)) {
+                Some("You".to_string())
+            } else {
+                remote_name(l, name)
             }
+        }).collect();
+        names.sort();
+        names.dedup();
+        l.history.push_back(Sample { t, speaking: names.clone() });
+        while l.history.front().is_some_and(|sample| t - sample.t > HISTORY_SECONDS) {
+            l.history.pop_front();
         }
-        let (name, n) = counts.into_iter().max_by_key(|(_, n)| *n)?;
-        (marked >= 3 && n as f64 / marked as f64 >= 0.8).then(|| name.to_string())
+        names
     })
 }
 
-/// Tell the screen that voice "Speaker 2" is `name`, once, so lines already on screen are
-/// renamed too (the live "who is who" picker fills itself in).
-pub fn announce_voice_name<R: tauri::Runtime>(app: &AppHandle<R>, voice: &str, name: &str) {
-    let first = with_live(|l| l.announced.insert(format!("{voice}\u{1}{name}")));
-    if first {
+/// The active-speaker observations for the *audio's* time range. A transcription
+/// backlog or a slow voice embedding must not use whoever speaks when the worker runs.
+pub fn live_name_for_chunk(start: f64, end: f64) -> Option<String> {
+    with_live(|l| {
+        let samples: Vec<Sample> = l.history.iter()
+            .filter(|sample| start - 1.0 <= sample.t && sample.t <= end)
+            .cloned().collect();
+        if samples.len() < 2 {
+            return None;
+        }
+        let name = name_for(&collapse(&samples), start, end, LINE_COVERAGE)?;
+        remote_name(l, &name)
+    })
+}
+
+/// A stored voice match is eligible in live chat only when the current call or
+/// calendar corroborates that the name belongs to someone else in this meeting.
+pub fn known_remote_name(name: &str) -> Option<String> {
+    with_live(|l| {
+        let name = remote_name(l, name)?;
+        (l.roster.iter().any(|n| n.eq_ignore_ascii_case(&name))
+            || l.attendees.iter().any(|a| !a.is_self && matches_attendee(&name, a))).then_some(name)
+    })
+}
+
+/// Update the provisional UI name when independent chunks agree. A later conflict
+/// retracts the automatic choice, but an explicit choice in the editor stays in place.
+pub fn note_voice_name<R: tauri::Runtime>(app: &AppHandle<R>, voice: &str, name: &str) {
+    let changed = with_live(|l| {
+        let counts = l.per_voice.entry(voice.to_string()).or_default();
+        *counts.entry(name.to_string()).or_default() += 1;
+        let total: u32 = counts.values().sum();
+        let best = counts.iter().max_by_key(|(_, n)| **n).and_then(|(candidate, n)| {
+            (*n >= MIN_OBS && *n as f64 / total as f64 >= MIN_SHARE)
+                .then(|| candidate.clone())
+        });
+        if l.announced.get(voice) == best.as_ref() {
+            return None;
+        }
+        if let Some(name) = &best {
+            l.announced.insert(voice.to_string(), name.clone());
+        } else {
+            l.announced.remove(voice);
+        }
+        Some(best)
+    });
+    if let Some(name) = changed {
         use tauri::Emitter;
         let _ = app.emit("speaker-auto-named", serde_json::json!({ "label": voice, "name": name }));
     }
-}
-
-/// The call app's marker says this voice is `name` (for this audio): count it toward the voice.
-pub fn note_voice_is(voice: &str, name: &str) {
-    with_live(|l| {
-        if !is_me(l, name) {
-            *l.remote.entry(name.to_string()).or_default() += 1;
-            *l.per_voice.entry(voice.to_string()).or_default().entry(name.to_string()).or_default() += 1;
-        }
-    });
-}
-
-/// A remote voice ("Speaker 2") just produced a line. Returns the real name once that
-/// voice has lined up with one name often enough.
-pub fn live_name_for(voice: &str) -> Option<String> {
-    with_live(|l| {
-        let now = fresh_speaking(l);
-        let others: Vec<String> = now.iter().filter(|n| !is_me(l, n)).cloned().collect();
-        if others.len() == 1 {
-            *l.remote.entry(others[0].clone()).or_default() += 1;
-            *l.per_voice.entry(voice.to_string()).or_default().entry(others[0].clone()).or_default() += 1;
-        }
-        let counts = l.per_voice.get(voice)?;
-        let total: u32 = counts.values().sum();
-        let (name, n) = counts.iter().max_by_key(|(_, n)| **n)?;
-        (total >= MIN_OBS && *n as f64 / total as f64 >= MIN_SHARE && !is_me(l, name)).then(|| name.clone())
-    })
 }
 
 pub fn start(app: AppHandle<Wry>) {
@@ -164,7 +176,8 @@ async fn run(app: AppHandle<Wry>) {
     let mut folder: Option<PathBuf> = None;
     let mut last_write = Instant::now();
     let mut dirty = false;
-    let mut was_recording = false;
+    let mut session = None;
+    let mut attendee_refresh = None;
     let mut delay = IDLE;
     let mut tracker = active::MarkerTracker::default();
     let mut roster: Vec<String> = Vec::new();
@@ -179,15 +192,24 @@ async fn run(app: AppHandle<Wry>) {
                 }
                 dirty = false;
             }
-            was_recording = false;
+            session = None;
             continue;
         }
-        if !was_recording {
-            was_recording = true;
+        let current_session = clock::session_start();
+        if current_session.is_none() {
+            continue;
+        }
+        if current_session != session {
+            if dirty {
+                if let Some(f) = &folder {
+                    write(f, &samples, &roster);
+                }
+            }
+            session = current_session;
+            attendee_refresh = None;
             samples.clear();
             tracker = active::MarkerTracker::default();
             roster.clear();
-            live_reset();
             folder = None;
             dirty = false;
         }
@@ -210,12 +232,22 @@ async fn run(app: AppHandle<Wry>) {
                 .map(PathBuf::from);
         }
         let Some(dir) = folder.clone() else { continue };
-        let Some((speaking, listed)) = read_speaking(&mut tracker) else {
+        if attendee_refresh.map_or(true, |last: Instant| last.elapsed() >= Duration::from_secs(15)) {
+            let attendees = crate::calendar::calendar_current_event().await.map(|e| e.attendees).unwrap_or_default();
+            with_live(|l| l.attendees = attendees);
+            attendee_refresh = Some(Instant::now());
+        }
+        let Some(observed) = read_speaker_observation(&mut tracker) else {
             super::trace::note("names", "no supported call found on screen");
             continue;
         };
+        if clock::session_start() != session {
+            continue;
+        }
+        let Some(t) = clock::stream_now() else { continue };
+        let speaking = live_publish(t, &observed.speaking, &observed.self_labels);
+        let listed: Vec<String> = with_live(|l| observed.roster.iter().filter_map(|n| remote_name(l, n)).collect());
         super::trace::note("names", &format!("watching a call: {} listed, {} speaking now", roster.len().max(listed.len()), speaking.len()));
-        live_publish(&speaking);
         for n in listed {
             if !roster.contains(&n) {
                 roster.push(n);
@@ -224,10 +256,8 @@ async fn run(app: AppHandle<Wry>) {
         }
         with_live(|l| l.roster = roster.clone());
         delay = FAST;
-        if let Some(t) = clock::stream_now() {
-            samples.push(Sample { t, speaking });
-            dirty = true;
-        }
+        samples.push(Sample { t, speaking });
+        dirty = true;
         if dirty && last_write.elapsed() >= WRITE_EVERY {
             write(&dir, &samples, &roster);
             last_write = Instant::now();
@@ -239,6 +269,18 @@ async fn run(app: AppHandle<Wry>) {
 /// Who the running call app marks as speaking, or None when no supported call is on screen.
 /// (names marked as speaking, everyone listed on the call when the app shows a roster)
 pub fn read_speaking(tracker: &mut active::MarkerTracker) -> Option<(Vec<String>, Vec<String>)> {
+    let observation = read_speaker_observation(tracker)?;
+    Some((observation.speaking, observation.roster))
+}
+
+#[derive(Default)]
+struct Observation {
+    speaking: Vec<String>,
+    roster: Vec<String>,
+    self_labels: Vec<String>,
+}
+
+fn read_speaker_observation(tracker: &mut active::MarkerTracker) -> Option<Observation> {
     // Google Meet in Chrome
     if let Some(pid) = ax::find_pid(CallApp::Chrome) {
         let windows = ax::snapshot_windows(pid, true, &Limits::poll());
@@ -249,7 +291,11 @@ pub fn read_speaking(tracker: &mut active::MarkerTracker) -> Option<(Vec<String>
             if who.is_empty() {
                 who = meet::speaking(w); // label-style marker, if Meet ever adds one
             }
-            return Some((who, tiles.into_iter().map(|t| t.name).collect()));
+            return Some(Observation {
+                speaking: who,
+                self_labels: tiles.iter().filter(|t| t.is_self).map(|t| t.name.clone()).collect(),
+                roster: tiles.into_iter().map(|t| t.name).collect(),
+            });
         }
     }
     // Zoom
@@ -264,7 +310,7 @@ pub fn read_speaking(tracker: &mut active::MarkerTracker) -> Option<(Vec<String>
                     }
                 }
             }
-            return Some((who, Vec::new()));
+            return Some(Observation { speaking: who, ..Observation::default() });
         }
     }
     // Microsoft Teams (WebView2 needs the enhanced-UI switch)
@@ -279,7 +325,7 @@ pub fn read_speaking(tracker: &mut active::MarkerTracker) -> Option<(Vec<String>
                     }
                 }
             }
-            return Some((who, Vec::new()));
+            return Some(Observation { speaking: who, ..Observation::default() });
         }
     }
     None
@@ -324,19 +370,18 @@ const REMEMBER_MIN_SECONDS: f64 = 30.0;
 async fn voice_pass(
     pool: &SqlitePool,
     meeting_id: &str,
-    folder: &Path,
     j: &voices::Journal,
     lines: &mut Vec<Line>,
     spans: &[Span],
     me: &[String],
 ) -> usize {
-    let roster: Vec<String> = voices::read_roster(folder).into_iter().filter(|n| !me.iter().any(|m| m.eq_ignore_ascii_case(n))).collect();
-    let cap = (!roster.is_empty()).then_some(roster.len());
     let embs: Vec<Vec<f32>> = j.entries.iter().map(|e| e.emb.clone()).collect();
-    let ids = voices::recluster(&embs, cap, MERGE_SIM);
+    // A visible roster can omit participants, especially in a large or floating call.
+    // It is unsafe to force unlike voices into one cluster to match its size.
+    let ids = voices::recluster(&embs, None, MERGE_SIM);
     let k = ids.iter().copied().max().map(|m| m + 1).unwrap_or(0);
     let placeholder: Vec<Line> = lines.iter().filter(|l| is_placeholder(&l.speaker)).cloned().collect();
-    let owner = voices::lines_to_clusters(&placeholder, &j.entries, &ids, 4.0);
+    let owner = voices::lines_to_clusters(&placeholder, &j.entries, &ids, 0.0);
     let label = |c: usize| format!("Speaker {}", c + 1);
 
     let mut changed = 0;
@@ -375,21 +420,21 @@ async fn voice_pass(
     let mut profiles = voices::Profiles::load(&profile_path());
     let mut learned = false;
     for nm in voices::name_voices(&scores, &names, NAME_MIN_SECONDS, NAME_RATIO) {
-        let from = label(nm.cluster);
-        let n = sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND speaker = ?")
-            .bind(&nm.name)
-            .bind(meeting_id)
-            .bind(&from)
-            .execute(pool)
-            .await
-            .map(|r| r.rows_affected() as usize)
-            .unwrap_or(0);
-        changed += n;
-        for l in lines.iter_mut().filter(|l| l.speaker == from) {
-            l.speaker = nm.name.clone();
+        let mut conflict = false;
+        for l in lines.iter_mut().filter(|line| owner.get(&line.id) == Some(&nm.cluster)) {
+            if name_for(spans, l.start, l.end, LINE_COVERAGE).is_some_and(|observed| observed != nm.name) {
+                conflict = true;
+                continue;
+            }
+            if sqlx::query("UPDATE transcripts SET speaker = ? WHERE id = ? AND meeting_id = ?")
+                .bind(&nm.name).bind(&l.id).bind(meeting_id).execute(pool).await.is_ok()
+            {
+                changed += 1;
+                l.speaker = nm.name.clone();
+            }
         }
         let talk: f64 = cluster_times[nm.cluster].iter().map(|(a, b)| b - a).sum();
-        if talk >= REMEMBER_MIN_SECONDS && crate::beta::remember_voices() {
+        if !conflict && talk >= REMEMBER_MIN_SECONDS && crate::beta::remember_voices() {
             let mine: Vec<&Vec<f32>> = j.entries.iter().zip(&ids).filter(|(_, c)| **c == nm.cluster).map(|(e, _)| &e.emb).collect();
             profiles.remember(&j.model, &nm.name, &voices::centroid(&mine));
             learned = true;
@@ -439,13 +484,14 @@ pub async fn apply(pool: &SqlitePool, meeting_id: &str, folder: &Path) -> usize 
             }
         })
         .collect();
-    let me = self_names(&lines, &spans);
+    let mut me = self_names(&lines, &spans);
+    me.push("You".into());
     let mut lines = lines;
     let mut changed = 0;
 
     // The whole-meeting voice pass: re-cluster the journal, pair voices with names.
     if let Some(j) = &journal {
-        changed += voice_pass(pool, meeting_id, folder, j, &mut lines, &spans, &me).await;
+        changed += voice_pass(pool, meeting_id, j, &mut lines, &spans, &me).await;
     }
     let named = assign(&lines, &spans, &me);
     for (id, name) in &named {
@@ -479,44 +525,36 @@ mod live_tests {
     // The live state is one shared global: tests that touch it run one at a time.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-    // One test: the live state is shared, so keep the steps in order.
     #[test]
-    fn unlabelled_audio_takes_the_one_person_marked_for_nearly_all_of_it() {
+    fn queued_audio_uses_its_own_speaker_and_ignores_later_markers() {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         live_reset();
-        for _ in 0..5 {
-            live_publish(&["Ana Park".to_string()]);
+        for (t, name) in [(1.0, "Ana Park"), (1.5, "Ana Park"), (2.0, "Ana Park"), (3.0, "Ben Cho"), (3.5, "Ben Cho"), (4.0, "Ben Cho")] {
+            live_publish(t, &[name.to_string()], &[]);
         }
-        assert_eq!(live_name_for_chunk(5.0), Some("Ana Park".to_string()));
-        live_reset();
-        for i in 0..6 {
-            live_publish(&[if i % 2 == 0 { "Ana Park" } else { "Ben Cho" }.to_string()]);
-        }
-        assert_eq!(live_name_for_chunk(5.0), None, "two people alternating is not one speaker");
-        live_reset();
-        live_publish(&["Ana Park".to_string()]);
-        assert_eq!(live_name_for_chunk(5.0), None, "one sample is not enough");
+        assert_eq!(live_name_for_chunk(1.0, 2.5).as_deref(), Some("Ana Park"));
+        assert_eq!(live_name_for_chunk(3.0, 4.5).as_deref(), Some("Ben Cho"));
+        assert_eq!(live_name_for_chunk(1.5, 4.0), None, "split turns are uncertain");
+        assert_eq!(live_name_for_chunk(20.0, 25.0), None, "no observations");
     }
 
     #[test]
-    fn a_voice_gets_a_name_after_lining_up_and_you_are_never_given_away() {
+    fn calendar_aliases_resolve_without_naming_remote_audio_as_the_owner() {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         live_reset();
-        // Your mic runs while "Alex Morgan" is lit: that is you.
-        for _ in 0..3 {
-            live_publish(&["Alex Morgan".to_string()]);
-            live_note_mine();
-        }
-        // A remote voice lines up with Noah three times.
-        assert_eq!(live_name_for("Speaker 1"), None);
-        live_publish(&["Ana Park".to_string()]);
-        assert_eq!(live_name_for("Speaker 1"), None, "one sighting is not enough");
-        assert_eq!(live_name_for("Speaker 1"), Some("Ana Park".to_string()));
-        // While you are lit, a remote line never learns your name.
-        live_publish(&["Alex Morgan".to_string()]);
-        for _ in 0..5 {
-            assert_ne!(live_name_for("Speaker 2"), Some("Alex Morgan".to_string()));
-        }
+        let attendee = |name: &str, email: &str, is_self| crate::calendar::CalendarAttendee {
+            name: name.into(), email: email.into(), is_self, response_status: None, organizer: false,
+        };
+        with_live(|l| l.attendees = vec![
+            attendee("Alex Morgan", "alex.morgan@example.com", true),
+            attendee("Ana Park", "ana.park@example.com", false),
+            attendee("Ben Cho", "ben.cho@example.com", false),
+            attendee("Other guest", "ben.cho@example.org", false),
+        ]);
+        assert_eq!(live_publish(1.0, &["alex.morgan".into(), "Device owner".into()], &["Device owner".into()]), vec!["You".to_string()]);
+        assert_eq!(live_publish(2.0, &["ana.park".into(), "Ana Park".into(), "ben.cho".into()], &[]), vec!["Ana Park".to_string()]);
+        assert_eq!(known_remote_name("ANA.PARK@example.com").as_deref(), Some("Ana Park"));
+        assert_eq!(known_remote_name("Alex Morgan"), None);
     }
 }
 

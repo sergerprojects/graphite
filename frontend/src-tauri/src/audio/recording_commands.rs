@@ -76,15 +76,34 @@ fn session_live(s: &Arc<super::RecordingState>) -> bool {
 /// This unwind-clears behaviour depends on `panic = "unwind"` (the default).
 /// If a release profile ever sets `panic = "abort"`, Drop won't run on panic
 /// and the stuck-flag failure mode returns — add a start-time reset then.
-struct StoppingGuard;
+struct StoppingGuard {
+    trigger: crate::capture::trace::StopTrigger,
+    started: bool,
+    finished: bool,
+}
+
 impl StoppingGuard {
-    fn new() -> Self {
-        IS_RECORDING_STOPPING.store(true, Ordering::SeqCst);
-        StoppingGuard
+    fn acquire(trigger: crate::capture::trace::StopTrigger) -> Option<Self> {
+        IS_RECORDING_STOPPING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok()?;
+        Some(Self { trigger, started: false, finished: false })
+    }
+
+    fn note_start(&mut self) {
+        self.started = true;
+        crate::capture::trace::stop(self.trigger, "started");
+    }
+
+    fn note_finished(&mut self) {
+        self.finished = true;
+        crate::capture::trace::stop(self.trigger, "stopped");
     }
 }
+
 impl Drop for StoppingGuard {
     fn drop(&mut self) {
+        if self.started && !self.finished {
+            crate::capture::trace::stop(self.trigger, "failed");
+        }
         IS_RECORDING_STOPPING.store(false, Ordering::SeqCst);
     }
 }
@@ -93,6 +112,7 @@ impl Drop for StoppingGuard {
 /// start path can't silently ship with a per-session flag left unreset (e.g.
 /// the mic-recovery budget already exhausted).
 fn finalize_recording_start() {
+    crate::calendar::silence::note_speech();
     info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
     IS_RECORDING.store(true, Ordering::SeqCst);
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
@@ -681,16 +701,17 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 pub async fn stop_recording<R: Runtime>(
     app: AppHandle<R>,
     _args: RecordingArgs,
+    trigger: crate::capture::trace::StopTrigger,
 ) -> Result<(), String> {
-    info!(
-        "🛑 Starting optimized recording shutdown - ensuring ALL transcript chunks are preserved"
-    );
-
-    // Check if recording is active
+    // Claim the stop before inspecting or taking the manager. Watchers may
+    // fire together and only one can finalize and emit the frontend save.
+    let Some(mut stopping) = StoppingGuard::acquire(trigger) else {
+        return Err("Recording is already stopping".into());
+    };
     if !IS_RECORDING.load(Ordering::SeqCst) {
-        info!("Recording was not active");
-        return Ok(());
+        return Err("Recording is no longer active".into());
     }
+    stopping.note_start();
 
     // Emit shutdown progress to frontend
     let _ = app.emit(
@@ -707,13 +728,6 @@ pub async fn stop_recording<R: Runtime>(
         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
         global_manager.take()
     };
-
-    // Mark the stop tail as in progress so a mic-disconnect fallback that was
-    // queued before Stop short-circuits instead of retrying against the taken
-    // manager. IS_RECORDING itself stays true until the tail completes — the
-    // frontend polls it to keep the stop UI up. RAII so a panic in the tail
-    // below can't leave the flag stuck true.
-    let _stopping_guard = StoppingGuard::new();
 
     let stop_result = if let Some(mut manager) = manager_for_cleanup {
         // Use FORCE FLUSH to immediately process all accumulated audio - eliminates 30s delay!
@@ -735,7 +749,7 @@ pub async fn stop_recording<R: Runtime>(
         }
         Err(e) => {
             error!("❌ Failed to stop audio streams: {}", e);
-            return Err(format!("Failed to stop audio streams: {}", e)); // _stopping_guard clears on return
+            return Err(format!("Failed to stop audio streams: {}", e)); // stopping clears on return
         }
     }
 
@@ -1057,7 +1071,7 @@ pub async fn stop_recording<R: Runtime>(
     // Set recording flag to false
     info!("🔍 Setting IS_RECORDING to false");
     IS_RECORDING.store(false, Ordering::SeqCst);
-    // IS_RECORDING_STOPPING is cleared by _stopping_guard on scope exit.
+    // IS_RECORDING_STOPPING is cleared by stopping on scope exit.
 
     // Step 4.5: Prepare metadata for frontend (NO database save)
     // NOTE: We do NOT save to database here. The frontend will save after all transcripts are displayed.
@@ -1102,6 +1116,7 @@ pub async fn stop_recording<R: Runtime>(
     crate::tray::update_tray_menu(&app);
 
     info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
+    stopping.note_finished();
     Ok(())
 }
 

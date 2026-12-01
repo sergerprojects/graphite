@@ -67,7 +67,12 @@ fn now_ms() -> i64 {
 }
 
 pub fn note_start() {
+    super::names::live_reset();
     CLOCK.lock().unwrap().start(now_ms());
+}
+
+pub fn session_start() -> Option<i64> {
+    CLOCK.lock().unwrap().start_ms
 }
 pub fn note_pause() {
     CLOCK.lock().unwrap().pause(now_ms());

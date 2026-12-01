@@ -23,6 +23,7 @@ const TEAMS_MARKER: &str = "vdi-frame-occlusion";
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tile {
     pub name: String,
+    pub is_self: bool,
     pub classes: HashSet<String>,
     /// Size of the tile on screen; when a name appears twice (their video tile and the
     /// "Name (Presenting)" box) the smaller one is the video tile.
@@ -232,7 +233,9 @@ pub fn meet_tiles(page: &Node) -> Vec<Tile> {
         if tile_count >= 3 && tiles_with[text.as_str()].len() * 2 > tile_count {
             continue;
         }
-        let better = best.get(key).map(|(_, by, _)| *y > *by).unwrap_or(true);
+        let better = best.get(key).map_or(true, |(old, by, _)| {
+            marks_self(text) && !marks_self(old) || marks_self(text) == marks_self(old) && *y > *by
+        });
         if better {
             best.insert(*key, (text.clone(), *y, *node));
         }
@@ -242,11 +245,15 @@ pub fn meet_tiles(page: &Node) -> Vec<Tile> {
         let mut classes = HashSet::new();
         all_classes(node, &mut classes);
         let f = node.frame.unwrap_or_default();
+        let is_self = marks_self(name);
         let name = plain_name(name);
-        let tile = Tile { name: name.clone(), classes, area: f[2] * f[3], rect: f };
+        let mut tile = Tile { name: name.clone(), is_self, classes, area: f[2] * f[3], rect: f };
         match tiles.iter_mut().find(|t| t.name == name) {
-            Some(existing) if tile.area < existing.area => *existing = tile,
-            Some(_) => {}
+            Some(existing) if tile.area < existing.area => {
+                tile.is_self |= existing.is_self;
+                *existing = tile;
+            }
+            Some(existing) => existing.is_self |= tile.is_self,
             None => tiles.push(tile),
         }
     }
@@ -259,6 +266,13 @@ pub fn meet_tiles(page: &Node) -> Vec<Tile> {
     tiles.retain(|t| !rects.iter().any(|r| encloses(&t.rect, r)));
     tiles.sort_by(|a, b| a.name.cmp(&b.name));
     tiles
+}
+
+fn marks_self(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.rsplit_once(" (").and_then(|(_, suffix)| suffix.strip_suffix(')')).is_some_and(|suffix| {
+        suffix.split(',').any(|tag| tag.trim().eq_ignore_ascii_case("you"))
+    })
 }
 
 /// "Alex Morgan (Presenting, annotating)" / "Alex Morgan (You)" -> "Alex Morgan".
@@ -310,27 +324,26 @@ impl MarkerTracker {
             }
         }
 
-        // Known markers win when they are on exactly one tile.
-        for k in MEET_KNOWN_MARKERS {
-            if let Some(who) = holders.get(k) {
-                if who.len() == 1 {
-                    return vec![who[0].to_string()];
-                }
-            }
+        // Keep simultaneous or disagreeing known markers as ambiguous evidence.
+        let mut known: Vec<_> = MEET_KNOWN_MARKERS.iter()
+            .filter_map(|token| holders.get(token))
+            .filter(|who| who.len() < tiles.len())
+            .flatten().map(|name| name.to_string()).collect();
+        known.sort();
+        known.dedup();
+        if !known.is_empty() {
+            return known;
         }
-        // Otherwise the learned marker: sole holder, seen moving between tiles, almost
-        // never shared. If several qualify, the one that has moved most.
-        let learned = self
-            .stats
-            .iter()
+
+        // A learned marker has moved between tiles and is almost always exclusive.
+        // Several candidate markers pointing at different people cannot identify a speaker.
+        let mut learned: Vec<_> = self.stats.iter()
             .filter(|(_, s)| s.tiles.len() >= 2 && s.shared * 10 <= s.sole)
-            .filter(|(tok, _)| holders.get(tok.as_str()).map(|w| w.len() == 1).unwrap_or(false))
-            .max_by_key(|(_, s)| (s.tiles.len(), s.sole))
-            .map(|(tok, _)| tok.clone());
-        match learned {
-            Some(tok) => vec![holders[tok.as_str()][0].to_string()],
-            None => Vec::new(),
-        }
+            .filter_map(|(token, _)| holders.get(token.as_str()).filter(|who| who.len() == 1))
+            .map(|who| who[0].to_string()).collect();
+        learned.sort();
+        learned.dedup();
+        learned
     }
 }
 
@@ -384,7 +397,7 @@ mod tests {
     use super::*;
 
     fn small_tile(x: f64, y: f64) -> Tile {
-        Tile { name: "Alex Morgan".into(), classes: HashSet::new(), area: 110.0 * 75.0, rect: [x, y, 110.0, 75.0] }
+        Tile { name: "Alex Morgan".into(), is_self: false, classes: HashSet::new(), area: 110.0 * 75.0, rect: [x, y, 110.0, 75.0] }
     }
 
     #[test]
@@ -411,7 +424,7 @@ mod tests {
     #[test]
     fn tiles_that_would_swallow_the_stage_are_ignored_as_misread() {
         let stage = [0.0, 0.0, 400.0, 300.0];
-        let huge = Tile { name: "Alex Morgan".into(), classes: HashSet::new(), area: 1.0, rect: [20.0, 20.0, 360.0, 260.0] };
+        let huge = Tile { name: "Alex Morgan".into(), is_self: false, classes: HashSet::new(), area: 1.0, rect: [20.0, 20.0, 360.0, 260.0] };
         assert_eq!(without_tiles(stage, &[huge]), stage);
     }
 
@@ -421,7 +434,7 @@ mod tests {
         assert!(!rect_ok(&[0.0, 0.0, 40.0, 30.0]));
     }
     fn tile_at(rect: [f64; 4]) -> Tile {
-        Tile { name: "x".into(), classes: HashSet::new(), area: rect[2] * rect[3], rect }
+        Tile { name: "x".into(), is_self: false, classes: HashSet::new(), area: rect[2] * rect[3], rect }
     }
 
     #[test]
@@ -474,7 +487,7 @@ mod tests {
 
     #[test]
     fn the_strip_of_people_is_cut_off_the_shared_area() {
-        let tile = |x: f64, y: f64| Tile { name: "x".into(), classes: HashSet::new(), area: 0.0, rect: [x, y, 200.0, 120.0] };
+        let tile = |x: f64, y: f64| Tile { name: "x".into(), is_self: false, classes: HashSet::new(), area: 0.0, rect: [x, y, 200.0, 120.0] };
         let stage = [0.0, 0.0, 1600.0, 1000.0];
         // a row of four tiles along the bottom, starting at y=860
         let row: Vec<Tile> = (0..4).map(|i| tile(210.0 * i as f64, 860.0)).collect();
@@ -494,7 +507,7 @@ mod tests {
         let rows = [-1251.0, -1117.0, -983.0, -849.0, -715.0, -581.0, -447.0];
         let tiles: Vec<Tile> = rows
             .iter()
-            .flat_map(|y| cols.iter().map(move |x| Tile { name: "x".into(), classes: HashSet::new(), area: 0.0, rect: [*x, *y, 147.0, 122.0] }))
+            .flat_map(|y| cols.iter().map(move |x| Tile { name: "x".into(), is_self: false, classes: HashSet::new(), area: 0.0, rect: [*x, *y, 147.0, 122.0] }))
             .collect();
         let stage = [-1113.0, -1251.0, 2365.0, 1059.0];
         let r = without_tile_strip(stage, &tiles);
@@ -503,7 +516,7 @@ mod tests {
         let narrow = [-1113.0, -1251.0, 1440.0, 1059.0];
         let strip: Vec<Tile> = [-452.0, -316.0]
             .iter()
-            .flat_map(|y| (0..7).map(move |i| Tile { name: "x".into(), classes: HashSet::new(), area: 0.0, rect: [-1113.0 + 162.0 * i as f64, *y, 149.0, 124.0] }))
+            .flat_map(|y| (0..7).map(move |i| Tile { name: "x".into(), is_self: false, classes: HashSet::new(), area: 0.0, rect: [-1113.0 + 162.0 * i as f64, *y, 149.0, 124.0] }))
             .collect();
         let r = without_tile_strip(narrow, &strip);
         assert_eq!(r[2], 1440.0, "full width kept");
@@ -538,7 +551,7 @@ mod tests {
 
     #[test]
     fn two_tiles_down_the_side_of_a_one_to_one_are_a_column() {
-        let t = |x: f64, y: f64| Tile { name: "x".into(), classes: HashSet::new(), area: 0.0, rect: [x, y, 350.0, 260.0] };
+        let t = |x: f64, y: f64| Tile { name: "x".into(), is_self: false, classes: HashSet::new(), area: 0.0, rect: [x, y, 350.0, 260.0] };
         let stage = [0.0, 0.0, 1850.0, 980.0];
         let r = without_tile_strip(stage, &[t(1480.0, 10.0), t(1480.0, 280.0)]);
         assert_eq!(r, [0.0, 0.0, 1478.0, 980.0]);
@@ -547,7 +560,7 @@ mod tests {
     #[test]
     fn two_rows_along_the_bottom_never_cut_the_width() {
         // 13 people in two rows under a wide share: tiles reach the right edge, but they are rows.
-        let tile = |x: f64, y: f64| Tile { name: "x".into(), classes: HashSet::new(), area: 0.0, rect: [x, y, 220.0, 130.0] };
+        let tile = |x: f64, y: f64| Tile { name: "x".into(), is_self: false, classes: HashSet::new(), area: 0.0, rect: [x, y, 220.0, 130.0] };
         let stage = [0.0, 0.0, 1650.0, 1000.0];
         let mut tiles: Vec<Tile> = (0..7).map(|i| tile(230.0 * i as f64, 730.0)).collect();
         tiles.extend((0..6).map(|i| tile(230.0 * i as f64, 865.0)));
@@ -559,7 +572,7 @@ mod tests {
     #[test]
     fn real_thirteen_person_layout_keeps_the_full_width() {
         // Rectangles from a live 13-person Meet call with a share: two rows of tiles under the share.
-        let t = |x: f64, y: f64| Tile { name: "x".into(), classes: HashSet::new(), area: 0.0, rect: [x, y, 226.0, 130.0] };
+        let t = |x: f64, y: f64| Tile { name: "x".into(), is_self: false, classes: HashSet::new(), area: 0.0, rect: [x, y, 226.0, 130.0] };
         let stage = [-1167.0, -1247.0, 1652.0, 1053.0];
         let mut tiles: Vec<Tile> = [-1167.0, -929.0, -691.0, -453.0, -216.0, 22.0, 260.0].iter().map(|x| t(*x, -463.0)).collect();
         tiles.extend([-1167.0, -929.0, -691.0, -453.0, -216.0, 260.0].iter().map(|x| t(*x, -322.0)));
@@ -617,6 +630,18 @@ mod tests {
         assert_eq!(tiles.iter().filter(|t| t.name == "Cara Diaz").count(), 1);
         let mut t = MarkerTracker::default();
         assert_eq!(t.observe(&tiles), vec!["Cara Diaz".to_string()]);
+    }
+
+    #[test]
+    fn self_tile_and_conflicting_known_markers_are_preserved() {
+        let p = page(vec![
+            tile(0.0, 0.0, "Alex Morgan (You, presenting)", &["v5h6Xc"]),
+            tile(430.0, 0.0, "Ana Park", &["Oaajhc"]),
+            tile(860.0, 0.0, "Ben Cho", &[]),
+        ]);
+        let tiles = meet_tiles(&p);
+        assert!(tiles.iter().any(|t| t.name == "Alex Morgan" && t.is_self));
+        assert_eq!(MarkerTracker::default().observe(&tiles), vec!["Alex Morgan", "Ana Park"]);
     }
 
     #[test]

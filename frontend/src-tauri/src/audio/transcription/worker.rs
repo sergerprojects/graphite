@@ -152,39 +152,29 @@ pub fn start_transcription_task<R: Runtime>(
 
                             let chunk_timestamp = chunk.timestamp;
                             let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
-                            let mut chunk_speaker = match chunk.device_type {
+                            let chunk_speaker = match chunk.device_type {
                                 RecordingDeviceType::Microphone => "You".to_string(),
-                                RecordingDeviceType::System => "Others".to_string(),
+                                RecordingDeviceType::System => {
+                                    let voice = if crate::audio::live_speakers::enabled() {
+                                        crate::audio::live_speakers::label(&chunk.data, chunk.sample_rate, chunk_timestamp).await
+                                    } else {
+                                        None
+                                    };
+                                    let observed = crate::capture::names::live_name_for_chunk(chunk_timestamp, chunk_timestamp + chunk_duration);
+                                    match voice {
+                                        Some((label, remembered)) => {
+                                            if let Some(name) = observed {
+                                                crate::capture::names::note_voice_name(&app_clone, &label, &name);
+                                            } else if let Some(name) = remembered.and_then(|name| crate::capture::names::known_remote_name(&name)) {
+                                                crate::capture::names::note_voice_name(&app_clone, &label, &name);
+                                            }
+                                            label
+                                        }
+                                        None if crate::capture::names::is_calendar_one_on_one() => "Others".to_string(),
+                                        None => observed.unwrap_or_else(|| "Others".to_string()),
+                                    }
+                                }
                             };
-                            // Call audio: tell voices apart (in memory only; off unless set up).
-                            if matches!(chunk.device_type, RecordingDeviceType::System) && crate::audio::live_speakers::enabled() {
-                                if let Some(label) = crate::audio::live_speakers::label(&chunk.data, chunk.sample_rate).await {
-                                    chunk_speaker = label;
-                                }
-                            }
-                            // The call app's names: your own lines teach us which name is you; a
-                            // remote voice that keeps lining up with one name gets that name.
-                            if matches!(chunk.device_type, RecordingDeviceType::Microphone) {
-                                crate::capture::names::live_note_mine();
-                            } else if chunk_speaker == "Others" {
-                                // No voice labels (helper off, or too few voices): use the one
-                                // person the call app marked as speaking during this audio.
-                                if let Some(name) = crate::capture::names::live_name_for_chunk(chunk_duration) {
-                                    chunk_speaker = name;
-                                }
-                            } else if chunk_speaker.starts_with("Speaker ") {
-                                // The call app's marker for this very audio is the best evidence; a
-                                // voice that sounds like someone seen before is the fallback.
-                                let voice = chunk_speaker.clone();
-                                if let Some(name) = crate::capture::names::live_name_for_chunk(chunk_duration) {
-                                    crate::capture::names::note_voice_is(&voice, &name);
-                                    crate::capture::names::announce_voice_name(&app_clone, &voice, &name);
-                                    chunk_speaker = name;
-                                } else if let Some(name) = crate::capture::names::live_name_for(&voice) {
-                                    crate::capture::names::announce_voice_name(&app_clone, &voice, &name);
-                                    chunk_speaker = name;
-                                }
-                            }
 
                             // Transcribe with provider-agnostic approach
                             match transcribe_chunk_with_provider(

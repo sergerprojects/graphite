@@ -33,7 +33,7 @@ interface Props {
   onPick?: (event: CalendarEvent) => void;
 }
 
-/** Title, then chips (date, people). The chips open the calendar event: details, Join, attendees. */
+/** Meeting title, direct call access, and calendar details. */
 export function MeetingHeader({ title, onTitleChange, event, choices = [], onPick }: Props) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -47,6 +47,7 @@ export function MeetingHeader({ title, onTitleChange, event, choices = [], onPic
     return () => document.removeEventListener('mousedown', close);
   }, [open]);
 
+  const joinUrl = event?.video_url;
   const start = event ? new Date(event.start) : null;
   const end = event ? new Date(event.end) : null;
   const fmtTime = (d: Date) => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -69,6 +70,15 @@ export function MeetingHeader({ title, onTitleChange, event, choices = [], onPic
         aria-label="Meeting title"
       />
       <div className="mt-2 flex flex-wrap items-center gap-2">
+        {joinUrl && (
+          <button
+            type="button"
+            onClick={() => openExternal(joinUrl)}
+            className="inline-flex items-center gap-1.5 rounded-full bg-gray-900 px-3 py-1 text-xs font-medium text-white hover:bg-gray-700"
+          >
+            <Video className="h-3.5 w-3.5" /> Join meeting
+          </button>
+        )}
         <button className={chip} onClick={() => (event || choices.length > 0) && setOpen(o => !o)} aria-expanded={open}>
           <CalendarIcon className="h-3.5 w-3.5" />
           Today
@@ -109,24 +119,14 @@ export function MeetingHeader({ title, onTitleChange, event, choices = [], onPic
           {plain(event.description) && (
             <p className="mt-3 text-sm leading-5 text-gray-600">{plain(event.description)}…</p>
           )}
-          <div className="mt-3 flex gap-2">
-            {event.video_url && (
-              <button
-                onClick={() => openExternal(event.video_url!)}
-                className="flex flex-1 items-center justify-center gap-2 rounded-full bg-gray-100 px-3 py-2 text-sm text-gray-900 hover:bg-gray-200"
-              >
-                <Video className="h-4 w-4" /> Join
-              </button>
-            )}
-            {event.html_link && (
-              <button
-                onClick={() => openExternal(event.html_link!)}
-                className="flex flex-1 items-center justify-center gap-2 rounded-full border border-gray-200 px-3 py-2 text-sm text-gray-900 hover:bg-gray-50"
-              >
-                <CalendarIcon className="h-4 w-4" /> Calendar
-              </button>
-            )}
-          </div>
+          {event.html_link && (
+            <button
+              onClick={() => openExternal(event.html_link!)}
+              className="mt-3 inline-flex items-center gap-2 rounded-full border border-gray-200 px-3 py-2 text-sm text-gray-900 hover:bg-gray-50"
+            >
+              <CalendarIcon className="h-4 w-4" /> Calendar
+            </button>
+          )}
           {choices.length > 0 && (
             <div className="mt-3 border-t border-gray-100 pt-2">
               <div className="px-1 pb-1 text-xs font-medium text-gray-400">Not this meeting?</div>

@@ -225,6 +225,7 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
         audio::recording_commands::RecordingArgs {
             save_path: args.save_path.clone(),
         },
+        capture::trace::StopTrigger::Manual,
     )
     .await
     {

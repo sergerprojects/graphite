@@ -350,9 +350,8 @@ impl RecordingManager {
             error!("Error stopping audio streams: {}", e);
         }
 
-        // CRITICAL: Force pipeline to flush ALL accumulated audio before stopping
-        debug!("💨 Forcing pipeline to flush accumulated audio immediately");
-        if let Err(e) = self.pipeline_manager.force_flush_and_stop().await {
+        // Closing the capture channel drains queued chunks, the final mix window, then VAD.
+        if let Err(e) = self.pipeline_manager.stop().await {
             error!("Error during force flush: {}", e);
         }
 

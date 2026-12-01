@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Maximize2, Minimize2, SquarePen, X } from 'lucide-react';
+import { type RefObject, useEffect, useRef, useState } from 'react';
+import { ArrowUp, Maximize2, MessageSquare, Minimize2, SquarePen, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { createPortal } from 'react-dom';
 import { askMeeting, ChatModel, ChatTurn } from '@/lib/chat';
@@ -22,10 +22,16 @@ interface Props {
   attendees: string[];
   /** The meeting is over: answer about the whole call, and the placeholder says so. */
   finished?: boolean;
+  /** Live workspace owns which panel is visible so chat and transcript cannot overlap. */
+  dock?: {
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+    toggleRef: RefObject<HTMLButtonElement>;
+  };
 }
 
 /** Chat with the meeting, while it happens or after. Answers come from your own Claude Code login. */
-export function LiveChat({ getTranscript, notes, title, attendees, finished = false }: Props) {
+export function LiveChat({ getTranscript, notes, title, attendees, finished = false, dock }: Props) {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -34,7 +40,8 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
   const [open, setOpen] = useState(false);
   // Pop the chat out to the whole window, like a full chat page.
   const [expanded, setExpanded] = useState(false);
-  const endRef = useRef<HTMLDivElement>(null);
+  const messagesRef = useRef<HTMLDivElement>(null);
+  const visible = dock?.open ?? open;
   const [prompts, setPrompts] = useState<SavedPrompt[]>([]);
 
   useEffect(() => {
@@ -45,8 +52,9 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
   }, []);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [turns, busy]);
+    const scroller = messagesRef.current;
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  }, [turns, busy, visible, expanded]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -55,10 +63,15 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
     return () => window.removeEventListener('keydown', onKey);
   }, [expanded]);
 
+  const showConversation = () => {
+    if (dock) dock.onOpenChange(true);
+    else setOpen(true);
+  };
+
   const ask = async (question: string) => {
     const q = question.trim();
     if (!q || busy) return;
-    setOpen(true);
+    showConversation();
     setError(null);
     setInput('');
     const history = turns;
@@ -96,44 +109,71 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
       )}
       {busy && <div className="animate-pulse text-gray-400">Thinking…</div>}
       {error && <div className="text-sm text-red-600">{error}</div>}
-      <div ref={endRef} />
     </div>
   );
 
-  const composer = (big: boolean) => (
-    <div className={`rounded-2xl border border-gray-200 bg-white/95 p-2 shadow-lg backdrop-blur ${big ? 'p-3' : ''}`}>
-      <div className="mb-1.5 flex flex-wrap gap-1.5">
-        {prompts.map(q => (
+  const promptActions = (
+    <>
+      {prompts.map(q => (
+        <button
+          key={q.id}
+          onClick={() => ask(q.question)}
+          disabled={busy}
+          className="rounded-full border border-gray-200 px-2.5 py-1 text-xs text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+        >
+          {q.label}
+        </button>
+      ))}
+      <ShareToSlack
+        title={title}
+        attendees={attendees}
+        kinds={['followup', 'short']}
+        getBody={async () => `${notes.trim() ? `My notes:\n${notes.trim()}\n\n` : ''}Transcript:\n${await getTranscript()}`}
+        trigger={open => (
           <button
-            key={q.id}
-            onClick={() => ask(q.question)}
-            disabled={busy}
-            className="rounded-full border border-gray-200 px-2.5 py-1 text-xs text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+            onClick={open}
+            className="rounded-full border border-gray-200 px-2.5 py-1 text-xs text-gray-700 hover:bg-gray-50"
           >
-            {q.label}
+            Slack follow-up
           </button>
-        ))}
-        <ShareToSlack
-          title={title}
-          attendees={attendees}
-          kinds={['followup', 'short']}
-          getBody={async () => `${notes.trim() ? `My notes:\n${notes.trim()}\n\n` : ''}Transcript:\n${await getTranscript()}`}
-          trigger={open => (
-            <button
-              onClick={open}
-              className="rounded-full border border-gray-200 px-2.5 py-1 text-xs text-gray-700 hover:bg-gray-50"
-            >
-              Slack follow-up
-            </button>
-          )}
-        />
-      </div>
-      <div className="flex items-center gap-2">
+        )}
+      />
+    </>
+  );
+
+  const placeholder = !visible && turns.length > 0 ? 'Continue chat…' : 'Ask about this meeting…';
+
+  const composer = (big: boolean) => (
+    <div className={dock
+      ? 'rounded-xl border border-stone-200 bg-white p-1 focus-within:border-stone-400'
+      : `rounded-2xl border border-gray-200 bg-white/95 p-2 shadow-lg backdrop-blur ${big ? 'p-3' : ''}`}>
+      {!dock && <div className="mb-1.5 flex flex-wrap gap-1.5">{promptActions}</div>}
+      <div className={`flex items-center ${dock ? 'gap-1' : 'gap-2'}`}>
+        {dock && (
+          <button
+            ref={dock.toggleRef}
+            onClick={() => dock.onOpenChange(!dock.open)}
+            className={`grid h-9 w-9 shrink-0 place-items-center rounded-lg hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${dock.open ? 'bg-stone-100 text-gray-900' : 'text-gray-600'}`}
+            title={dock.open ? 'Collapse AI chat' : 'Open AI chat'}
+            aria-label={dock.open ? 'Collapse AI chat' : 'Open AI chat'}
+            aria-expanded={dock.open}
+            aria-controls={dock.open ? 'live-chat-panel' : undefined}
+          >
+            <MessageSquare className="h-4 w-4" />
+          </button>
+        )}
         <input
           value={input}
           onChange={e => setInput(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && !e.shiftKey && ask(input)}
-          placeholder={big ? 'Ask anything about this meeting' : 'Ask about this meeting…'}
+          onClick={() => {
+            if (turns.length > 0 && !visible) showConversation();
+          }}
+          onKeyDown={e => {
+            if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            void ask(input);
+          }}
+          placeholder={big ? 'Ask anything about this meeting' : placeholder}
           className="min-w-0 flex-1 bg-transparent px-2 py-1.5 text-[15px] text-gray-900 outline-none placeholder:text-gray-400"
           aria-label="Ask about this meeting"
           autoFocus={big}
@@ -150,7 +190,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
             </option>
           ))}
         </select>
-        {!big && (
+        {!big && !dock && (
           <button
             onClick={() => {
               setExpanded(true);
@@ -166,7 +206,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
         <button
           onClick={() => ask(input)}
           disabled={busy || !input.trim()}
-          className="flex h-8 w-8 items-center justify-center rounded-full bg-gray-900 text-white disabled:opacity-30"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gray-900 text-white disabled:opacity-30"
           aria-label="Send"
         >
           <ArrowUp className="h-4 w-4" />
@@ -174,6 +214,41 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
       </div>
     </div>
   );
+
+  if (dock) {
+    return (
+      <>
+        {dock.open && (
+          <section id="live-chat-panel" aria-label="Meeting chat" className="col-span-2 row-start-1 flex h-[min(42dvh,24rem)] flex-col overflow-hidden rounded-xl border border-stone-200 bg-white">
+            <div className="flex shrink-0 items-center justify-between border-b border-gray-100 px-4 py-1.5">
+              <span className="text-sm font-medium text-gray-700">Meeting chat</span>
+              <button
+                onClick={() => {
+                  dock.onOpenChange(false);
+                  dock.toggleRef.current?.focus();
+                }}
+                className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-100"
+                aria-label="Close AI chat"
+              >
+                <X className="h-4 w-4" /> Close
+              </button>
+            </div>
+            <div ref={messagesRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain break-words px-4 py-3" role="log" aria-label="Chat messages">
+              {turns.length > 0 ? messages(false) : (
+                <p className="text-sm text-gray-500">Ask about the meeting or choose a prompt.</p>
+              )}
+            </div>
+            <div className="flex shrink-0 gap-1.5 overflow-x-auto whitespace-nowrap border-t border-gray-100 px-3 py-2">
+              {promptActions}
+            </div>
+          </section>
+        )}
+        <div className="col-span-2 row-start-2 min-w-0 self-end @sm:col-span-1 @sm:col-start-2">
+          {composer(false)}
+        </div>
+      </>
+    );
+  }
 
   if (expanded && typeof document !== 'undefined') {
     // Portal: a transformed ancestor would otherwise pin "fixed" to its own box.
@@ -203,7 +278,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
             <SquarePen className="h-4 w-4" /> New chat
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto px-6 py-8">
+        <div ref={messagesRef} className="min-h-0 flex-1 overflow-y-auto px-6 py-8">
           <div className="mx-auto max-w-3xl">
             {turns.length === 0 && !busy ? (
               <div className="pt-24 text-center text-gray-400">Ask anything about this meeting.</div>
@@ -224,8 +299,8 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
     <div className="relative min-w-0 flex-1">
       <div>
         {open && (turns.length > 0 || busy || error) && (
-          <div className="absolute bottom-full left-0 right-0 mb-2 max-h-[45vh] overflow-y-auto rounded-2xl border border-gray-200 bg-white p-4 shadow-lg">
-            <div className="mb-2 flex justify-end gap-1">
+          <div className="absolute bottom-full left-0 right-0 mb-2 flex max-h-[45vh] flex-col overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-lg">
+            <div className="flex shrink-0 justify-end gap-1 border-b border-gray-100 px-3 py-2">
               <button
                 className="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700"
                 onClick={() => setExpanded(true)}
@@ -242,7 +317,9 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
                 <X className="h-4 w-4" />
               </button>
             </div>
-            {messages(false)}
+            <div ref={messagesRef} className="min-h-0 overflow-y-auto overscroll-contain break-words p-4">
+              {messages(false)}
+            </div>
           </div>
         )}
         {composer(false)}

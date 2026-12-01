@@ -1,3 +1,4 @@
+use crate::capture::trace::StopTrigger;
 use chrono::{DateTime, Duration, Local, TimeZone, Utc};
 use once_cell::sync::Lazy;
 use std::sync::Mutex;
@@ -104,7 +105,7 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
             // Immediately show stopping state
             set_tray_state(&app_clone, RecordingState::Stopping);
             log::info!("Tray toggle: Stopping recording...");
-            if let Err(e) = stop_recording_and_save(&app_clone).await {
+            if let Err(e) = stop_recording_and_save(&app_clone, StopTrigger::Tray).await {
                 log::error!("Tray toggle: {}", e);
             }
         } else {
@@ -163,7 +164,7 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
         log::info!("Tray: Stopping recording...");
-        if let Err(e) = stop_recording_and_save(&app_clone).await {
+        if let Err(e) = stop_recording_and_save(&app_clone, StopTrigger::Tray).await {
             log::error!("Tray: {}", e);
         }
     });
@@ -172,7 +173,7 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
 /// Stop the recording from Rust and hand off to the frontend save flow
 /// (`recording-stop-complete` -> RecordingPostProcessingProvider: SQLite save,
 /// navigation, analytics). Shared by the tray and calendar auto-stop.
-pub(crate) async fn stop_recording_and_save<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+pub(crate) async fn stop_recording_and_save<R: Runtime>(app: &AppHandle<R>, trigger: StopTrigger) -> Result<(), String> {
     // Generate save path (same as RecordingControls.tsx)
     let data_dir = match app.path().app_data_dir() {
         Ok(dir) => dir,
@@ -191,6 +192,7 @@ pub(crate) async fn stop_recording_and_save<R: Runtime>(app: &AppHandle<R>) -> R
         crate::audio::recording_commands::RecordingArgs {
             save_path: save_path.to_string_lossy().to_string(),
         },
+        trigger,
     )
     .await;
 

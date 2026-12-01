@@ -435,7 +435,9 @@ impl WhisperEngine {
 
     // Check for obviously meaningless patterns
     fn is_meaningless_output(text: &str) -> bool {
-        let text_lower = text.to_lowercase();
+        // A whole chunk can be a hallucination or stage direction. The same words
+        // inside real speech are not a reason to discard the surrounding sentence.
+        let artifact = text.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
 
         // Check for common meaningless patterns
         let meaningless_patterns = [
@@ -451,7 +453,7 @@ impl WhisperEngine {
         ];
 
         for pattern in &meaningless_patterns {
-            if text_lower.contains(pattern) {
+            if artifact.eq_ignore_ascii_case(pattern) {
                 return true;
             }
         }
@@ -1274,6 +1276,22 @@ impl WhisperEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_text_around_hallucination_markers() {
+        for text in [
+            "We heard laughter and then approved the change.",
+            "After the applause we reviewed next steps.",
+            "The slide said like and subscribe before the video finished.",
+            "Um um um we can start shipping next week.",
+        ] {
+            assert!(!WhisperEngine::clean_repetitive_text(text).is_empty(), "{text}");
+        }
+
+        for text in ["[Applause]", "(laughter)", "Thanks for watching!", "... um um um"] {
+            assert!(WhisperEngine::clean_repetitive_text(text).is_empty(), "{text}");
+        }
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
