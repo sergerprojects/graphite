@@ -105,6 +105,7 @@ export default function PageContent({
         apiKey: config.apiKey ?? null,
         ollamaEndpoint: config.ollamaEndpoint ?? null,
       });
+      setModelConfig(config);
 
       // Emit event so ConfigContext and other listeners stay in sync
       const { emit } = await import('@tauri-apps/api/event');
@@ -114,6 +115,7 @@ export default function PageContent({
     } catch (error) {
       console.error('Failed to save model config:', error);
       toast.error('Failed to save model settings');
+      throw error;
     }
   };
 
@@ -243,7 +245,6 @@ export default function PageContent({
               summaryStatus={summaryGeneration.summaryStatus}
               transcripts={meetingData.transcripts}
               modelConfig={modelConfig}
-              setModelConfig={setModelConfig}
               onSaveModelConfig={handleSaveModelConfig}
               onGenerateSummary={summaryGeneration.handleGenerateSummary}
               onStopGeneration={summaryGeneration.handleStopGeneration}

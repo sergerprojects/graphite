@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.45
+- Choose Claude or ChatGPT for meeting chat and summaries. Graphite uses your existing Claude Code or Codex sign-in, and saved provider choices stay in place when you reopen the app.
+- New setup includes an optional chat practice with a fictional meeting. Find the same example later in Settings under AI accounts.
+- Setup downloads the transcription model only. A local summary model is available when you choose to download it.
+
 ## 0.9.44
 - Add a Google Calendar invite by pasting its event link so Graphite can find it for the current recording or an upcoming meeting.
 - On Mac, Graphite saves sooner when it confirms you left a Google Meet call. Auto mode can start a new recording if you rejoin the same meeting after a confirmed stop.

@@ -13,8 +13,8 @@ import {
 } from '@/lib/capture';
 import type { PermissionStatus } from '@/types/onboarding';
 
-export function PermissionsStep() {
-  const { setPermissionStatus, setPermissionsSkipped, permissions, completeOnboarding } = useOnboarding();
+export function PermissionsStep({ onContinue }: { onContinue: () => void }) {
+  const { setPermissionStatus, setPermissionsSkipped, permissions } = useOnboarding();
   const [isPending, setIsPending] = useState(false);
   // Optional Google Meet extras. macOS has no prompt for these, so we open the
   // right Settings pane and watch for the switch to be turned on.
@@ -142,18 +142,14 @@ export function PermissionsStep() {
     }
   };
 
-  const handleFinish = async () => {
-    try {
-      await completeOnboarding();
-      window.location.reload();
-    } catch (error) {
-      console.error('Failed to complete onboarding:', error);
-    }
+  const handleContinue = () => {
+    setPermissionsSkipped(false);
+    onContinue();
   };
 
-  const handleSkip = async () => {
+  const handleSkip = () => {
     setPermissionsSkipped(true);
-    await handleFinish();
+    onContinue();
   };
 
   const allPermissionsGranted =
@@ -218,29 +214,23 @@ export function PermissionsStep() {
           />
         </div>
 
-        {/* What else to know */}
-        <div className="rounded-lg bg-gray-100 p-4 text-sm text-gray-700 space-y-1.5">
-          <p className="font-medium text-gray-900">After setup</p>
-          <p>Summaries and Chat use Claude Code on this Mac. Settings, General shows whether it is ready.</p>
-          <p>Connect your calendar in Settings, Calendar to get meeting titles and a pop-up before each call.</p>
-        </div>
-
         {/* Action Buttons */}
         <div className="flex flex-col gap-3 pt-2">
-          <Button onClick={handleFinish} disabled={!allPermissionsGranted} className="w-full h-11">
-            Finish setup
+          <Button onClick={handleContinue} disabled={!allPermissionsGranted || isPending} className="w-full h-11">
+            Continue
           </Button>
 
           <button
             onClick={handleSkip}
-            className="text-sm text-neutral-500 hover:text-neutral-700 transition-colors"
+            disabled={isPending}
+            className="text-sm text-neutral-500 hover:text-neutral-700 disabled:opacity-50 transition-colors"
           >
-            I'll do this later
+            Skip permissions for now
           </button>
 
           {!allPermissionsGranted ? (
             <p className="text-xs text-center text-muted-foreground">
-              Recording won't work until both required items are allowed. Settings has them under Recording.
+              Recording needs both permissions. You can return to them in Settings → Meetings.
             </p>
           ) : (
             <p className="text-xs text-center text-muted-foreground">

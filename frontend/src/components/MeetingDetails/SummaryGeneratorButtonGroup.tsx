@@ -22,11 +22,10 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Sparkles, Loader2, Check, Square, ChevronDown, Wand2 } from 'lucide-react';
 import Analytics from '@/lib/analytics';
-import { useState, useEffect } from 'react';
+import { useCallback, useState, useEffect } from 'react';
 
 interface SummaryGeneratorButtonGroupProps {
   modelConfig: ModelConfig;
-  setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
   onSaveModelConfig: (config?: ModelConfig) => Promise<void>;
   onGenerateSummary: (customPrompt: string) => Promise<void>;
   onStopGeneration: () => void;
@@ -55,7 +54,6 @@ interface SummaryGeneratorButtonGroupProps {
  */
 export function SummaryGeneratorButtonGroup({
   modelConfig,
-  setModelConfig,
   onSaveModelConfig,
   onGenerateSummary,
   onStopGeneration,
@@ -74,11 +72,16 @@ export function SummaryGeneratorButtonGroup({
   flushEdits,
 }: SummaryGeneratorButtonGroupProps) {
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
+  const [draftModelConfig, setDraftModelConfig] = useState(modelConfig);
+  const openModelSettings = useCallback(() => {
+    setDraftModelConfig(modelConfig);
+    setSettingsDialogOpen(true);
+  }, [modelConfig]);
 
   // Let the page open the model settings (for example when no model is set up yet).
   useEffect(() => {
-    onOpenModelSettings?.(() => setSettingsDialogOpen(true));
-  }, [onOpenModelSettings]);
+    onOpenModelSettings?.(openModelSettings);
+  }, [onOpenModelSettings, openModelSettings]);
 
   if (!hasTranscripts) {
     return null;
@@ -190,26 +193,30 @@ export function SummaryGeneratorButtonGroup({
               <span>Language</span>
               <span className="truncate text-xs text-gray-500">{languageLabel}</span>
             </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => setSettingsDialogOpen(true)} className="justify-between gap-3">
+            <DropdownMenuItem onSelect={openModelSettings} className="justify-between gap-3">
               <span>AI model</span>
-              <span className="truncate text-xs text-gray-500">{modelConfig.model ?? 'Not set'}</span>
+              <span className="truncate text-xs text-gray-500">{modelConfig.provider === 'chatgpt' ? 'ChatGPT account' : modelConfig.model ?? 'Not set'}</span>
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </ButtonGroup>
 
-      <Dialog open={settingsDialogOpen} onOpenChange={setSettingsDialogOpen}>
+      <Dialog open={settingsDialogOpen} onOpenChange={open => open ? openModelSettings() : setSettingsDialogOpen(false)}>
         <DialogContent aria-describedby={undefined}>
           <VisuallyHidden>
             <DialogTitle>Model Settings</DialogTitle>
           </VisuallyHidden>
           <ModelSettingsModal
             onSave={async (config) => {
-              await onSaveModelConfig(config);
-              setSettingsDialogOpen(false);
+              try {
+                await onSaveModelConfig(config);
+                setSettingsDialogOpen(false);
+              } catch {
+                // The save handler reports the error. Keep the current choice available for retry.
+              }
             }}
-            modelConfig={modelConfig}
-            setModelConfig={setModelConfig}
+            modelConfig={draftModelConfig}
+            setModelConfig={setDraftModelConfig}
             skipInitialFetch={true}
             layout="dialog"
           />

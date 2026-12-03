@@ -37,6 +37,7 @@ pub(crate) use perf_trace;
 // Declare audio module
 pub mod analytics;
 pub mod chat;
+mod chatgpt_account;
 pub mod api;
 pub mod audio;
 pub mod beta;
@@ -897,6 +898,8 @@ pub fn run() {
             calendar::calendar_add_by_link,
             calendar::calendar_event_for_meeting,
             chat::meeting_chat,
+            chat::chat_provider_status,
+            chat::chat_provider_sign_in,
             slack::slack_find,
             slack::slack_compose,
             slack::slack_post,

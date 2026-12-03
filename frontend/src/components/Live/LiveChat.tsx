@@ -4,15 +4,17 @@ import { type RefObject, useEffect, useRef, useState } from 'react';
 import { ArrowUp, Maximize2, MessageSquare, Minimize2, SquarePen, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { createPortal } from 'react-dom';
-import { askMeeting, ChatModel, ChatTurn } from '@/lib/chat';
+import { askMeeting, type ChatModel, type ChatProvider, type ChatTurn } from '@/lib/chat';
 import { SavedPrompt, loadPrompts } from '@/lib/prompts';
 import { ShareToSlack } from '@/components/Slack/ShareToSlack';
+import { ChatProviderConnection, useChatProviderConnection } from '@/components/AI/ChatProviderConnection';
 
 const MODELS: { value: ChatModel; label: string }[] = [
   { value: 'haiku', label: 'Fast' },
   { value: 'sonnet', label: 'Balanced' },
   { value: 'opus', label: 'Deep' },
 ];
+const PROVIDER_PREFERENCE = 'graphite.meetingChatProvider';
 
 interface Props {
   /** Latest transcript as plain text, with speaker names. */
@@ -30,19 +32,44 @@ interface Props {
   };
 }
 
-/** Chat with the meeting, while it happens or after. Answers come from your own Claude Code login. */
+/** Ask about a meeting while it happens or after. */
 export function LiveChat({ getTranscript, notes, title, attendees, finished = false, dock }: Props) {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [model, setModel] = useState<ChatModel>('sonnet');
+  const [provider, setProvider] = useState<ChatProvider>('claude');
+  const [loadedProvider, setLoadedProvider] = useState(false);
   const [open, setOpen] = useState(false);
   // Pop the chat out to the whole window, like a full chat page.
   const [expanded, setExpanded] = useState(false);
   const messagesRef = useRef<HTMLDivElement>(null);
   const visible = dock?.open ?? open;
   const [prompts, setPrompts] = useState<SavedPrompt[]>([]);
+  const usingChatGPT = provider === 'chatgpt';
+  const connection = useChatProviderConnection(loadedProvider ? provider : null);
+  const canAsk = !busy && connection.status === 'ready';
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(PROVIDER_PREFERENCE);
+      if (saved === 'chatgpt' || saved === 'claude') setProvider(saved);
+    } catch {
+      // The current chat still works when browser storage is unavailable.
+    }
+    setLoadedProvider(true);
+  }, []);
+
+  function changeProvider(next: ChatProvider) {
+    setProvider(next);
+    setError(null);
+    try {
+      window.localStorage.setItem(PROVIDER_PREFERENCE, next);
+    } catch {
+      // Keep the selection for this chat.
+    }
+  }
 
   useEffect(() => {
     const load = () => setPrompts(loadPrompts());
@@ -70,7 +97,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
 
   const ask = async (question: string) => {
     const q = question.trim();
-    if (!q || busy) return;
+    if (!q || !canAsk) return;
     showConversation();
     setError(null);
     setInput('');
@@ -78,9 +105,11 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
     setTurns([...history, { role: 'user', text: q }]);
     setBusy(true);
     try {
-      const answer = await askMeeting({ question: q, transcript: await getTranscript(), notes, title, attendees, history, model, finished });
+      const answer = await askMeeting({ question: q, transcript: await getTranscript(), notes, title, attendees, history, model, provider, finished });
       setTurns(t => [...t, { role: 'assistant', text: answer }]);
     } catch (e) {
+      setTurns(history);
+      setInput(draft => draft || q);
       setError(typeof e === 'string' ? e : 'Something went wrong. Try again.');
     } finally {
       setBusy(false);
@@ -118,7 +147,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
         <button
           key={q.id}
           onClick={() => ask(q.question)}
-          disabled={busy}
+          disabled={!canAsk}
           className="rounded-full border border-gray-200 px-2.5 py-1 text-xs text-gray-700 hover:bg-gray-50 disabled:opacity-50"
         >
           {q.label}
@@ -179,17 +208,29 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
           autoFocus={big}
         />
         <select
-          value={model}
-          onChange={e => setModel(e.target.value as ChatModel)}
-          className="rounded-md bg-transparent px-1 py-1 text-xs text-gray-500 outline-none hover:bg-gray-100"
-          aria-label="Answer speed"
+          value={provider}
+          onChange={e => changeProvider(e.target.value as ChatProvider)}
+          disabled={!loadedProvider || busy || connection.signingIn}
+          className="rounded-md bg-transparent px-1 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-60"
+          aria-label="AI provider"
         >
-          {MODELS.map(m => (
-            <option key={m.value} value={m.value}>
-              {m.label}
-            </option>
-          ))}
+          <option value="claude">Claude</option>
+          <option value="chatgpt">ChatGPT</option>
         </select>
+        {!usingChatGPT && (
+          <select
+            value={model}
+            onChange={e => setModel(e.target.value as ChatModel)}
+            className="rounded-md bg-transparent px-1 py-1 text-xs text-gray-500 hover:bg-gray-100"
+            aria-label="Answer speed"
+          >
+            {MODELS.map(m => (
+              <option key={m.value} value={m.value}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        )}
         {!big && !dock && (
           <button
             onClick={() => {
@@ -205,13 +246,19 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
         )}
         <button
           onClick={() => ask(input)}
-          disabled={busy || !input.trim()}
+          disabled={!canAsk || !input.trim()}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gray-900 text-white disabled:opacity-30"
           aria-label="Send"
         >
           <ArrowUp className="h-4 w-4" />
         </button>
       </div>
+      {loadedProvider && <ChatProviderConnection provider={provider} connection={connection} />}
+      {(visible || expanded || usingChatGPT) && (
+        <p className="px-2 pb-1 pt-0.5 text-xs text-gray-600">
+          Sending shares your question, transcript, notes, meeting details and this chat history with {usingChatGPT ? 'ChatGPT via your signed-in account' : 'Claude via Claude Code'}.
+        </p>
+      )}
     </div>
   );
 
@@ -234,7 +281,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
               </button>
             </div>
             <div ref={messagesRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain break-words px-4 py-3" role="log" aria-label="Chat messages">
-              {turns.length > 0 ? messages(false) : (
+              {turns.length > 0 || busy || error ? messages(false) : (
                 <p className="text-sm text-gray-500">Ask about the meeting or choose a prompt.</p>
               )}
             </div>
@@ -280,7 +327,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
         </div>
         <div ref={messagesRef} className="min-h-0 flex-1 overflow-y-auto px-6 py-8">
           <div className="mx-auto max-w-3xl">
-            {turns.length === 0 && !busy ? (
+            {turns.length === 0 && !busy && !error ? (
               <div className="pt-24 text-center text-gray-400">Ask anything about this meeting.</div>
             ) : (
               messages(true)

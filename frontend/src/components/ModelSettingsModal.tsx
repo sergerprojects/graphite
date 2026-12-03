@@ -29,9 +29,10 @@ import {
 } from '@/components/ui/command';
 import { cn, isOllamaNotInstalledError } from '@/lib/utils';
 import { toast } from 'sonner';
+import { ChatProviderConnection, useChatProviderConnection } from '@/components/AI/ChatProviderConnection';
 
 export interface ModelConfig {
-  provider: 'ollama' | 'groq' | 'claude' | 'openai' | 'openrouter' | 'builtin-ai' | 'custom-openai';
+  provider: 'ollama' | 'groq' | 'claude' | 'claude-code' | 'chatgpt' | 'openai' | 'openrouter' | 'builtin-ai' | 'custom-openai';
   model: string;
   whisperModel: string;
   apiKey?: string | null;
@@ -226,6 +227,8 @@ export function ModelSettingsModal({
   const modelOptions: Record<string, string[]> = {
     ollama: models.map((model) => model.name),
     claude: claudeModels.length > 0 ? claudeModels : CLAUDE_FALLBACK_MODELS,
+    'claude-code': ['sonnet', 'haiku', 'opus'],
+    chatgpt: ['default'],
     groq: groqModels.length > 0 ? groqModels : GROQ_FALLBACK_MODELS,
     openai: openaiModels.length > 0 ? openaiModels : OPENAI_FALLBACK_MODELS,
     openrouter: openRouterModels.map((m) => m.id),
@@ -239,6 +242,9 @@ export function ModelSettingsModal({
     modelConfig.provider === 'openai' ||
     modelConfig.provider === 'openrouter';
 
+  const accountProvider = modelConfig.provider === 'chatgpt' ? 'chatgpt' : modelConfig.provider === 'claude-code' ? 'claude' : null;
+  const accountConnection = useChatProviderConnection(accountProvider);
+
   // Check if Ollama endpoint has changed but models haven't been fetched yet
   const ollamaEndpointChanged = modelConfig.provider === 'ollama' &&
     ollamaEndpoint.trim() !== lastFetchedEndpoint.trim();
@@ -251,6 +257,7 @@ export function ModelSettingsModal({
 
   const isDoneDisabled =
     (requiresApiKey && (!apiKey || (typeof apiKey === 'string' && !apiKey.trim()))) ||
+    (accountProvider !== null && accountConnection.status !== 'ready') ||
     (modelConfig.provider === 'ollama' && ollamaEndpointChanged) ||
     isCustomOpenAIInvalid;
 
@@ -268,7 +275,7 @@ export function ModelSettingsModal({
           setModelConfig(data);
 
           // Fetch API key if not included in response and provider requires it
-          if (data.provider !== 'ollama' && !data.apiKey) {
+          if (['claude', 'groq', 'openai', 'openrouter'].includes(data.provider) && !data.apiKey) {
             try {
               const apiKeyData = await invoke('api_get_api_key', {
                 provider: data.provider
@@ -636,7 +643,7 @@ export function ModelSettingsModal({
 
     const updatedConfig = {
       ...modelConfig,
-      apiKey: typeof apiKey === 'string' ? apiKey.trim() || null : null,
+      apiKey: requiresApiKey && typeof apiKey === 'string' ? apiKey.trim() || null : null,
       ollamaEndpoint: modelConfig.provider === 'ollama'
         ? (ollamaEndpoint.trim() || null)
         : (modelConfig.ollamaEndpoint || null),
@@ -648,10 +655,9 @@ export function ModelSettingsModal({
       temperature: modelConfig.provider === 'custom-openai' && customTemperature ? parseFloat(customTemperature) : null,
       topP: modelConfig.provider === 'custom-openai' && customTopP ? parseFloat(customTopP) : null,
       // For custom-openai, use the customOpenAIModel as the model field
-      model: modelConfig.provider === 'custom-openai' ? customOpenAIModel.trim() : modelConfig.model,
+      model: modelConfig.provider === 'chatgpt' ? 'default' : modelConfig.provider === 'custom-openai' ? customOpenAIModel.trim() : modelConfig.model,
     };
     setModelConfig(updatedConfig);
-    console.log('ModelSettingsModal - handleSave - Updated ModelConfig:', updatedConfig);
 
     // Persist confirmed model choice to per-provider cache
     if (updatedConfig.model) {
@@ -813,6 +819,7 @@ export function ModelSettingsModal({
           <div className="flex space-x-2 mt-1">
             <Select
               value={modelConfig.provider}
+              disabled={accountConnection.signingIn}
               onValueChange={(value) => {
                 const provider = value as ModelConfig['provider'];
 
@@ -875,16 +882,18 @@ export function ModelSettingsModal({
               </SelectTrigger>
               <SelectContent className="max-h-64 overflow-y-auto">
                 <SelectItem value="builtin-ai">Built-in AI (Offline, No API needed)</SelectItem>
-                <SelectItem value="claude">Claude</SelectItem>
+                <SelectItem value="claude-code">Claude account</SelectItem>
+                <SelectItem value="chatgpt">ChatGPT account</SelectItem>
+                <SelectItem value="claude">Claude API</SelectItem>
                 <SelectItem value="custom-openai">Custom Server (OpenAI)</SelectItem>
                 <SelectItem value="groq">Groq</SelectItem>
                 <SelectItem value="ollama">Ollama</SelectItem>
-                <SelectItem value="openai">OpenAI</SelectItem>
+                <SelectItem value="openai">OpenAI API</SelectItem>
                 <SelectItem value="openrouter">OpenRouter</SelectItem>
               </SelectContent>
             </Select>
 
-            {modelConfig.provider !== 'builtin-ai' && modelConfig.provider !== 'custom-openai' && (
+            {modelConfig.provider !== 'builtin-ai' && modelConfig.provider !== 'custom-openai' && modelConfig.provider !== 'chatgpt' && (
               <Popover open={modelComboboxOpen} onOpenChange={setModelComboboxOpen} modal={true}>
                 <PopoverTrigger asChild>
                   <Button
@@ -942,6 +951,14 @@ export function ModelSettingsModal({
               </Popover>
             )}
           </div>
+          {accountProvider && (
+            <div className="mt-2 space-y-1">
+              <p className="text-xs text-gray-600">
+                Graphite sends the transcript and meeting context to {accountProvider === 'chatgpt' ? 'your ChatGPT account' : 'Claude via Claude Code'} when generating summaries.
+              </p>
+              <ChatProviderConnection provider={accountProvider} connection={accountConnection} />
+            </div>
+          )}
         </div>
 
         {/* Custom OpenAI Configuration Section */}

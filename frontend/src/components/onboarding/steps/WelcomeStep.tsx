@@ -1,5 +1,5 @@
 import React from 'react';
-import { Download, Mic, Eye } from 'lucide-react';
+import { Download, Mic, MessageSquare } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OnboardingContainer } from '../OnboardingContainer';
 import { usePlatform } from '@/hooks/usePlatform';
@@ -9,11 +9,11 @@ export function WelcomeStep() {
   const { goNext } = useOnboarding();
   const platform = usePlatform();
 
-  const allSteps = [
+  const steps = [
     {
       icon: Download,
       title: 'Download the speech model',
-      detail: 'One time, about 670 MB. It runs on your computer, so your calls stay private.',
+      detail: 'One time, about 670 MB. Graphite transcribes on your device.',
     },
     {
       icon: Mic,
@@ -23,24 +23,22 @@ export function WelcomeStep() {
         : 'Graphite listens to your microphone and to the sound your computer plays, so it hears you and the people on the call.',
     },
     {
-      icon: Eye,
-      title: 'Optional: names and screen snapshots',
-      detail: 'For Google Meet only. Two switches in System Settings, and you can skip them.',
+      icon: MessageSquare,
+      title: 'Try meeting chat',
+      detail: 'Optional. Connect Claude or ChatGPT and ask about a fictional meeting.',
     },
   ];
-  // Names and screen snapshots read the call app through macOS Accessibility.
-  const steps = platform === 'macos' ? allSteps : allSteps.slice(0, 2);
 
   return (
     <OnboardingContainer
       title="Welcome to Graphite"
-      description="Listens to your calls and writes the transcript on this Mac. Audio isn't kept."
+      description="Record meetings, write notes and get a transcript on your device."
       step={1}
       hideProgress={true}
     >
       <div className="flex flex-col items-center space-y-8">
         <div className="w-full max-w-md bg-white rounded-lg border border-gray-200 shadow-sm p-6 space-y-5">
-          <p className="text-sm font-medium text-gray-900">Setup takes {steps.length === 3 ? 'three' : 'two'} quick steps:</p>
+          <p className="text-sm font-medium text-gray-900">Set up recording and try meeting chat.</p>
           {steps.map((step, index) => {
             const Icon = step.icon;
             return (

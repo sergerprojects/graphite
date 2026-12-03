@@ -482,24 +482,7 @@ pub async fn api_get_model_config<R: Runtime>(
     let pool = state.db_manager.pool();
 
     match SettingsRepository::get_model_config(pool).await {
-        Ok(Some(mut config)) => {
-            // Summaries run through the user's Claude Code by default. The old bundled
-            // local model is no longer downloaded at setup, so move that setting over.
-            if config.provider == "builtin-ai" {
-                config.provider = "claude-code".to_string();
-                config.model = "sonnet".to_string();
-                if let Err(e) = SettingsRepository::save_model_config(
-                    pool,
-                    &config.provider,
-                    &config.model,
-                    &config.whisper_model,
-                    config.ollama_endpoint.as_deref(),
-                )
-                .await
-                {
-                    log_warn!("Could not save summary provider switch: {}", e);
-                }
-            }
+        Ok(Some(config)) => {
             log_info!(
                 "✅ Found model config in database: provider={}, model={}, whisperModel={}, ollamaEndpoint={:?}",
                 &config.provider,

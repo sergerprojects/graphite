@@ -222,6 +222,7 @@ pub enum LLMProvider {
     CustomOpenAI,
     /// The user's own Claude Code CLI (`claude -p`): no API key, nothing to download.
     ClaudeCode,
+    ChatgptAccount,
 }
 
 impl LLMProvider {
@@ -236,6 +237,7 @@ impl LLMProvider {
             "builtin-ai" | "local-llama" | "localllama" => Ok(Self::BuiltInAI),
             "custom-openai" => Ok(Self::CustomOpenAI),
             "claude-code" => Ok(Self::ClaudeCode),
+            "chatgpt" => Ok(Self::ChatgptAccount),
             _ => Err(format!("Unsupported LLM provider: {}", s)),
         }
     }
@@ -281,10 +283,18 @@ pub(crate) async fn generate_summary(
         }
     }
 
-    // Claude Code CLI: same path Chat uses, no API key.
-    if provider == &LLMProvider::ClaudeCode {
+    // Account-backed providers use the same session paths as meeting chat.
+    if matches!(provider, LLMProvider::ClaudeCode | LLMProvider::ChatgptAccount) {
         let prompt = format!("{}\n\n{}", system_prompt, user_prompt);
-        let run = crate::chat::run_claude(&prompt, "sonnet", &[], std::time::Duration::from_secs(600));
+        let run = async {
+            let timeout = std::time::Duration::from_secs(600);
+            if provider == &LLMProvider::ClaudeCode {
+                crate::chat::run_claude(&prompt, "sonnet", &[], timeout).await
+            } else {
+                let data = app_data_dir.ok_or("Couldn't open Graphite's account settings.")?;
+                crate::chatgpt_account::run(&prompt, data, timeout).await
+            }
+        };
         let content = match cancellation_token {
             Some(token) => tokio::select! {
                 _ = token.cancelled() => return Err("Summary generation was cancelled".to_string()),
@@ -361,7 +371,7 @@ pub(crate) async fn generate_summary(
             );
             ("https://api.anthropic.com/v1/messages".to_string(), header_map)
         }
-        LLMProvider::ClaudeCode => unreachable!("ClaudeCode is handled before this match statement"),
+        LLMProvider::ClaudeCode | LLMProvider::ChatgptAccount => unreachable!("Account providers are handled above"),
         LLMProvider::BuiltInAI => {
             // This case is handled earlier with early returns
             unreachable!("BuiltInAI is handled before this match statement")
@@ -938,7 +948,8 @@ fn provider_name(provider: &LLMProvider) -> &str {
         LLMProvider::Groq => "Groq",
         LLMProvider::Ollama => "Ollama",
         LLMProvider::BuiltInAI => "Built-in AI",
-        LLMProvider::ClaudeCode => "Claude Code",
+        LLMProvider::ClaudeCode => "Claude",
+        LLMProvider::ChatgptAccount => "ChatGPT",
         LLMProvider::OpenRouter => "OpenRouter",
         LLMProvider::CustomOpenAI => "Custom OpenAI",
     }

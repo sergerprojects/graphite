@@ -1,12 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
 
 export type ChatModel = 'haiku' | 'sonnet' | 'opus';
+export type ChatProvider = 'claude' | 'chatgpt';
+export type ChatProviderStatus = 'ready' | 'signed_out' | 'missing' | 'unavailable';
 export interface ChatTurn {
   role: 'user' | 'assistant';
   text: string;
 }
 
-/** Ask Claude (the user's own Claude Code login) about the meeting, live or finished. */
+/** Ask the selected provider about the meeting, live or finished. */
 export async function askMeeting(args: {
   question: string;
   transcript: string;
@@ -15,10 +17,19 @@ export async function askMeeting(args: {
   attendees: string[];
   history: ChatTurn[];
   model: ChatModel;
+  provider: ChatProvider;
   /** True once the meeting is over: answers look back at the whole call. */
   finished?: boolean;
 }): Promise<string> {
   return invoke<string>('meeting_chat', args);
+}
+
+export function chatProviderStatus(provider: ChatProvider): Promise<ChatProviderStatus> {
+  return invoke<ChatProviderStatus>('chat_provider_status', { provider });
+}
+
+export function signInChatProvider(provider: ChatProvider): Promise<void> {
+  return invoke<void>('chat_provider_sign_in', { provider });
 }
 
 export async function openExternal(url: string): Promise<void> {

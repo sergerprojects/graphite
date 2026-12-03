@@ -38,6 +38,17 @@ impl SettingsRepository {
         Ok(setting)
     }
 
+    pub async fn ensure_default_summary_config(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO settings (id, provider, model, whisperModel)
+             VALUES ('1', 'claude-code', 'sonnet', 'large-v3')
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn save_model_config(
         pool: &SqlitePool,
         provider: &str,
@@ -85,7 +96,7 @@ impl SettingsRepository {
             "ollama" => "ollamaApiKey",
             "groq" => "groqApiKey",
             "openrouter" => "openRouterApiKey",
-            "builtin-ai" | "claude-code" => return Ok(()), // No API key needed
+            "builtin-ai" | "claude-code" | "chatgpt" => return Ok(()), // No API key needed
             _ => {
                 return Err(sqlx::Error::Protocol(
                     format!("Invalid provider: {}", provider).into(),
@@ -123,7 +134,7 @@ impl SettingsRepository {
             "groq" => "groqApiKey",
             "claude" => "anthropicApiKey",
             "openrouter" => "openRouterApiKey",
-            "builtin-ai" | "claude-code" => return Ok(None), // No API key needed
+            "builtin-ai" | "claude-code" | "chatgpt" => return Ok(None), // No API key needed
             _ => {
                 return Err(sqlx::Error::Protocol(
                     format!("Invalid provider: {}", provider).into(),
@@ -344,5 +355,42 @@ impl SettingsRepository {
         .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fresh_summary_config_defaults_to_claude_and_preserves_a_local_choice() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        SettingsRepository::ensure_default_summary_config(&pool).await.unwrap();
+        let config = SettingsRepository::get_model_config(&pool).await.unwrap().unwrap();
+        assert_eq!((config.provider.as_str(), config.model.as_str()), ("claude-code", "sonnet"));
+
+        SettingsRepository::save_model_config(&pool, "builtin-ai", "qwen3.5:2b", "large-v3", None)
+            .await
+            .unwrap();
+        SettingsRepository::ensure_default_summary_config(&pool).await.unwrap();
+        let config = SettingsRepository::get_model_config(&pool).await.unwrap().unwrap();
+        assert_eq!((config.provider.as_str(), config.model.as_str()), ("builtin-ai", "qwen3.5:2b"));
+    }
+
+    #[tokio::test]
+    async fn restores_chatgpt_summary_preferences_without_an_api_key() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        SettingsRepository::save_model_config(&pool, "chatgpt", "default", "large-v3", None)
+            .await
+            .unwrap();
+        let config = SettingsRepository::get_model_config(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((config.provider.as_str(), config.model.as_str()), ("chatgpt", "default"));
+        assert_eq!(SettingsRepository::get_api_key(&pool, &config.provider).await.unwrap(), None);
     }
 }

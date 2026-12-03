@@ -5,6 +5,7 @@
 //! disabled, in a scratch directory, with a minimal environment.
 
 use serde::Deserialize;
+use tauri::{AppHandle, Manager};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -36,6 +37,10 @@ pub(crate) fn find_claude() -> Option<PathBuf> {
     if found.is_some() {
         return found;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(binary) = find_claude_desktop(&h) {
+        return Some(binary);
+    }
     #[cfg(windows)]
     {
         // The installer also ships a .cmd shim; `where` finds either.
@@ -53,6 +58,98 @@ pub(crate) fn find_claude() -> Option<PathBuf> {
             .ok()?;
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (!path.is_empty() && PathBuf::from(&path).exists()).then(|| PathBuf::from(path))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn find_claude_desktop(home: &Path) -> Option<PathBuf> {
+    let packages = home.join("Library/Application Support/Claude/claude-code");
+    std::fs::read_dir(packages).ok()?.flatten()
+        .flat_map(|version| {
+            let number = version.file_name().to_string_lossy().split('.')
+                .map(|part| part.parse::<u32>().unwrap_or_default())
+                .collect::<Vec<_>>();
+            std::fs::read_dir(version.path()).into_iter().flatten().flatten()
+                .map(move |entry| (number.clone(), entry.path().join("claude.app/Contents/MacOS/claude")))
+        })
+        .filter(|(_, path)| path.is_file())
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, path)| path)
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatProvider {
+    Claude,
+    Chatgpt,
+}
+
+impl ChatProvider {
+    fn executable(self) -> Option<PathBuf> {
+        match self {
+            Self::Claude => find_claude(),
+            Self::Chatgpt => crate::chatgpt_account::find_codex(),
+        }
+    }
+}
+
+async fn claude_signed_in(executable: &Path) -> Result<bool, String> {
+    let mut command = claude_command(executable, &["auth", "status", "--json"]);
+    command.stdin(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let out = tokio::time::timeout(Duration::from_secs(12), command.output())
+        .await.map_err(|_| "Claude account check timed out.")?
+        .map_err(|_| "Couldn't check the Claude account.")?;
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| "Couldn't check the Claude account.")?;
+    value["loggedIn"].as_bool().ok_or_else(|| "Couldn't check the Claude account.".into())
+}
+
+#[tauri::command]
+pub async fn chat_provider_status(app: AppHandle, provider: ChatProvider) -> &'static str {
+    let Some(executable) = provider.executable() else { return "missing" };
+    let connected = match provider {
+        ChatProvider::Claude => claude_signed_in(&executable).await,
+        ChatProvider::Chatgpt => match app.path().app_data_dir() {
+            Ok(data) => crate::chatgpt_account::status(&executable, &data).await,
+            Err(_) => return "unavailable",
+        },
+    };
+    match connected {
+        Ok(true) => "ready",
+        Ok(false) => "signed_out",
+        Err(_) => "unavailable",
+    }
+}
+
+#[tauri::command]
+pub async fn chat_provider_sign_in(app: AppHandle, provider: ChatProvider) -> Result<(), String> {
+    static SIGN_IN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SIGN_IN.try_lock().map_err(|_| "A browser sign-in is already open.")?;
+    let executable = provider.executable().ok_or("Install the provider app and try again.")?;
+    match provider {
+        ChatProvider::Chatgpt => {
+            let data = app.path().app_data_dir().map_err(|_| "Couldn't open Graphite's account settings.")?;
+            crate::chatgpt_account::sign_in(&executable, &data).await
+        }
+        ChatProvider::Claude => {
+            if claude_signed_in(&executable).await.unwrap_or(false) {
+                return Ok(());
+            }
+            let mut command = claude_command(&executable, &["auth", "login", "--claudeai"]);
+            command.stdin(Stdio::null()).stdout(Stdio::null());
+            #[cfg(windows)]
+            command.creation_flags(0x08000000);
+            let status = tokio::time::timeout(Duration::from_secs(180), command.status())
+                .await.map_err(|_| "Claude sign-in expired. Try again.")?
+                .map_err(|_| "Couldn't open Claude sign-in.")?;
+            if status.success() && claude_signed_in(&executable).await? {
+                Ok(())
+            } else {
+                Err("Claude sign-in was incomplete. Try again and choose your work account.".into())
+            }
+        }
     }
 }
 
@@ -120,6 +217,8 @@ The transcript is machine-made and may contain mishearings.\n\n",
 
 #[tauri::command]
 pub async fn meeting_chat(
+    app: AppHandle,
+    provider: Option<ChatProvider>,
     question: String,
     transcript: String,
     notes: String,
@@ -139,7 +238,13 @@ pub async fn meeting_chat(
     };
     let prompt = build_prompt(&question, &transcript, &notes, &title, &attendees, &history, finished.unwrap_or(false));
 
-    run_claude(&prompt, model, &[], TIMEOUT).await
+    match provider.unwrap_or(ChatProvider::Claude) {
+        ChatProvider::Claude => run_claude(&prompt, model, &[], TIMEOUT).await,
+        ChatProvider::Chatgpt => {
+            let data = app.path().app_data_dir().map_err(|_| "Couldn't open Graphite's account settings.")?;
+            crate::chatgpt_account::run(&prompt, &data, TIMEOUT).await
+        }
+    }
 }
 
 /// Run the user's Claude Code CLI headlessly with a prompt on stdin. With no
@@ -152,7 +257,7 @@ pub async fn run_claude(
     timeout: Duration,
 ) -> Result<String, String> {
     let claude = find_claude().ok_or_else(|| {
-        "Claude Code isn't installed on this computer. Install it from claude.com/claude-code, sign in once in Terminal, then try again."
+        "Install Claude, open its Code tab once, then choose Claude in Graphite."
             .to_string()
     })?;
     let mut cmd = Command::new(&claude);
@@ -187,7 +292,7 @@ pub async fn run_claude(
 
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.contains("Failed to authenticate") || text.contains("Invalid API key") {
-        return Err("Claude Code isn't signed in. Open Terminal, run `claude` once to sign in, then try again.".to_string());
+        return Err("Claude is signed out. Sign in from Graphite and try again.".to_string());
     }
     if !out.status.success() || text.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr);
