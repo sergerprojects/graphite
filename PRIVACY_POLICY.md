@@ -1,17 +1,17 @@
 # Graphite privacy policy
 
-Graphite is a Mac app that runs on your computer. This describes what it does with your data.
+Graphite runs on your computer. This describes what it does with your data.
 
-## What stays on your Mac
-- Transcripts, notes, summaries, folders, snapshots of shared screens and settings.
+## What is stored on your computer
+- Transcripts, notes, summaries, folders, snapshots of shared screens and settings. Cloud AI requests can send some of this text as described below.
 - Audio is analysed in memory and **not saved** unless you turn on "Keep audio files" in Settings.
 - Voice fingerprints used to tell speakers apart are kept only for the length of the meeting's end-of-meeting pass, next to that meeting. If you switch on "Remember voices", fingerprints of people the call app named are also kept in `~/.graphite/voices.json` until you press "Forget remembered voices" or delete that file.
 - There is no analytics, tracking or crash reporting.
 
-## What leaves your Mac
-- **Model downloads.** The speech model (Hugging Face) and voice models (GitHub) are downloaded once.
+## Network use
+- **Model downloads.** Graphite downloads the speech model for transcription. Optional voice and local summary models download when you choose them.
 - **Update check.** Once a day Graphite asks GitHub for the latest release number. It sends no personal data.
-- **Summaries and chat.** When a meeting ends, and when you ask a question in chat, the transcript text is sent to Claude through the Claude Code login on your Mac, under your own Anthropic account and terms. Nothing else is sent.
+- **Summaries and chat.** For Claude or ChatGPT, Graphite sends the meeting transcript and relevant text to the provider you choose, under your own account. Depending on the request, this can include notes, the meeting title, attendee names, your question, and earlier messages in the chat. These requests do not send audio or screen snapshots. A local summary model processes the summary on your computer.
 - **Calendar.** If you connect a private iCal link or Google credentials, Graphite reads your calendar from that source. It never changes events.
 
 ## Permissions
