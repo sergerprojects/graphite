@@ -2,11 +2,34 @@ use anyhow::{anyhow, Result};
 use silero_rs::{VadConfig, VadSession, VadTransition};
 use log::{debug, info, warn};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::Duration;
 
 /// Silero VAD only operates at 16kHz; input is resampled to this rate, and every
 /// sample count and timestamp inside this module is expressed in it.
 const VAD_SAMPLE_RATE: u32 = 16000;
+const FRAME_MS: u32 = 30;
+const PRE_SPEECH_PAD_MS: u32 = 300;
+const POST_SPEECH_PAD_MS: u32 = 400;
+const DEFAULT_MIN_SPEECH_MS: u32 = 250;
+const LIVE_MIN_SPEECH_MS: u32 = 120;
+
+/// Silero confirms speech after the first full frame beyond the configured limit.
+fn onset_confirmation_frames(min_speech_ms: u32) -> u32 {
+    min_speech_ms / FRAME_MS + 1
+}
+
+pub(super) struct DetectedSpeech {
+    pub segment: SpeechSegment,
+    pub voiced_ms: Range<f64>,
+}
+
+impl DetectedSpeech {
+    pub fn is_short(&self) -> bool {
+        self.voiced_ms.end - self.voiced_ms.start
+            < f64::from(onset_confirmation_frames(DEFAULT_MIN_SPEECH_MS) * FRAME_MS)
+    }
+}
 
 /// Represents a complete speech segment detected by VAD
 #[derive(Debug, Clone)]
@@ -23,17 +46,31 @@ pub struct ContinuousVadProcessor {
     chunk_size: usize,
     sample_rate: u32,
     buffer: Vec<f32>,
-    speech_segments: VecDeque<SpeechSegment>,
+    speech_segments: VecDeque<DetectedSpeech>,
     current_speech: Vec<f32>,
     in_speech: bool,
     processed_samples: usize,
     speech_start_sample: usize,
+    voiced_start_ms: f64,
+    minimum_speech_ms: u32,
     // State tracking for smart logging
     last_logged_state: bool,
 }
 
 impl ContinuousVadProcessor {
     pub fn new(input_sample_rate: u32, redemption_time_ms: u32) -> Result<Self> {
+        Self::with_minimum(input_sample_rate, redemption_time_ms, DEFAULT_MIN_SPEECH_MS)
+    }
+
+    pub(super) fn new_live(input_sample_rate: u32, redemption_time_ms: u32) -> Result<Self> {
+        Self::with_minimum(input_sample_rate, redemption_time_ms, LIVE_MIN_SPEECH_MS)
+    }
+
+    fn with_minimum(
+        input_sample_rate: u32,
+        redemption_time_ms: u32,
+        minimum_speech_ms: u32,
+    ) -> Result<Self> {
         crate::ensure_onnx_runtime_available()?;
 
         // Use STRICT settings to prevent silence from reaching Whisper
@@ -52,22 +89,15 @@ impl ContinuousVadProcessor {
         // latency. A qualifying silence is still required; bounded uninterrupted-
         // speech delivery is tracked in #756.
         config.redemption_time = Duration::from_millis(redemption_time_ms as u64);
-        config.pre_speech_pad = Duration::from_millis(300);   // Pre-speech padding for context
-        config.post_speech_pad = Duration::from_millis(400);  // Increased: more context at end
-
-        // CRITICAL FIX: Increased min_speech_time to prevent tiny 40ms fragments
-        // Previous: 100ms allowed too-short segments that Whisper rejects
-        // New: 250ms ensures segments are substantial enough for Whisper (>100ms requirement)
-        config.min_speech_time = Duration::from_millis(250);  // Prevent tiny fragments
-
-        debug!("Creating VAD session with: sample_rate={}Hz, redemption={}ms, min_speech={}ms, input_rate={}Hz",
-               VAD_SAMPLE_RATE, redemption_time_ms, 250, input_sample_rate);
+        config.pre_speech_pad = Duration::from_millis(u64::from(PRE_SPEECH_PAD_MS));
+        config.post_speech_pad = Duration::from_millis(u64::from(POST_SPEECH_PAD_MS));
+        config.min_speech_time = Duration::from_millis(u64::from(minimum_speech_ms));
 
         let session = VadSession::new(config)
             .map_err(|e| anyhow!("Failed to create VAD session: {:?}", e))?;
 
         // VAD uses 30ms chunks at 16kHz (480 samples)
-        let vad_chunk_size = (VAD_SAMPLE_RATE as f32 * 0.03) as usize; // 480 samples
+        let vad_chunk_size = (VAD_SAMPLE_RATE * FRAME_MS / 1000) as usize; // 480 samples
 
         info!("VAD processor created: input={}Hz, vad={}Hz, chunk_size={} samples",
               input_sample_rate, VAD_SAMPLE_RATE, vad_chunk_size);
@@ -82,6 +112,8 @@ impl ContinuousVadProcessor {
             in_speech: false,
             processed_samples: 0,
             speech_start_sample: 0,
+            voiced_start_ms: 0.0,
+            minimum_speech_ms,
             // Initialize state tracking
             last_logged_state: false,
         })
@@ -90,6 +122,11 @@ impl ContinuousVadProcessor {
     /// Process incoming audio samples and return any complete speech segments
     /// Handles resampling from input sample rate to 16kHz for VAD processing
     pub fn process_audio(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
+        self.process_detected_audio(samples)
+            .map(|segments| segments.into_iter().map(|speech| speech.segment).collect())
+    }
+
+    pub(super) fn process_detected_audio(&mut self, samples: &[f32]) -> Result<Vec<DetectedSpeech>> {
         // Resample to 16kHz if needed
         let resampled_audio = if self.sample_rate == 16000 {
             samples.to_vec()
@@ -170,6 +207,11 @@ impl ContinuousVadProcessor {
 
     /// Flush any remaining audio and return final speech segments
     pub fn flush(&mut self) -> Result<Vec<SpeechSegment>> {
+        self.flush_detected()
+            .map(|segments| segments.into_iter().map(|speech| speech.segment).collect())
+    }
+
+    pub(super) fn flush_detected(&mut self) -> Result<Vec<DetectedSpeech>> {
         debug!("VAD flush: in_speech={}, current_speech_len={}, buffer_len={}, speech_segments_queued={}",
               self.in_speech, self.current_speech.len(), self.buffer.len(), self.speech_segments.len());
 
@@ -228,7 +270,10 @@ impl ContinuousVadProcessor {
                 confidence: 0.8, // Estimated confidence for forced end
             };
 
-            self.speech_segments.push_back(segment);
+            self.speech_segments.push_back(DetectedSpeech {
+                segment,
+                voiced_ms: self.voiced_start_ms..end_ms,
+            });
             self.current_speech.clear();
             self.in_speech = false;
         }
@@ -278,6 +323,12 @@ impl ContinuousVadProcessor {
                     // surfaced once per recording, on the final segment — which landed at
                     // ~2x the file duration and sorted to the end of the transcript.
                     self.speech_start_sample = timestamp_ms * VAD_SAMPLE_RATE as usize / 1000;
+                    // Pin the unpadded start to the confirmed frame. Adding pre-roll
+                    // to the padded start would mismeasure speech near recording start.
+                    let confirmation_samples =
+                        onset_confirmation_frames(self.minimum_speech_ms) as usize * self.chunk_size;
+                    self.voiced_start_ms = self.processed_samples.saturating_sub(confirmation_samples)
+                        as f64 * 1000.0 / f64::from(VAD_SAMPLE_RATE);
                     self.current_speech.clear();
                 }
                 VadTransition::SpeechEnd { start_timestamp_ms, end_timestamp_ms, samples } => {
@@ -306,7 +357,11 @@ impl ContinuousVadProcessor {
                         info!("VAD: Completed speech segment: {:.1}ms duration, {} samples",
                               end_timestamp_ms - start_timestamp_ms, segment.samples.len());
 
-                        self.speech_segments.push_back(segment);
+                        self.speech_segments.push_back(DetectedSpeech {
+                            segment,
+                            voiced_ms: self.voiced_start_ms
+                                ..end_timestamp_ms.saturating_sub(POST_SPEECH_PAD_MS as usize) as f64,
+                        });
                     }
 
                     self.current_speech.clear();
@@ -484,6 +539,24 @@ mod tests {
         }
 
         samples
+    }
+
+    #[test]
+    fn short_live_voice_uses_unpadded_duration_and_preserves_the_batch_threshold() {
+        assert_eq!(onset_confirmation_frames(LIVE_MIN_SPEECH_MS), 5);
+        assert_eq!(onset_confirmation_frames(DEFAULT_MIN_SPEECH_MS), 9);
+
+        let detected = |voiced_end| DetectedSpeech {
+            segment: SpeechSegment {
+                samples: vec![],
+                start_timestamp_ms: 200.0,
+                end_timestamp_ms: 1200.0,
+                confidence: 0.9,
+            },
+            voiced_ms: 500.0..voiced_end,
+        };
+        assert!(detected(740.0).is_short());
+        assert!(!detected(770.0).is_short());
     }
 
     #[test]

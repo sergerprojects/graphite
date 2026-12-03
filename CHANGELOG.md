@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.44
+- Add a Google Calendar invite by pasting its event link so Graphite can find it for the current recording or an upcoming meeting.
+- On Mac, Graphite saves sooner when it confirms you left a Google Meet call. Auto mode can start a new recording if you rejoin the same meeting after a confirmed stop.
+- Graphite handles quick speaker changes more clearly and uses the meeting roster to reconcile attendee aliases. Short, clear speech from your mic is less likely to be discarded.
+- Summaries use more reliable speaker evidence when assigning action items and leave ambiguous owners unspecified.
+
 ## 0.9.43
 - Live notes stay visible while you use chat or the transcript. Open the transcript from the recording dock, close chat without losing your place, or use **Join meeting** below the title when the calendar event has a call link.
 - Google Meet auto-stop now checks for an end screen in the meeting Graphite was watching. A missing Chrome recording indicator or a calendar slot ending is no longer enough to stop a call.

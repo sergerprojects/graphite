@@ -274,6 +274,12 @@ export interface CalendarWeek {
   updated_at: string | null;
   error: string | null;
   enabled: boolean;
+  can_add_by_link?: boolean;
+}
+
+/** Open an approved Google Calendar invite by its event link. */
+export async function addCalendarInvite(link: string): Promise<CalendarEvent> {
+  return invoke<CalendarEvent>('calendar_add_by_link', { link });
 }
 
 /** Today (past events included) through the next 7 days, oldest first. */

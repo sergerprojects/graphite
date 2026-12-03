@@ -16,6 +16,7 @@ pub mod ical;
 pub mod mic_activity;
 pub mod people;
 pub mod poller;
+mod recovery;
 pub mod silence;
 
 use chrono::{DateTime, Duration, NaiveTime, TimeZone, Utc};
@@ -138,6 +139,8 @@ pub(crate) struct CalendarState {
     status: RwLock<CalendarStatus>,
     /// All timed events from now-15min through end of tomorrow (local).
     pub(crate) upcoming: RwLock<Vec<CalendarEvent>>,
+    /// Serializes reads and atomic replacements of the recovered-event file.
+    recovered: Mutex<()>,
     pending: Mutex<Option<(CalendarEvent, DateTime<Utc>)>>,
     /// Event ids recorded or dismissed this app session (auto-record skips them).
     excluded: Mutex<HashSet<String>>,
@@ -155,6 +158,7 @@ pub(crate) static STATE: Lazy<CalendarState> = Lazy::new(|| CalendarState {
         source: None,
     }),
     upcoming: RwLock::new(Vec::new()),
+    recovered: Mutex::new(()),
     pending: Mutex::new(None),
     excluded: Mutex::new(HashSet::new()),
     attach_running: Mutex::new(None),
@@ -303,12 +307,13 @@ pub struct WeekView {
     /// Plain-language problem with the last refresh, if any.
     pub error: Option<String>,
     pub enabled: bool,
+    pub can_add_by_link: bool,
 }
 
 /// Everything from the start of today through the next 7 days (past events included), oldest first.
 #[tauri::command]
 pub async fn calendar_week() -> WeekView {
-    let mut events = STATE.upcoming.read().await.clone();
+    let mut events = recovery::presented_events().await;
     events.sort_by(|a, b| a.start.cmp(&b.start));
     let status = STATE.status.read().await.clone();
     WeekView {
@@ -316,6 +321,7 @@ pub async fn calendar_week() -> WeekView {
         updated_at: STATE.updated_at.read().await.clone(),
         error: status.reason.clone(),
         enabled: status.enabled,
+        can_add_by_link: matches!(client().await.as_deref(), Some(Source::Claude(_))),
     }
 }
 
@@ -329,6 +335,12 @@ pub async fn calendar_refresh(app: tauri::AppHandle<tauri::Wry>) -> WeekView {
         STATE.status.write().await.reason = Some(e.to_string());
     }
     calendar_week().await
+}
+
+/// Read a linked Google Calendar event and keep it in the local views for this week.
+#[tauri::command]
+pub async fn calendar_add_by_link(link: String) -> Result<CalendarEvent, String> {
+    recovery::add(&link).await
 }
 
 /// The calendar event a saved meeting was matched to, if any.
@@ -667,15 +679,17 @@ fn write_event_to_metadata(folder: &Path, event_json: &Value) -> anyhow::Result<
 }
 
 /// Apply the live "Speaker N = person" choices (speaker_names.json in the recording folder) to the saved transcript.
-async fn apply_speaker_names(pool: &SqlitePool, meeting_id: &str, folder: Option<&Path>) {
-    let Some(folder) = folder else { return };
-    let Ok(raw) = std::fs::read_to_string(folder.join("speaker_names.json")) else { return };
-    let Ok(names) = serde_json::from_str::<std::collections::HashMap<String, String>>(&raw) else { return };
+async fn apply_speaker_names(pool: &SqlitePool, meeting_id: &str, folder: Option<&Path>) -> HashSet<String> {
+    let mut manual_names = HashSet::new();
+    let Some(folder) = folder else { return manual_names };
+    let Ok(raw) = std::fs::read_to_string(folder.join("speaker_names.json")) else { return manual_names };
+    let Ok(names) = serde_json::from_str::<std::collections::HashMap<String, String>>(&raw) else { return manual_names };
     for (label, name) in names {
         let name = name.trim();
         if name.is_empty() || name == label || !label.starts_with("Speaker ") {
             continue;
         }
+        manual_names.insert(name.to_owned());
         if let Err(e) = sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND speaker = ?")
             .bind(name)
             .bind(meeting_id)
@@ -686,6 +700,45 @@ async fn apply_speaker_names(pool: &SqlitePool, meeting_id: &str, folder: Option
             log::warn!("Calendar: failed to apply speaker name for {}: {}", meeting_id, e);
         }
     }
+    manual_names
+}
+
+fn canonical_speaker_name(label: &str, attendees: &[CalendarAttendee], manual_names: &HashSet<String>) -> Option<String> {
+    if manual_names.contains(label) || matches!(label, "You" | "Others" | "Unknown speaker") || label.starts_with("Speaker ") {
+        return None;
+    }
+    let mut matches = attendees.iter().filter(|attendee| crate::capture::names::matches_attendee(label, attendee));
+    let attendee = matches.next()?;
+    if attendee.is_self || matches.next().is_some() {
+        return None;
+    }
+    let name = people::lookup(&attendee.email).unwrap_or_else(|| attendee.name.trim().to_owned());
+    (!name.is_empty() && name != label).then_some(name)
+}
+
+async fn canonicalize_saved_speaker_names(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    attendees: &[CalendarAttendee],
+    manual_names: &HashSet<String>,
+) -> Result<(), sqlx::Error> {
+    let mut transaction = pool.begin().await?;
+    let labels = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT speaker FROM transcripts WHERE meeting_id = ? AND speaker IS NOT NULL",
+    )
+    .bind(meeting_id)
+    .fetch_all(&mut *transaction)
+    .await?;
+    for label in labels {
+        let Some(name) = canonical_speaker_name(&label, attendees, manual_names) else { continue };
+        sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND speaker = ?")
+            .bind(name)
+            .bind(meeting_id)
+            .bind(label)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    transaction.commit().await
 }
 
 /// Called after a meeting row is created. Attaches the prompt-started event
@@ -698,7 +751,7 @@ pub async fn attach_to_saved_meeting(
     meeting_title: &str,
     folder_path: Option<&str>,
 ) -> Option<String> {
-    apply_speaker_names(pool, meeting_id, folder_path.map(Path::new)).await;
+    let manual_speaker_names = apply_speaker_names(pool, meeting_id, folder_path.map(Path::new)).await;
     if let Some(f) = folder_path.map(Path::new) {
         // Names the call app showed while people spoke (runs before manual choices are lost: it
         // only touches lines still labelled Others / Speaker N).
@@ -755,6 +808,10 @@ pub async fn attach_to_saved_meeting(
     }
 
     log::info!("Calendar: attached event {} to meeting {}", event.id, meeting_id);
+
+    if let Err(error) = canonicalize_saved_speaker_names(pool, meeting_id, &event.attendees, &manual_speaker_names).await {
+        log::warn!("Calendar: failed to normalize saved speaker names: {error}");
+    }
 
     // 1:1: show the other person by name instead of "Others".
     if let Some(name) = one_other_name(&event) {
@@ -927,13 +984,10 @@ pub async fn calendar_status() -> CalendarStatus {
 pub async fn calendar_upcoming() -> Vec<CalendarEvent> {
     let now = Utc::now();
     let horizon = now + Duration::hours(LOOKAHEAD_HOURS);
-    STATE
-        .upcoming
-        .read()
+    recovery::presented_events()
         .await
-        .iter()
+        .into_iter()
         .filter(|e| e.bounds().map_or(false, |(start, end)| end > now && start < horizon))
-        .cloned()
         .collect()
 }
 
@@ -942,13 +996,10 @@ pub async fn calendar_upcoming() -> Vec<CalendarEvent> {
 #[tauri::command]
 pub async fn calendar_agenda() -> Vec<CalendarEvent> {
     let now = Utc::now();
-    STATE
-        .upcoming
-        .read()
+    recovery::presented_events()
         .await
-        .iter()
+        .into_iter()
         .filter(|e| e.bounds().map_or(false, |(_, end)| end > now))
-        .cloned()
         .collect()
 }
 
@@ -1177,6 +1228,34 @@ mod tests {
         assert_eq!(other_count(&ev), Some(2));
         ev.attendees.iter_mut().for_each(|a| a.is_self = false);
         assert_eq!(other_count(&ev), None);
+    }
+
+    #[test]
+    fn saved_transcript_merges_only_unambiguous_non_manual_speaker_aliases() {
+        let person = |name: &str, email: &str, is_self| CalendarAttendee {
+            name: name.to_owned(),
+            email: email.to_owned(),
+            response_status: None,
+            organizer: false,
+            is_self,
+        };
+        let mut people = vec![
+            person("Fixture Person", "fixture.owner@sample.example", true),
+            person("Alex Rivera", "a.rivera@sample.example", false),
+        ];
+        let manual_names = HashSet::from(["My chosen label".to_owned()]);
+        assert_eq!(canonical_speaker_name("a.rivera", &people, &manual_names).as_deref(), Some("Alex Rivera"));
+        assert_eq!(canonical_speaker_name("A.RIVERA@sample.example", &people, &manual_names).as_deref(), Some("Alex Rivera"));
+        for unchanged in ["Alex Rivera", "fixture.owner", "You", "Others", "Unknown speaker", "Speaker 1", "No match"] {
+            assert_eq!(canonical_speaker_name(unchanged, &people, &manual_names), None);
+        }
+
+        people.push(person("My chosen label", "some.body@sample.example", false));
+        let manual_names = HashSet::from(["some.body".to_owned()]);
+        assert_eq!(canonical_speaker_name("some.body", &people, &manual_names), None);
+        people.push(person("Different invitee", "a.rivera@other.example", false));
+        assert_eq!(canonical_speaker_name("a.rivera", &people, &manual_names), None);
+        assert_eq!(canonical_speaker_name("a.rivera@sample.example", &people, &manual_names).as_deref(), Some("Alex Rivera"));
     }
 
     #[test]

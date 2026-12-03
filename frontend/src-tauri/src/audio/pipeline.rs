@@ -9,9 +9,9 @@ use super::batch_processor::AudioMetricsBatcher;
 use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 
 use super::devices::AudioDevice;
-use super::recording_state::{AudioChunk, AudioError, RecordingState, DeviceType};
+use super::recording_state::{source_for_interval, AudioChunk, AudioError, AudioSourceWindow, RecordingState, DeviceType};
 use super::audio_processing::{audio_to_mono, LoudnessNormalizer, NoiseSuppressionProcessor, HighPassFilter};
-use super::vad::{ContinuousVadProcessor};
+use super::vad::{ContinuousVadProcessor, DetectedSpeech};
 
 /// How long a silence must last before the VAD closes a speech segment, and
 /// therefore how long the audio clips handed to the ASR engine are.
@@ -25,6 +25,16 @@ use super::vad::{ContinuousVadProcessor};
 /// accumulated-speech-buffer warning threshold. Bounded live segmentation
 /// during continuous speech is tracked separately in #756.
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
+const SOURCE_WINDOW_MS: usize = 40;
+const CAPTURE_DIAGNOSTIC_SECONDS: usize = 5;
+const CAPTURE_SIGNAL_FLOOR: f64 = 1e-8;
+
+fn note_transcription_diagnostic(topic: &str, details: &str) {
+    if !cfg!(test) {
+        crate::capture::trace::note(topic, details);
+    }
+}
+
 
 /// Speaker labelling: a VAD segment is labelled "You" (Microphone) only when
 /// the mic energy over the segment exceeds the system-audio energy by this
@@ -159,24 +169,58 @@ impl AudioMixerRingBuffer {
         self.system_buffer.len() >= self.window_size_samples
     }
 
-    fn extract_window(&mut self) -> Option<(Vec<f32>, Vec<f32>)> {
+    fn extract_window(&mut self) -> Option<MixWindow> {
         self.can_mix().then(|| self.take_samples(self.window_size_samples))
     }
 
-    fn drain_tail(&mut self) -> Option<(Vec<f32>, Vec<f32>)> {
+    fn drain_tail(&mut self) -> Option<MixWindow> {
         let samples = self.mic_buffer.len().max(self.system_buffer.len());
         (samples > 0).then(|| self.take_samples(samples))
     }
 
-    fn take_samples(&mut self, samples: usize) -> (Vec<f32>, Vec<f32>) {
+    fn take_samples(&mut self, samples: usize) -> MixWindow {
         fn take(buffer: &mut VecDeque<f32>, samples: usize) -> Vec<f32> {
             let mut output: Vec<f32> = buffer.drain(..samples.min(buffer.len())).collect();
             output.resize(samples, 0.0);
             output
         }
-        (take(&mut self.mic_buffer, samples), take(&mut self.system_buffer, samples))
+        MixWindow {
+            mic_samples: samples.min(self.mic_buffer.len()),
+            mic: take(&mut self.mic_buffer, samples),
+            system: take(&mut self.system_buffer, samples),
+        }
     }
 
+}
+
+struct MixWindow {
+    mic: Vec<f32>,
+    system: Vec<f32>,
+    mic_samples: usize,
+}
+
+#[derive(Default)]
+struct CaptureDiagnostics {
+    start_sample: usize,
+    mic_samples: usize,
+    mic_signal_windows: u32,
+    vad_queued: u32,
+}
+
+impl CaptureDiagnostics {
+    fn flush(&mut self, end_sample: usize, sample_rate: u32) {
+        if self.start_sample == end_sample {
+            return;
+        }
+        let start_ms = self.start_sample * 1000 / sample_rate as usize;
+        let end_ms = end_sample * 1000 / sample_rate as usize;
+        let mic_ms = self.mic_samples * 1000 / sample_rate as usize;
+        note_transcription_diagnostic("transcript-capture", &format!(
+            "start_ms={start_ms} end_ms={end_ms} mic_ms={mic_ms} mic_signal_windows={} vad_queued={}",
+            self.mic_signal_windows, self.vad_queued,
+        ));
+        *self = Self { start_sample: end_sample, ..Self::default() };
+    }
 }
 
 /// Simple audio mixer without aggressive ducking
@@ -650,6 +694,7 @@ impl AudioCapture {
             timestamp,
             chunk_id,
             device_type: self.device_type.clone(),
+            source_windows: Vec::new(),
         };
 
         // NOTE: Raw audio is NOT sent to recording saver to prevent echo
@@ -734,6 +779,9 @@ pub struct AudioPipeline {
     // Per mixed window (mic, system) mean-square energy, indexed by window number,
     // used to label VAD segments as You (mic) / Others (system)
     window_energies: Vec<(f64, f64)>,
+    source_windows: Vec<AudioSourceWindow>,
+    mixed_samples: usize,
+    capture_diagnostics: CaptureDiagnostics,
 }
 
 impl AudioPipeline {
@@ -783,7 +831,7 @@ impl AudioPipeline {
         // deliberately diverge. Bounded live segments under continuous speech
         // are tracked in #756.
         let vad_processor =
-            ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
+            ContinuousVadProcessor::new_live(sample_rate, VAD_REDEMPTION_TIME_MS)?;
         info!(
             "VAD-driven pipeline: segments dispatched per speech burst (redemption_time={}ms)",
             VAD_REDEMPTION_TIME_MS
@@ -813,6 +861,9 @@ impl AudioPipeline {
             mixer,
             recording_sender_for_mixed: None,  // Will be set by manager
             window_energies: Vec::new(),
+            source_windows: Vec::new(),
+            mixed_samples: 0,
+            capture_diagnostics: CaptureDiagnostics::default(),
         })
     }
 
@@ -864,8 +915,8 @@ impl AudioPipeline {
                     // System audio remains raw
                     last_chunk_timestamp = chunk.timestamp;
                     self.ring_buffer.add_samples(chunk.device_type, chunk.data);
-                    while let Some((mic, system)) = self.ring_buffer.extract_window() {
-                        self.process_mix_window(&mic, &system, last_chunk_timestamp);
+                    while let Some(window) = self.ring_buffer.extract_window() {
+                        self.process_mix_window(window, last_chunk_timestamp);
                     }
                 }
                 Ok(None) => {
@@ -880,10 +931,10 @@ impl AudioPipeline {
         }
 
         // Drain raw audio first. The final capture window is often shorter than 600ms.
-        if let Some((mic, system)) = self.ring_buffer.drain_tail() {
-            self.process_mix_window(&mic, &system, last_chunk_timestamp);
+        if let Some(window) = self.ring_buffer.drain_tail() {
+            self.process_mix_window(window, last_chunk_timestamp);
         }
-        match self.vad_processor.flush() {
+        match self.vad_processor.flush_detected() {
             Ok(segments) => {
                 for segment in segments {
                     self.queue_segment(segment);
@@ -892,26 +943,54 @@ impl AudioPipeline {
             Err(e) => warn!("Failed to flush VAD processor: {}", e),
         }
 
+        self.capture_diagnostics.flush(self.mixed_samples, self.sample_rate);
         info!("VAD-driven audio pipeline ended");
         Ok(())
     }
 
-    fn process_mix_window(&mut self, mic: &[f32], system: &[f32], timestamp: f64) {
-        self.window_energies.push((mean_square(mic), mean_square(system)));
+    fn process_mix_window(&mut self, window: MixWindow, timestamp: f64) {
+        let MixWindow { mic, system, mic_samples } = window;
+        self.window_energies.push((mean_square(&mic), mean_square(&system)));
+        self.capture_diagnostics.mic_samples += mic_samples;
+        let source_frames = (self.sample_rate as usize * SOURCE_WINDOW_MS / 1000).max(1);
+        for (index, (mic, system)) in mic.chunks(source_frames).zip(system.chunks(source_frames)).enumerate() {
+            let start = self.mixed_samples + index * source_frames;
+            let mic_energy = mean_square(mic);
+            if mic_energy >= CAPTURE_SIGNAL_FLOOR {
+                self.capture_diagnostics.mic_signal_windows += 1;
+            }
+            self.source_windows.push(AudioSourceWindow {
+                start: start as f64 / f64::from(self.sample_rate),
+                end: (start + mic.len()) as f64 / f64::from(self.sample_rate),
+                mic_energy,
+                system_energy: mean_square(system),
+            });
+        }
+        self.mixed_samples += mic.len();
+
         // Capture already normalizes the mic. Keep system audio at its natural level.
-        let mixed = self.mixer.mix_window(mic, system);
-        match self.vad_processor.process_audio(&mixed) {
+        let mixed = self.mixer.mix_window(&mic, &system);
+        match self.vad_processor.process_detected_audio(&mixed) {
             Ok(segments) => {
-                // Base stop decisions on audio detection, even while speech is still
-                // accumulating or transcription is busy.
-                if self.vad_processor.speech_active() || !segments.is_empty() {
+                // A completed candidate counts as speech only if it passes the local turn gate.
+                if self.vad_processor.speech_active() {
                     crate::calendar::silence::note_speech();
                 }
                 for segment in segments {
                     self.queue_segment(segment);
                 }
             }
-            Err(e) => warn!("VAD error: {}", e),
+            Err(e) => {
+                warn!("VAD error: {}", e);
+                note_transcription_diagnostic("transcript-vad", &format!(
+                    "end_ms={} outcome=error", self.mixed_samples * 1000 / self.sample_rate as usize,
+                ));
+            }
+        }
+        if self.mixed_samples - self.capture_diagnostics.start_sample
+            >= self.sample_rate as usize * CAPTURE_DIAGNOSTIC_SECONDS
+        {
+            self.capture_diagnostics.flush(self.mixed_samples, self.sample_rate);
         }
 
         if let Some(sender) = &self.recording_sender_for_mixed {
@@ -921,27 +1000,54 @@ impl AudioPipeline {
                 timestamp,
                 chunk_id: self.chunk_id_counter,
                 device_type: DeviceType::Microphone,
+                source_windows: Vec::new(),
             });
         }
     }
 
-    fn queue_segment(&mut self, segment: super::vad::SpeechSegment) {
-        // Both providers accept at least 50ms of audio (800 samples at 16kHz).
+    fn queue_segment(&mut self, detected: DetectedSpeech) {
+        let is_short = detected.is_short();
+        let segment = detected.segment;
+        // Both providers accept at least 50ms of input (800 samples at 16kHz).
         if segment.samples.len() < 800 {
             return;
         }
-        let speaker = self.label_speaker(segment.start_timestamp_ms, segment.end_timestamp_ms);
+        let start_sec = segment.start_timestamp_ms / 1000.0;
+        let end_sec = segment.end_timestamp_ms / 1000.0;
+        let start_index = self.source_windows.partition_point(|window| window.end <= start_sec);
+        let end_index = self.source_windows.partition_point(|window| window.start < end_sec);
+        let source_windows = &self.source_windows[start_index..end_index];
+        let speaker = if is_short {
+            let local = source_for_interval(
+                source_windows, detected.voiced_ms.start / 1000.0, detected.voiced_ms.end / 1000.0,
+            ) == Some(DeviceType::Microphone);
+            let outcome = if local { "short_local_queued" } else { "short_not_clear_local" };
+            note_transcription_diagnostic("transcript-vad", &format!(
+                "start_ms={:.0} end_ms={:.0} outcome={outcome}",
+                detected.voiced_ms.start, detected.voiced_ms.end,
+            ));
+            if !local {
+                return;
+            }
+            DeviceType::Microphone
+        } else {
+            self.label_speaker(segment.start_timestamp_ms, segment.end_timestamp_ms)
+        };
+
+        crate::calendar::silence::note_speech();
         let chunk = AudioChunk {
             data: segment.samples,
             sample_rate: 16000,
-            timestamp: segment.start_timestamp_ms / 1000.0,
+            timestamp: start_sec,
             chunk_id: self.chunk_id_counter,
             device_type: speaker,
+            source_windows: source_windows.to_vec(),
         };
         if let Err(e) = self.transcription_sender.send(chunk) {
             warn!("Failed to send VAD segment: {}", e);
         } else {
             self.chunk_id_counter += 1;
+            self.capture_diagnostics.vad_queued += 1;
         }
     }
 
@@ -1082,7 +1188,7 @@ mod tests {
         ].into_iter().enumerate() {
             capture_tx.send(AudioChunk {
                 data: audio, sample_rate: rate, timestamp: 0.0, chunk_id: index as u64,
-                device_type: kind,
+                device_type: kind, source_windows: Vec::new(),
             }).unwrap();
         }
         drop(capture_tx);
@@ -1092,6 +1198,66 @@ mod tests {
         assert_eq!(final_window.data[..1600], vec![0.375; 1600]);
         assert_eq!(final_window.data[1600..], vec![0.25; 1600]);
         assert!(recording_rx.try_recv().is_err(), "shutdown should send the tail once");
+    }
+
+    #[tokio::test]
+    async fn short_voice_gate_accepts_only_clear_local_speech() {
+        use super::super::device_detection::InputDeviceKind;
+
+        let (_capture_tx, capture_rx) = mpsc::unbounded_channel();
+        let (transcription_tx, mut transcription_rx) = mpsc::unbounded_channel();
+        let mut pipeline = AudioPipeline::new(
+            capture_rx, transcription_tx, RecordingState::new(), 0, 16000,
+            "Fixture mic".into(), InputDeviceKind::Wired,
+            "Fixture system".into(), InputDeviceKind::Wired,
+        ).unwrap();
+
+        let speech = || DetectedSpeech {
+            segment: super::super::vad::SpeechSegment {
+                samples: vec![0.01; 16000],
+                start_timestamp_ms: 900.0,
+                end_timestamp_ms: 1900.0,
+                confidence: 0.9,
+            },
+            voiced_ms: 1200.0..1440.0,
+        };
+        let windows = |mic_energy, system_energy| (30..36).map(|i| AudioSourceWindow {
+            start: i as f64 * 0.04,
+            end: (i + 1) as f64 * 0.04,
+            mic_energy,
+            system_energy,
+        }).collect();
+
+        pipeline.source_windows = windows(1e-5, 1e-6);
+        pipeline.queue_segment(speech());
+        let recovered = transcription_rx.try_recv().unwrap();
+        assert_eq!(recovered.device_type, DeviceType::Microphone);
+        assert_eq!(recovered.source_for_interval(1.2, 1.44), Some(DeviceType::Microphone));
+
+        pipeline.source_windows = windows(1e-5, 1e-5);
+        pipeline.queue_segment(speech());
+        assert!(transcription_rx.try_recv().is_err(), "mixed candidate is ambiguous");
+
+        pipeline.source_windows = windows(1e-10, 1e-10);
+        pipeline.queue_segment(speech());
+        assert!(transcription_rx.try_recv().is_err(), "near silence must not reach recognition");
+
+        pipeline.source_windows = windows(1e-6, 1e-5);
+        pipeline.queue_segment(speech());
+        assert!(transcription_rx.try_recv().is_err(), "remote candidate retains the prior gate");
+    }
+
+    #[test]
+    fn interval_source_evidence_does_not_assign_adjacent_remote_speech_to_mic() {
+        let windows: Vec<_> = (0..10).map(|i| AudioSourceWindow {
+            start: i as f64 * 0.04,
+            end: (i + 1) as f64 * 0.04,
+            mic_energy: if i < 7 { 0.01 } else { 0.0 },
+            system_energy: if i < 7 { 0.0 } else { 0.01 },
+        }).collect();
+        assert_eq!(source_for_interval(&windows, 0.0, 0.24), Some(DeviceType::Microphone));
+        assert_eq!(source_for_interval(&windows, 0.29, 0.4), Some(DeviceType::System));
+        assert_eq!(source_for_interval(&windows, 0.0, 0.4), None);
     }
 
     const W: f64 = 600.0;

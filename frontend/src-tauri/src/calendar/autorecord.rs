@@ -12,6 +12,7 @@ use chrono::{DateTime, Duration, Local, Utc};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 use tauri::{AppHandle, Emitter, Runtime, Wry};
 use tauri_plugin_store::StoreExt;
 use tokio_util::sync::CancellationToken;
@@ -19,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use super::mic_activity::{self, MicDebounce, MicSample};
 use super::poller::{notify, MEETING_STARTING_EVENT};
 use super::{CalendarEvent, STATE};
-use crate::capture::{leave, trace::StopTrigger};
+use crate::capture::{leave, trace::{self, StopTrigger}};
 
 /// Frontend: start a recording (payload `{ event: CalendarEvent | null, title }`).
 pub const RECORD_REQUEST_EVENT: &str = "calendar-record-request";
@@ -37,6 +38,8 @@ const ADHOC_PROMPT_AFTER: Duration = Duration::seconds(20);
 const AUTO_STOP_AFTER_END: Duration = Duration::minutes(10);
 /// Forget an auto-start request if recording hasn't begun within this.
 const START_CONFIRM_TIMEOUT: Duration = Duration::seconds(90);
+/// Only a near-term rejoin during the same scheduled slot can resume recording.
+const RECONNECT_WINDOW: Duration = Duration::minutes(5);
 
 const STORE_FILE: &str = "recording_preferences.json";
 const STORE_KEY: &str = "calendar_record_mode";
@@ -70,6 +73,16 @@ impl RecordMode {
 
 static MODE: Lazy<std::sync::RwLock<RecordMode>> = Lazy::new(|| std::sync::RwLock::new(RecordMode::default()));
 static CANCEL: Lazy<CancellationToken> = Lazy::new(CancellationToken::new);
+static CHECKING_RECONNECT: AtomicBool = AtomicBool::new(false);
+static RECONNECT_REQUEST: Mutex<Option<ResumeRequest>> = Mutex::new(None);
+
+/// Keep Chrome's call watcher awake while there is a reconnect to verify.
+pub(crate) fn watches_for_reconnect() -> bool {
+    CHECKING_RECONNECT.load(Ordering::Relaxed)
+        || RECONNECT_REQUEST.lock().is_ok_and(|request| {
+            request.as_ref().is_some_and(|request| Utc::now() < request.reconnect.expires_at)
+        })
+}
 
 fn current_mode() -> RecordMode {
     MODE.read().map(|m| *m).unwrap_or_default()
@@ -136,9 +149,11 @@ pub async fn set_calendar_record_mode<R: Runtime>(app: AppHandle<R>, mode: Strin
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Action {
+enum Action {
     /// Start recording this event now (mode auto).
     AutoStart(CalendarEvent),
+    /// Rejoin the same invite after a confirmed automatic mic-loss stop.
+    Resume(CalendarEvent, Reconnect),
     /// Show the regular "meeting starting" prompt (mode prompt).
     PromptEvent(CalendarEvent),
     /// Unmatched call: ask "Record this call?".
@@ -149,13 +164,60 @@ pub enum Action {
 
 #[derive(Debug, Clone)]
 struct AutoSession {
+    event_id: String,
     title: String,
     event_end: DateTime<Utc>,
     requested_at: DateTime<Utc>,
     confirmed: bool,
+    awaiting_resume_claim: bool,
 }
 
-pub struct TickInput<'a> {
+#[derive(Debug, Clone, PartialEq)]
+struct Reconnect {
+    event_id: String,
+    room: String,
+    expires_at: DateTime<Utc>,
+}
+
+impl Reconnect {
+    fn matches_room(&self, call: Option<&leave::LiveMeet>) -> bool {
+        call.and_then(|call| call.room.as_deref()) == Some(self.room.as_str())
+    }
+
+    fn event_at<'a>(&self, events: &'a [CalendarEvent], now: DateTime<Utc>) -> Option<&'a CalendarEvent> {
+        // An overlapping invite may reuse the same Meet room. The room only
+        // confirms the original calendar slot when that match is unique.
+        let mut active = events.iter().filter(|event| {
+            event.video_url.as_deref().and_then(leave::meet_room) == Some(self.room.as_str())
+                && event.bounds().is_some_and(|(start, end)| start <= now && now < end)
+        });
+        let event = active.next()?;
+        (event.id == self.event_id && active.next().is_none()).then_some(event)
+    }
+}
+
+struct ResumeRequest {
+    reconnect: Reconnect,
+    claimed: bool,
+}
+
+impl ResumeRequest {
+    fn claim(&mut self, event_id: &str, now: DateTime<Utc>, live: Option<&leave::LiveMeet>, events: &[CalendarEvent]) -> bool {
+        if self.claimed || self.reconnect.event_id != event_id || now >= self.reconnect.expires_at
+            || !self.reconnect.matches_room(live) || self.reconnect.event_at(events, now).is_none()
+        {
+            return false;
+        }
+        self.claimed = true;
+        true
+    }
+
+    fn confirms(&self, event: Option<&CalendarEvent>) -> bool {
+        self.claimed && event.is_some_and(|event| event.id == self.reconnect.event_id)
+    }
+}
+
+struct TickInput<'a> {
     pub now: DateTime<Utc>,
     pub mode: RecordMode,
     /// Debounced "in a call" level.
@@ -164,16 +226,20 @@ pub struct TickInput<'a> {
     pub mic_active_for: Option<Duration>,
     pub is_recording: bool,
     pub can_stop_quiet_call: bool,
+    /// Affirmative Meet room evidence, only while another process has the mic.
+    pub reconnect_call: Option<&'a leave::LiveMeet>,
+    pub confirmed_resume_event_id: Option<&'a str>,
     pub events: &'a [CalendarEvent],
     /// Event ids recorded/dismissed elsewhere this session.
     pub excluded: &'a HashSet<String>,
 }
 
 #[derive(Debug, Default)]
-pub struct AutoRecorder {
+struct AutoRecorder {
     handled: HashSet<String>,
     adhoc_done: bool,
     session: Option<AutoSession>,
+    reconnect: Option<Reconnect>,
 }
 
 /// Video event whose [start-5min, end+5min] contains now; closest start wins. When the call
@@ -258,29 +324,70 @@ pub fn should_stop_after_call(recording: bool, paused: bool, call_seen: bool, ca
 impl AutoRecorder {
     /// A recording for `event` was just started by a hop: treat it like an auto-start (it ends when
     /// you leave the call or the slot is over), and never start it a second time.
-    pub fn adopt(&mut self, event: &CalendarEvent, now: DateTime<Utc>) {
+    fn adopt(&mut self, event: &CalendarEvent, now: DateTime<Utc>) {
         self.handled.insert(event.id.clone());
         self.session = Some(AutoSession {
+            event_id: event.id.clone(),
             title: event.summary.clone(),
             event_end: event.bounds().map(|(_, e)| e).unwrap_or(now),
             requested_at: now,
             confirmed: false,
+            awaiting_resume_claim: false,
         });
     }
 
-    pub fn is_auto_session(&self) -> bool {
+    #[cfg(test)]
+    fn is_auto_session(&self) -> bool {
         self.session.is_some()
     }
 
-    pub fn tick(&mut self, i: &TickInput) -> Vec<Action> {
+    /// Called only after this stop won finalization and requested the regular save.
+    fn note_mic_loss_stop(&mut self, event: Option<&CalendarEvent>, stopped_at: DateTime<Utc>, mode: RecordMode) {
+        let Some(session) = self.session.take().filter(|session| session.confirmed) else { return };
+        let Some(event) = event.filter(|event| event.id == session.event_id && mode == RecordMode::Auto) else { return };
+        let Some((start, end)) = event.bounds() else { return };
+        if stopped_at < start || stopped_at >= end {
+            return;
+        }
+        let Some(room) = event.video_url.as_deref().and_then(leave::meet_room) else { return };
+        self.reconnect = Some(Reconnect {
+            event_id: event.id.clone(),
+            room: room.to_owned(),
+            expires_at: (stopped_at + RECONNECT_WINDOW).min(end),
+        });
+    }
+
+    fn try_resume(&mut self, input: &TickInput) -> Option<Action> {
+        let reconnect = self.reconnect.as_ref()?;
+        // Another recording or a confirmed different call cancels the old rejoin.
+        if input.is_recording || input.mode != RecordMode::Auto || input.now >= reconnect.expires_at
+            || input.reconnect_call.is_some_and(|call| call.room.is_some() && !reconnect.matches_room(Some(call)))
+        {
+            self.reconnect = None;
+            return None;
+        }
+        if !input.joined || !reconnect.matches_room(input.reconnect_call) {
+            return None;
+        }
+        let event = reconnect.event_at(input.events, input.now)?;
+        let mut reconnect = self.reconnect.take()?;
+        reconnect.expires_at = reconnect.expires_at.min(input.now + START_CONFIRM_TIMEOUT);
+        self.adopt(event, input.now);
+        if let Some(session) = self.session.as_mut() {
+            session.awaiting_resume_claim = true;
+        }
+        Some(Action::Resume(event.clone(), reconnect))
+    }
+
+    fn tick(&mut self, i: &TickInput) -> Vec<Action> {
         let mut out = Vec::new();
 
         // 1. Track / stop our own auto-started recording.
         if let Some(mut s) = self.session.take() {
             let keep = if !s.confirmed {
                 if i.is_recording {
-                    s.confirmed = true;
-                    true
+                    s.confirmed = !s.awaiting_resume_claim || i.confirmed_resume_event_id == Some(s.event_id.as_str());
+                    s.confirmed
                 } else {
                     i.now - s.requested_at <= START_CONFIRM_TIMEOUT
                 }
@@ -299,6 +406,15 @@ impl AutoRecorder {
             }
         }
 
+        if let Some(action) = self.try_resume(i) {
+            return vec![action];
+        }
+        if self.reconnect.as_ref().is_some_and(|reconnect| reconnect.matches_room(i.reconnect_call)) {
+            // The browser is in the original room but its calendar slot is
+            // ambiguous. Do not restart under another invite in that room.
+            return out;
+        }
+
         // 2. Once-per-continuous-mic-session ad-hoc prompt.
         if i.mic_active_for.is_none() {
             self.adhoc_done = false;
@@ -309,7 +425,15 @@ impl AutoRecorder {
         }
 
         // 3. Joined: calendar match?
-        if let Some(ev) = matching_event(i.events, i.now) {
+        let next_event = match i.reconnect_call.and_then(|call| call.room.as_deref()) {
+            Some(room) => pick_from(
+                i.events.iter().filter(|event| event.video_url.as_deref().and_then(leave::meet_room) == Some(room)),
+                i.now,
+                None,
+            ),
+            None => matching_event(i.events, i.now),
+        };
+        if let Some(ev) = next_event {
             // A call that belongs to a meeting never gets the ad-hoc prompt.
             self.adhoc_done = true;
             if self.handled.contains(&ev.id) || i.excluded.contains(&ev.id) {
@@ -318,13 +442,7 @@ impl AutoRecorder {
             self.handled.insert(ev.id.clone());
             match i.mode {
                 RecordMode::Auto => {
-                    let event_end = ev.bounds().map(|(_, e)| e).unwrap_or(i.now);
-                    self.session = Some(AutoSession {
-                        title: ev.summary.clone(),
-                        event_end,
-                        requested_at: i.now,
-                        confirmed: false,
-                    });
+                    self.adopt(ev, i.now);
                     out.push(Action::AutoStart(ev.clone()));
                 }
                 RecordMode::Prompt => out.push(Action::PromptEvent(ev.clone())),
@@ -400,6 +518,34 @@ pub fn start(app: AppHandle<Wry>) {
                 }
             }
 
+            let resume_request = RECONNECT_REQUEST.lock().ok().and_then(|mut request| {
+                if is_recording || current_mode() != RecordMode::Auto {
+                    request.take()
+                } else if request.as_ref().is_some_and(|request| now >= request.reconnect.expires_at) {
+                    request.take();
+                    trace::reconnect("request_expired");
+                    None
+                } else {
+                    None
+                }
+            });
+            let mut confirmed_resume = None;
+            if let Some(request) = resume_request {
+                if is_recording && request.claimed {
+                    let associated = recording_event(rec_started).await;
+                    if request.confirms(associated.as_ref()) {
+                        trace::reconnect("recording_started");
+                        confirmed_resume = Some(request.reconnect.event_id);
+                    } else {
+                        trace::reconnect("different_recording_started");
+                    }
+                } else if is_recording {
+                    trace::reconnect("another_recording_started");
+                } else {
+                    trace::reconnect("auto_mode_disabled");
+                }
+            }
+
             let events = STATE.upcoming.read().await.clone();
             let excluded = STATE.excluded.lock().await.clone();
 
@@ -443,6 +589,7 @@ pub fn start(app: AppHandle<Wry>) {
             let can_stop_quiet_call = mic == Some(MicSample::OtherProcesses(false))
                 && !leave::has_live_call()
                 && should_stop_after_call(is_recording, paused, true, debounce.is_joined(), super::silence::silent_secs());
+            let was_waiting = recorder.reconnect.is_some();
             let mut actions = recorder.tick(&TickInput {
                 now,
                 mode: current_mode(),
@@ -450,6 +597,8 @@ pub fn start(app: AppHandle<Wry>) {
                 mic_active_for: debounce.active_for(now),
                 is_recording,
                 can_stop_quiet_call,
+                reconnect_call: if debounce.is_joined() && mic == Some(MicSample::OtherProcesses(true)) { live_call.as_ref() } else { None },
+                confirmed_resume_event_id: confirmed_resume.as_deref(),
                 events: &events,
                 excluded: &excluded,
             });
@@ -459,10 +608,25 @@ pub fn start(app: AppHandle<Wry>) {
                 call_seen = false;
                 actions.push(Action::AutoStop { title: "this call (it ended)".to_string(), reason: StopTrigger::MicReleased });
             }
-            for action in actions {
-                perform(&app, action).await;
+            if was_waiting && recorder.reconnect.is_none()
+                && !actions.iter().any(|action| matches!(action, Action::Resume(_, _)))
+            {
+                trace::reconnect("waiting_ended");
             }
+            for action in actions {
+                if matches!(action, Action::AutoStop { reason: StopTrigger::MicReleased, .. }) {
+                    let event = recording_event(rec_started).await;
+                    if perform(&app, action).await {
+                        recorder.note_mic_loss_stop(event.as_ref(), now, current_mode());
+                        trace::reconnect(if recorder.reconnect.is_some() { "armed" } else { "not_eligible" });
+                    }
+                } else {
+                    perform(&app, action).await;
+                }
+            }
+            CHECKING_RECONNECT.store(recorder.reconnect.is_some(), Ordering::Relaxed);
         }
+        CHECKING_RECONNECT.store(false, Ordering::Relaxed);
     });
 }
 
@@ -519,7 +683,36 @@ async fn recording_event(rec_started: Option<DateTime<Utc>>) -> Option<CalendarE
     ((started - clicked).num_seconds().abs() <= 5 * 60).then_some(event)
 }
 
-async fn perform(app: &AppHandle<Wry>, action: Action) {
+/// The frontend calls this immediately before starting, after the previous
+/// transcript has finished saving. Consume the one-use request only if the
+/// exact call is still active, so a delayed start cannot record another call.
+#[tauri::command]
+pub async fn calendar_claim_resume(event_id: String) -> bool {
+    let blocked = if current_mode() != RecordMode::Auto {
+        Some("claim_auto_mode_disabled")
+    } else if crate::audio::recording_commands::is_recording().await {
+        Some("claim_recording_active")
+    } else if STATE.pending.lock().await.is_some() || STATE.attach_running.lock().await.is_some() {
+        Some("claim_waiting_for_save")
+    } else if mic_activity::sample() != Some(MicSample::OtherProcesses(true)) {
+        Some("claim_mic_inactive")
+    } else {
+        None
+    };
+    if let Some(reason) = blocked {
+        trace::reconnect(reason);
+        return false;
+    }
+    let live = leave::live_call();
+    let upcoming = STATE.upcoming.read().await;
+    let now = Utc::now();
+    let Ok(mut request) = RECONNECT_REQUEST.lock() else { return false };
+    let valid = request.as_mut().is_some_and(|request| request.claim(&event_id, now, live.as_ref(), &upcoming));
+    trace::reconnect(if valid { "claimed" } else { "claim_unavailable_or_room_changed" });
+    valid
+}
+
+async fn perform(app: &AppHandle<Wry>, action: Action) -> bool {
     match action {
         Action::AutoStart(event) => {
             log::info!("Calendar: auto-starting recording for event {}", event.id);
@@ -528,6 +721,23 @@ async fn perform(app: &AppHandle<Wry>, action: Action) {
                 log::warn!("Calendar: failed to emit {}: {}", RECORD_REQUEST_EVENT, e);
             }
             notify(app, format!("Transcribing {} (click the menu bar icon to stop)", event.summary)).await;
+        }
+        Action::Resume(event, reconnect) => {
+            if let Ok(mut request) = RECONNECT_REQUEST.lock() {
+                *request = Some(ResumeRequest { reconnect, claimed: false });
+            } else {
+                return false;
+            }
+            trace::reconnect("requested");
+            let payload = serde_json::json!({ "event": &event, "title": &event.summary, "resume": true });
+            if let Err(e) = app.emit(RECORD_REQUEST_EVENT, payload) {
+                if let Ok(mut request) = RECONNECT_REQUEST.lock() {
+                    *request = None;
+                }
+                trace::reconnect("request_failed");
+                log::warn!("Calendar: failed to request reconnect: {e}");
+                return false;
+            }
         }
         Action::PromptEvent(event) => {
             log::info!("Calendar: joined meeting, prompting (event {})", event.id);
@@ -544,10 +754,14 @@ async fn perform(app: &AppHandle<Wry>, action: Action) {
             log::info!("Calendar: auto-stopping recording");
             match crate::tray::stop_recording_and_save(app, reason).await {
                 Ok(()) => notify(app, format!("Stopped transcribing {}", title)).await,
-                Err(e) => log::error!("Calendar: auto-stop failed: {}", e),
+                Err(e) => {
+                    log::error!("Calendar: auto-stop failed: {}", e);
+                    return false;
+                }
             }
         }
     }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -615,6 +829,8 @@ mod tests {
                 mic_active_for: active_secs.map(Duration::seconds),
                 is_recording,
                 can_stop_quiet_call: is_recording && !joined && active_secs.is_none(),
+                reconnect_call: None,
+                confirmed_resume_event_id: None,
                 events: &self.events,
                 excluded: &self.excluded,
             })
@@ -623,6 +839,156 @@ mod tests {
 
     const S: &str = "2026-11-12T15:00:00Z";
     const E: &str = "2026-11-12T15:30:00Z";
+
+    const DISCONNECT: &str = "2026-12-02T15:05:54Z";
+    const REJOIN: &str = "2026-12-02T15:06:53Z";
+    const MIC_READY: &str = "2026-12-02T15:07:01Z";
+
+    fn reconnect_sim(end: &str) -> Sim {
+        let mut event = ev("test", "2026-12-02T14:45:00Z", end, true);
+        event.video_url = Some("https://meet.google.com/abc-defg-hij".into());
+        let mut sim = Sim::new(vec![event]);
+        let first = sim.tick("2026-12-02T14:50:00Z", RecordMode::Auto, true, None, Some(8), false);
+        assert!(matches!(first.as_slice(), [Action::AutoStart(_)]));
+        sim.tick("2026-12-02T14:50:03Z", RecordMode::Auto, true, None, Some(11), true);
+        // The calendar claim persists because the first part owns the invite.
+        sim.excluded.insert("test".into());
+        sim
+    }
+
+    fn resume_tick(sim: &mut Sim, timestamp: &str, room: Option<&str>, joined: bool, mode: RecordMode, is_recording: bool) -> Vec<Action> {
+        let call = room.map(|room| leave::LiveMeet { title: "Fictional Planning".into(), room: Some(room.into()) });
+        sim.r.tick(&TickInput {
+            now: at(timestamp),
+            mode,
+            joined,
+            mic_active_for: joined.then_some(Duration::seconds(8)),
+            is_recording,
+            can_stop_quiet_call: false,
+            reconnect_call: call.as_ref(),
+            confirmed_resume_event_id: None,
+            events: &sim.events,
+            excluded: &sim.excluded,
+        })
+    }
+
+    #[test]
+    fn same_slot_reconnect_after_confirmed_mic_loss_starts_once() {
+        let mut sim = reconnect_sim("2026-12-02T15:20:00Z");
+        sim.r.note_mic_loss_stop(sim.events.first(), at(DISCONNECT), RecordMode::Auto);
+        let room = Some("abc-defg-hij");
+        assert!(resume_tick(&mut sim, REJOIN, room, false, RecordMode::Auto, false).is_empty());
+        let actions = resume_tick(&mut sim, MIC_READY, room, true, RecordMode::Auto, false);
+        assert!(matches!(actions.as_slice(), [Action::Resume(event, _)] if event.id == "test"));
+        assert!(resume_tick(&mut sim, "2026-12-02T15:07:03Z", room, true, RecordMode::Auto, false).is_empty());
+        assert!(resume_tick(&mut sim, "2026-12-02T15:07:05Z", room, true, RecordMode::Auto, true).is_empty());
+    }
+
+    #[test]
+    fn another_recording_cannot_confirm_an_unclaimed_reconnect() {
+        let mut sim = reconnect_sim("2026-12-02T15:20:00Z");
+        sim.r.note_mic_loss_stop(sim.events.first(), at(DISCONNECT), RecordMode::Auto);
+        let actions = resume_tick(&mut sim, MIC_READY, Some("abc-defg-hij"), true, RecordMode::Auto, false);
+        assert!(matches!(actions.as_slice(), [Action::Resume(_, _)]));
+        resume_tick(&mut sim, "2026-12-02T15:07:03Z", None, true, RecordMode::Auto, true);
+        assert!(!sim.r.is_auto_session());
+    }
+
+    #[test]
+    fn resume_claim_is_one_use_and_requires_the_original_attached_invite() {
+        let mut sim = reconnect_sim("2026-12-02T15:20:00Z");
+        sim.r.note_mic_loss_stop(sim.events.first(), at(DISCONNECT), RecordMode::Auto);
+        let actions = resume_tick(&mut sim, MIC_READY, Some("abc-defg-hij"), true, RecordMode::Auto, false);
+        let [Action::Resume(event, reconnect)] = actions.as_slice() else { panic!("resume not offered") };
+        let live = leave::LiveMeet { title: "Fictional Planning".into(), room: Some("abc-defg-hij".into()) };
+        let mut request = ResumeRequest { reconnect: reconnect.clone(), claimed: false };
+        let now = at("2026-12-02T15:07:03Z");
+        assert!(!request.confirms(Some(event)));
+        assert!(!request.claim(&event.id, now, None, &sim.events));
+        assert!(request.claim(&event.id, now, Some(&live), &sim.events));
+        assert!(!request.claim(&event.id, now, Some(&live), &sim.events));
+        assert!(!request.confirms(None));
+        let mut different = event.clone();
+        different.id = "unrelated".into();
+        assert!(!request.confirms(Some(&different)));
+        assert!(request.confirms(Some(event)));
+        sim.r.tick(&TickInput {
+            now,
+            mode: RecordMode::Auto,
+            joined: true,
+            mic_active_for: Some(Duration::seconds(10)),
+            is_recording: true,
+            can_stop_quiet_call: false,
+            reconnect_call: Some(&live),
+            confirmed_resume_event_id: Some(event.id.as_str()),
+            events: &sim.events,
+            excluded: &sim.excluded,
+        });
+        assert!(sim.r.session.as_ref().is_some_and(|session| session.confirmed));
+    }
+
+    #[test]
+    fn reconnect_cannot_restart_manual_or_explicit_end_or_closed_tab() {
+        // The runtime reports only MicReleased to the recorder. Other successful
+        // stop reasons simply leave the original handled and excluded claims.
+        let room = Some("abc-defg-hij");
+        let mut sim = reconnect_sim("2026-12-02T15:20:00Z");
+        assert!(resume_tick(&mut sim, DISCONNECT, None, false, RecordMode::Auto, false).is_empty());
+        assert!(resume_tick(&mut sim, MIC_READY, room, true, RecordMode::Auto, false).is_empty());
+    }
+
+    #[test]
+    fn reconnect_needs_original_room_and_an_active_slot() {
+        let room = Some("abc-defg-hij");
+        let mut sim = reconnect_sim(MIC_READY);
+        sim.r.note_mic_loss_stop(sim.events.first(), at(DISCONNECT), RecordMode::Auto);
+        assert!(resume_tick(&mut sim, MIC_READY, room, true, RecordMode::Auto, false).is_empty());
+        assert!(sim.r.reconnect.is_none());
+
+        let mut sim = reconnect_sim("2026-12-02T15:20:00Z");
+        sim.r.note_mic_loss_stop(sim.events.first(), at(DISCONNECT), RecordMode::Auto);
+        assert!(resume_tick(&mut sim, REJOIN, None, true, RecordMode::Auto, false).is_empty());
+        assert!(resume_tick(&mut sim, MIC_READY, Some("klm-nopq-rst"), true, RecordMode::Auto, false).is_empty());
+        assert!(sim.r.reconnect.is_none());
+    }
+
+    #[test]
+    fn overlapping_invites_in_the_same_room_cannot_resume_the_original() {
+        let mut sim = reconnect_sim("2026-12-02T15:20:00Z");
+        let mut overlapping = sim.events[0].clone();
+        overlapping.id = "overlap".into();
+        overlapping.start = "2026-12-02T15:06:00Z".into();
+        sim.events.push(overlapping);
+        sim.r.note_mic_loss_stop(sim.events.first(), at(DISCONNECT), RecordMode::Auto);
+        let actions = resume_tick(&mut sim, MIC_READY, Some("abc-defg-hij"), true, RecordMode::Auto, false);
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn a_different_calendar_room_cancels_resume_and_starts_the_next_invite() {
+        let mut sim = reconnect_sim("2026-12-02T15:20:00Z");
+        let mut next = ev("next", "2026-12-02T15:06:00Z", "2026-12-02T15:30:00Z", true);
+        next.video_url = Some("https://meet.google.com/klm-nopq-rst".into());
+        sim.events.push(next);
+        sim.r.note_mic_loss_stop(sim.events.first(), at(DISCONNECT), RecordMode::Auto);
+        let actions = resume_tick(&mut sim, MIC_READY, Some("klm-nopq-rst"), true, RecordMode::Auto, false);
+        assert!(matches!(actions.as_slice(), [Action::AutoStart(event)] if event.id == "next"));
+        assert!(sim.r.reconnect.is_none());
+    }
+
+    #[test]
+    fn reconnect_expires_and_cancels_on_mode_change_or_another_recording() {
+        for (timestamp, mode, recording) in [
+            ("2026-12-02T15:10:54Z", RecordMode::Auto, false),
+            (MIC_READY, RecordMode::Off, false),
+            (MIC_READY, RecordMode::Auto, true),
+        ] {
+            let mut sim = reconnect_sim("2026-12-02T15:20:00Z");
+            sim.r.note_mic_loss_stop(sim.events.first(), at(DISCONNECT), RecordMode::Auto);
+            assert!(resume_tick(&mut sim, timestamp, Some("abc-defg-hij"), true, mode, recording).is_empty());
+            assert!(sim.r.reconnect.is_none());
+        }
+    }
 
     #[test]
     fn match_window_and_video_only() {
@@ -881,7 +1247,7 @@ mod hop_tests {
         assert!(r.is_auto_session());
         let excluded = HashSet::new();
         let tick = |r: &mut AutoRecorder, now: &str, rec: bool| {
-            r.tick(&TickInput { now: at(now), mode: RecordMode::Auto, joined: true, mic_active_for: Some(Duration::seconds(300)), is_recording: rec, can_stop_quiet_call: false, events: &events, excluded: &excluded })
+            r.tick(&TickInput { now: at(now), mode: RecordMode::Auto, joined: true, mic_active_for: Some(Duration::seconds(300)), is_recording: rec, can_stop_quiet_call: false, reconnect_call: None, confirmed_resume_event_id: None, events: &events, excluded: &excluded })
         };
         assert!(tick(&mut r, "2026-11-30T15:31:05Z", true).is_empty());
         assert!(tick(&mut r, "2026-11-30T15:45:00Z", true).is_empty());

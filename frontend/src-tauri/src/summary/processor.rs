@@ -79,6 +79,8 @@ fn should_retry_chunk_failure(
 const ENGLISH_BASE_SUMMARY_INSTRUCTION: &str =
     "**Write the summary/report in English regardless of transcript language; non-English prose is invalid.**";
 
+pub(super) const OWNER_EVIDENCE_INSTRUCTION: &str = "Use the person who explicitly accepted a task as its owner. When the speaker is labeled Unknown speaker, Others, or Speaker N, use Not stated unless the transcript explicitly identifies the person accepting the task. Never assign it based on nearby turns or the attendee list.";
+
 fn resolve_cached_english<'a>(
     cached: Option<&'a str>,
     summary_language: Option<&str>,
@@ -217,13 +219,13 @@ fn translation_system_prompt(target_language: &str) -> String {
 
 fn build_chunk_summary_user_prompt(chunk: &str) -> String {
     format!(
-        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nProvide a concise but comprehensive summary of the following transcript chunk. Capture all key points, decisions, action items, and mentioned individuals. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<transcript_chunk>\n{chunk}\n</transcript_chunk>"
+        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n{OWNER_EVIDENCE_INSTRUCTION}\n\nProvide a concise but comprehensive summary of the following transcript chunk. Capture all key points, decisions, action items, and mentioned individuals. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<transcript_chunk>\n{chunk}\n</transcript_chunk>"
     )
 }
 
 fn build_combine_summary_user_prompt(combined_text: &str) -> String {
     format!(
-        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<summaries>\n{combined_text}\n</summaries>"
+        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n{OWNER_EVIDENCE_INSTRUCTION} Preserve any unset owners.\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<summaries>\n{combined_text}\n</summaries>"
     )
 }
 fn build_final_report_system_prompt(
@@ -242,7 +244,7 @@ fn build_final_report_system_prompt(
 6. Output **only** the completed Markdown report.
 7. Do not include reasoning, thinking, self-correction, decision strategy, or any meta-commentary sections — output only the completed Markdown report.
 8. If unsure about something, omit it.
-9. Names and owners: use only names that appear in the transcript, spelled as written. The person who commits to do something is the owner, not the person who asks for it. If no one clearly took the task, write "Not stated" as the owner.
+9. Names and owners: use only names that appear in the transcript, spelled as written. {OWNER_EVIDENCE_INSTRUCTION} If no one clearly took the task, write "Not stated" as the owner.
 10. Never invent numbers, dates, due dates, company or product names. Do not expand acronyms unless the transcript does. If a due date was not said, write "Not stated".
 11. For the transcript reference, quote a few words and copy the [MM:SS] marker from that transcript line. Never make up a timestamp.
 12. Action Items are only things someone explicitly agreed to do. Key Decisions are only things the group agreed on, not ideas, hopes or one person's opinion.
@@ -694,6 +696,18 @@ mod tests {
 
         assert!(prompt.contains(ENGLISH_BASE_SUMMARY_INSTRUCTION));
         assert!(prompt.contains("SECTION-SPECIFIC INSTRUCTIONS"));
+    }
+
+    #[test]
+    fn owner_instructions_survive_each_summary_stage() {
+        let raw = "[00:05] Unknown speaker: I'll take a look.";
+        for prompt in [
+            build_chunk_summary_user_prompt(raw),
+            build_combine_summary_user_prompt(raw),
+            build_final_report_system_prompt("Fill", "# Title"),
+        ] {
+            assert!(prompt.contains(OWNER_EVIDENCE_INSTRUCTION));
+        }
     }
 
     #[test]

@@ -140,6 +140,7 @@ export function TranscriptPanel({
   useEffect(() => {
     if (isRecording && !wasRecording) {
       setNotes('');
+      setCallRoster([]);
       setEvent(null);
       setChoices([]);
       setActivePanel(null);
@@ -201,6 +202,7 @@ export function TranscriptPanel({
   const isDefaultTitle = /^(Meeting \d|\+ New Call)/.test(meetingTitle || '');
   const displayTitle = event && isDefaultTitle ? event.summary : meetingTitle;
   const others = (event?.attendees ?? []).filter(a => !a.is_self);
+  const rosterNames = [...new Set([...callRoster, ...others.map(a => a.name)])];
   // Voices the live labeler has told apart so far ("Speaker 1", "Speaker 2", ...).
   const speakerLabels = useMemo(
     () => Array.from(new Set(transcripts.map(t => t.speaker || '').filter(s => /^Speaker \d+$/.test(s)))).sort((a, b) => Number(a.slice(8)) - Number(b.slice(8))),
@@ -391,34 +393,38 @@ export function TranscriptPanel({
                 {speakerLabels.length > 0 && (
                   <div className="flex max-h-[30%] shrink-0 flex-wrap items-center gap-2 overflow-y-auto border-b border-gray-100 px-4 py-2 text-xs text-gray-500">
                     <span className="font-medium text-gray-600">Who's who</span>
-                    {speakerLabels.map(label => (
-                      <label key={label} className="inline-flex items-center gap-1.5">
-                        <span>{label}</span>
-                        {others.length > 0 || callRoster.length > 0 ? (
-                          <select
-                            value={speakerNames[label] ?? automaticSpeakerNames[label] ?? ''}
-                            onChange={e => setSpeakerNames(m => ({ ...m, [label]: e.target.value }))}
-                            className="max-w-[160px] rounded-md border border-gray-200 bg-white px-1.5 py-0.5 text-xs text-gray-800"
-                            aria-label={`Who is ${label}`}
-                          >
-                            <option value="">Not sure</option>
-                            {[...new Set([...callRoster, ...others.map(a => a.name)])].map(name => (
-                              <option key={name} value={name}>
-                                {name}
-                              </option>
-                            ))}
-                          </select>
-                        ) : (
-                          <input
-                            value={speakerNames[label] ?? automaticSpeakerNames[label] ?? ''}
-                            onChange={e => setSpeakerNames(m => ({ ...m, [label]: e.target.value }))}
-                            placeholder="Name"
-                            className="w-28 rounded-md border border-gray-200 bg-white px-1.5 py-0.5 text-xs text-gray-800"
-                            aria-label={`Who is ${label}`}
-                          />
-                        )}
-                      </label>
-                    ))}
+                    {speakerLabels.map(label => {
+                      const selected = speakerNames[label] ?? automaticSpeakerNames[label] ?? '';
+                      const options = selected && !rosterNames.includes(selected) ? [...rosterNames, selected] : rosterNames;
+                      return (
+                        <label key={label} className="inline-flex items-center gap-1.5">
+                          <span>{label}</span>
+                          {rosterNames.length > 0 ? (
+                            <select
+                              value={selected}
+                              onChange={e => setSpeakerNames(m => ({ ...m, [label]: e.target.value }))}
+                              className="max-w-[160px] rounded-md border border-gray-200 bg-white px-1.5 py-0.5 text-xs text-gray-800"
+                              aria-label={`Who is ${label}`}
+                            >
+                              <option value="">Not sure</option>
+                              {options.map(name => (
+                                <option key={name} value={name}>
+                                  {name}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              value={selected}
+                              onChange={e => setSpeakerNames(m => ({ ...m, [label]: e.target.value }))}
+                              placeholder="Name"
+                              className="w-28 rounded-md border border-gray-200 bg-white px-1.5 py-0.5 text-xs text-gray-800"
+                              aria-label={`Who is ${label}`}
+                            />
+                          )}
+                        </label>
+                      );
+                    })}
                   </div>
                 )}
                 <div className="min-h-0 flex-1 px-5 py-3">

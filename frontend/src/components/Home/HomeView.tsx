@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { Mic, RefreshCw } from 'lucide-react';
+import { AddCalendarInvite } from '@/components/Calendar/AddCalendarInvite';
 import {
   CalendarEvent,
   CalendarWeek,
@@ -81,6 +82,11 @@ export function HomeView() {
     }
   };
 
+  const showAddedInvite = async () => {
+    setWeek(await getCalendarWeek());
+    setNow(new Date());
+  };
+
   // Recordings per calendar event, newest first.
   const byEvent = useMemo(() => {
     const m = new Map<string, HomeMeeting[]>();
@@ -128,10 +134,11 @@ export function HomeView() {
   return (
     <div className="w-full overflow-y-auto bg-[#f7f6f1] pb-40">
       <div className="mx-auto max-w-[680px] px-6 pt-10">
-        <div className="mb-4 flex items-end justify-between gap-3">
+        <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
           <h1 className="font-display text-3xl font-semibold tracking-[-0.005em] text-gray-900">Coming up</h1>
-          <div className="flex items-center gap-2 pb-1 text-xs text-gray-500">
+          <div className="flex flex-wrap items-center gap-2 pb-1 text-xs text-gray-500">
             {updated && <span>Updated {updated.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>}
+            {week?.can_add_by_link && <AddCalendarInvite onAdded={showAddedInvite} />}
             <button
               onClick={handleRefresh}
               disabled={refreshing}

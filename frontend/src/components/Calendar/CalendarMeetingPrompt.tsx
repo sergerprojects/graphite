@@ -2,9 +2,10 @@
 
 import { useEffect, useRef } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import { usePathname, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
-import { useRecordingState } from '@/contexts/RecordingStateContext';
+import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateContext';
 import {
   CALENDAR_ADHOC_CALL_EVENT,
   CALENDAR_HOP_EVENT,
@@ -18,6 +19,12 @@ import {
   startRecordingWithTitle,
 } from '@/lib/calendar';
 
+type RecordRequest = {
+  event: CalendarEvent | null;
+  title: string;
+  resume?: boolean;
+};
+
 /**
  * Listens for Rust calendar/auto-record events:
  * - `calendar-meeting-starting`: non-blocking "Record" prompt (poller or join).
@@ -29,13 +36,16 @@ import {
 export function CalendarMeetingPrompt() {
   const pathname = usePathname();
   const router = useRouter();
-  const { isRecording } = useRecordingState();
+  const { isRecording, status } = useRecordingState();
+  const canResume = !isRecording && status === RecordingStatus.IDLE;
 
   // Keep latest values for the long-lived listener.
   const pathnameRef = useRef(pathname);
   const isRecordingRef = useRef(isRecording);
+  const canResumeRef = useRef(canResume);
   pathnameRef.current = pathname;
   isRecordingRef.current = isRecording;
+  canResumeRef.current = canResume;
 
   // "X is starting" toasts we have on screen. Once a recording is running (or the
   // user has joined the call) they are stale: nothing left to start.
@@ -45,22 +55,43 @@ export function CalendarMeetingPrompt() {
     shownRef.current.clear();
     toast.dismiss('calendar-adhoc-call');
   };
-  // A start request that arrives while the previous recording is still winding down (moving on to
-  // the next meeting) waits here and starts the moment that recording is over.
-  const queuedRef = useRef<{ event: CalendarEvent | null; title: string; at: number } | null>(null);
+  // Calendar switching keeps the old queue behavior. A reconnect separately
+  // waits until the first part is saved and the old transcript is cleared.
+  const queuedRef = useRef<(RecordRequest & { at: number }) | null>(null);
+  const startRequest = async (request: RecordRequest) => {
+    const goHome = () => router.push('/');
+    if (request.resume) {
+      if (!request.event || !canResumeRef.current) return;
+      const claimed = await invoke<boolean>('calendar_claim_resume', { eventId: request.event.id }).catch(() => false);
+      if (!claimed || !canResumeRef.current) return;
+    }
+    if (request.event) {
+      toast.dismiss(`calendar-${request.event.id}`);
+      startRecordingForEvent(request.event, pathnameRef.current, goHome);
+    } else if (request.title) {
+      startRecordingWithTitle(request.title, pathnameRef.current, goHome);
+    }
+  };
   useEffect(() => {
     if (isRecording) {
       clearStartPrompts();
+      // A new recording took precedence over a queued reconnect.
+      if (queuedRef.current?.resume && status === RecordingStatus.RECORDING) {
+        queuedRef.current = null;
+      }
       return;
     }
-    const q = queuedRef.current;
-    queuedRef.current = null;
-    if (q && Date.now() - q.at < 90_000) {
-      if (q.event) startRecordingForEvent(q.event, pathnameRef.current, () => router.push('/'));
-      else startRecordingWithTitle(q.title, pathnameRef.current, () => router.push('/'));
+    const request = queuedRef.current;
+    if (!request) return;
+    if (Date.now() - request.at >= 90_000 || (request.resume && status === RecordingStatus.ERROR)) {
+      queuedRef.current = null;
+      return;
     }
+    if (request.resume && !canResume) return;
+    queuedRef.current = null;
+    void startRequest(request);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isRecording]);
+  }, [isRecording, status, canResume]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -131,20 +162,15 @@ export function CalendarMeetingPrompt() {
         });
       });
 
-      const unlistenRequest = await listen<{ event: CalendarEvent | null; title: string }>(
+      const unlistenRequest = await listen<RecordRequest>(
         CALENDAR_RECORD_REQUEST_EVENT,
         ({ payload }) => {
           if (!payload) return;
-          if (isRecordingRef.current) {
-            queuedRef.current = { event: payload.event, title: payload.title, at: Date.now() };
+          if (isRecordingRef.current || (payload.resume && !canResumeRef.current)) {
+            queuedRef.current = { ...payload, at: Date.now() };
             return;
           }
-          if (payload.event) {
-            toast.dismiss(`calendar-${payload.event.id}`);
-            startRecordingForEvent(payload.event, pathnameRef.current, goHome);
-          } else if (payload.title) {
-            startRecordingWithTitle(payload.title, pathnameRef.current, goHome);
-          }
+          void startRequest(payload);
         }
       );
 

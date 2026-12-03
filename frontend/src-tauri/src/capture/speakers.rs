@@ -30,7 +30,7 @@ const SAMPLE_REACH: f64 = 1.0;
 pub fn collapse(samples: &[Sample]) -> Vec<Span> {
     let mut spans: Vec<Span> = Vec::new();
     for (i, s) in samples.iter().enumerate() {
-        let next_t = samples.get(i + 1).map(|n| n.t).unwrap_or(s.t + SAMPLE_REACH);
+        let next_t = samples.get(i + 1).map(|n| n.t).unwrap_or(s.t);
         let end = next_t.min(s.t + SAMPLE_REACH).max(s.t);
         for name in &s.speaking {
             match spans.iter_mut().rev().find(|sp| &sp.name == name) {
@@ -45,6 +45,14 @@ pub fn collapse(samples: &[Sample]) -> Vec<Span> {
 
 fn overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
     (a1.min(b1) - a0.max(b0)).max(0.0)
+}
+
+/// A distinct participant or local voice is audible around this row. Hold off on
+/// a single automatic name when that independent marker materially intersects it.
+pub fn has_competing_turn(spans: &[Span], start: f64, end: f64, candidate: &str) -> bool {
+    let substantial = 0.10_f64.min((end - start) * 0.25);
+    spans.iter().any(|span| !span.name.eq_ignore_ascii_case(candidate)
+        && overlap(start, end, span.start, span.end) > substantial)
 }
 
 /// Name that was speaking for most of [start, end], if it covers at least `min_share`
@@ -117,7 +125,8 @@ pub fn assign(lines: &[Line], spans: &[Span], skip: &[String]) -> Vec<(String, S
         .filter(|l| is_placeholder(&l.speaker))
         .filter_map(|l| {
             let name = name_for(spans, l.start, l.end, 0.65)?;
-            (!skip.iter().any(|s| s.eq_ignore_ascii_case(&name))).then(|| (l.id.clone(), name))
+            (!skip.iter().any(|s| s.eq_ignore_ascii_case(&name)) && !has_competing_turn(spans, l.start, l.end, &name))
+                .then(|| (l.id.clone(), name))
         })
         .collect()
 }
@@ -223,6 +232,24 @@ mod tests {
         let spans = vec![Span { start: 0.0, end: 10.0, name: "Alex Morgan".into() }];
         let lines = vec![line("a", 0.0, 2.0, "Others")];
         assert!(assign(&lines, &spans, &["alex morgan".into()]).is_empty());
+    }
+
+    #[test]
+    fn a_plural_turn_stays_unassigned_even_if_one_name_has_a_majority() {
+        let spans = vec![
+            Span { start: 0.0, end: 0.75, name: "Ana".into() },
+            Span { start: 0.75, end: 1.0, name: "Ben".into() },
+        ];
+        assert!(assign(&[line("transcript", 0.0, 1.0, "Others")], &spans, &[]).is_empty());
+        assert!(has_competing_turn(&spans, 0.0, 1.0, "Ana"));
+        assert!(!has_competing_turn(&spans, 0.0, 0.75, "Ana"));
+    }
+
+    #[test]
+    fn final_marker_does_not_claim_later_audio() {
+        let spans = collapse(&[samp(0.0, &["Ana"]), samp(0.5, &["Ana"])]);
+        assert_eq!(spans[0].end, 0.5);
+        assert_eq!(name_for(&spans, 0.51, 0.75, 0.65), None);
     }
 
     #[test]

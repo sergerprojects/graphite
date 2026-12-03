@@ -894,6 +894,7 @@ pub fn run() {
             calendar::calendar_agenda,
             calendar::calendar_week,
             calendar::calendar_refresh,
+            calendar::calendar_add_by_link,
             calendar::calendar_event_for_meeting,
             chat::meeting_chat,
             slack::slack_find,
@@ -965,6 +966,7 @@ pub fn run() {
             calendar::autorecord::set_ignored_apps,
             calendar::autorecord::set_calendar_record_mode,
             calendar::autorecord::calendar_hop,
+            calendar::autorecord::calendar_claim_resume,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

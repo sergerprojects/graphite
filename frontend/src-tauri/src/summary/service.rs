@@ -138,9 +138,10 @@ fn build_summary_cache_source(
 
 fn template_cache_fingerprint(template: &Template) -> String {
     let rendered_template = format!(
-        "{}\n---SECTION-INSTRUCTIONS---\n{}",
+        "{}\n---SECTION-INSTRUCTIONS---\n{}\n---OWNER-INSTRUCTIONS---\n{}",
         template.to_markdown_structure(),
-        template.to_section_instructions()
+        template.to_section_instructions(),
+        super::processor::OWNER_EVIDENCE_INSTRUCTION,
     );
     stable_text_fingerprint(&rendered_template)
 }

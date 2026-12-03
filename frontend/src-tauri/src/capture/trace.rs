@@ -16,6 +16,7 @@ pub enum StopTrigger {
     Tray,
     Indicator,
     MeetEnded,
+    MeetTabClosed,
     MicReleased,
     CalendarEnded,
     CalendarQuiet,
@@ -31,6 +32,7 @@ impl StopTrigger {
             Self::Tray => "tray",
             Self::Indicator => "indicator",
             Self::MeetEnded => "meet_end_page",
+            Self::MeetTabClosed => "meet_tab_closed",
             Self::MicReleased => "mic_released_and_quiet",
             Self::CalendarEnded => "calendar_end_and_quiet",
             Self::CalendarQuiet => "calendar_end_grace_and_quiet",
@@ -64,6 +66,12 @@ pub fn stop(trigger: StopTrigger, outcome: &'static str) {
         "stop",
         &format!("reason={} result={outcome}", trigger.as_str()),
     );
+}
+
+/// An automatic reconnect transition. Callers provide fixed labels only.
+pub(crate) fn reconnect(stage: &'static str) {
+    let _guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    write("reconnect", stage);
 }
 
 fn write(who: &str, state: &str) {

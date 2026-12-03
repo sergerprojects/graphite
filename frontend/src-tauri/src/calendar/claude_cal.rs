@@ -151,6 +151,34 @@ async fn fetch(from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Value>> {
     bail!("Graphite could not find a Google Calendar tool in your Claude Code. Connect one (run /mcp in Claude Code and sign in to Google Calendar or Google Workspace), then try again.")
 }
 
+pub(super) async fn get_event(event_id: &str, calendar_id: &str) -> Result<super::CalendarEvent, String> {
+    let args = json!({ "eventId": event_id, "calendarId": calendar_id });
+    let raw = crate::chat::call_mcp_tool("mcp__google-calendar__get_event", &args, FETCH_TIMEOUT)
+        .await
+        .map_err(|error| {
+            let error = error.to_ascii_lowercase();
+            if ["cancel", "approval", "elicitation"].iter().any(|term| error.contains(term)) {
+                "Google approval is required. Approve this event in your Google Calendar connector, then try again."
+            } else if error.contains("timed out") || error.contains("too long") {
+                "Google Calendar took too long to respond. Try again."
+            } else {
+                "Graphite couldn't read this event. Check that your Google Calendar connection can open the link."
+            }
+            .to_string()
+        })?;
+    event_from_exact_response(&raw, event_id)
+}
+
+fn event_from_exact_response(raw: &str, expected_id: &str) -> Result<super::CalendarEvent, String> {
+    let event: Value = serde_json::from_str(raw)
+        .map_err(|_| "Google Calendar didn't return a readable event.".to_string())?;
+    if event.get("id").and_then(Value::as_str) != Some(expected_id) {
+        return Err("Google Calendar didn't return the requested event.".into());
+    }
+    super::parse_event(&event)
+        .ok_or_else(|| "Graphite can add timed events that you haven't declined or canceled.".into())
+}
+
 async fn fetch_with(tool: &str, kind: Kind, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Value>> {
     if kind == Kind::Text {
         let args = json!({
@@ -369,6 +397,23 @@ mod tests {
         let t = WORKSPACE.replace("alex@example.com: needsAction", "alex@example.com: declined");
         let parsed: Vec<_> = events_from_workspace_text(&t).unwrap().iter().filter_map(crate::calendar::parse_event).collect();
         assert!(parsed.iter().all(|e| e.summary != "Product Demo Review"));
+    }
+
+    #[test]
+    fn exact_event_keeps_the_conference_link_and_checks_identity() {
+        let event = json!({
+            "id": "fictionalevent",
+            "summary": "Project catch-up",
+            "start": { "dateTime": "2030-01-05T15:00:00Z" },
+            "end": { "dateTime": "2030-01-05T15:30:00Z" },
+            "description": "Join at https://teams.microsoft.com/l/meetup-join/fictional",
+        });
+        let parsed = event_from_exact_response(&event.to_string(), "fictionalevent").unwrap();
+        assert_eq!(parsed.video_url.as_deref(), Some("https://teams.microsoft.com/l/meetup-join/fictional"));
+        assert!(event_from_exact_response(&event.to_string(), "different").is_err());
+        let mut canceled = event;
+        canceled["status"] = json!("cancelled");
+        assert!(event_from_exact_response(&canceled.to_string(), "fictionalevent").is_err());
     }
 
     #[test]

@@ -49,7 +49,12 @@ fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> R {
 
 /// Names the call app lists right now (for the "Who's who" choices).
 pub fn live_roster() -> Vec<String> {
-    with_live(|l| l.roster.clone())
+    with_live(|l| {
+        let mut names: Vec<_> = l.roster.iter().filter_map(|name| remote_name(l, name)).collect();
+        names.sort();
+        names.dedup();
+        names
+    })
 }
 
 pub(super) fn live_reset() {
@@ -60,7 +65,7 @@ fn identity_key(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-fn matches_attendee(label: &str, attendee: &crate::calendar::CalendarAttendee) -> bool {
+pub(crate) fn matches_attendee(label: &str, attendee: &crate::calendar::CalendarAttendee) -> bool {
     if label.contains('@') {
         return label.eq_ignore_ascii_case(&attendee.email);
     }
@@ -113,18 +118,57 @@ fn live_publish(t: f64, speaking: &[String], self_labels: &[String]) -> Vec<Stri
     })
 }
 
-/// The active-speaker observations for the *audio's* time range. A transcription
-/// backlog or a slow voice embedding must not use whoever speaks when the worker runs.
-pub fn live_name_for_chunk(start: f64, end: f64) -> Option<String> {
-    with_live(|l| {
-        let samples: Vec<Sample> = l.history.iter()
-            .filter(|sample| start - 1.0 <= sample.t && sample.t <= end)
-            .cloned().collect();
-        if samples.len() < 2 {
-            return None;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TurnMarker {
+    Name(String),
+    Ambiguous,
+    Unobserved,
+}
+
+const TURN_MARKER_REACH: f64 = 0.85;
+
+fn turn_marker<'a>(samples: impl IntoIterator<Item = &'a Sample>, start: f64, end: f64) -> TurnMarker {
+    let mut before = None;
+    let mut after = None;
+    let mut unique: Option<String> = None;
+    let mut ambiguous = false;
+    let mut missing = false;
+    for sample in samples.into_iter().filter(|sample| (start - TURN_MARKER_REACH..=end + TURN_MARKER_REACH).contains(&sample.t)) {
+        if sample.t <= start {
+            before = Some(sample);
+            continue;
         }
-        let name = name_for(&collapse(&samples), start, end, LINE_COVERAGE)?;
-        remote_name(l, &name)
+        if sample.t >= end {
+            after = Some(sample);
+            break;
+        }
+        match sample.speaking.as_slice() {
+            [] => missing = true,
+            [name] if unique.as_ref().map_or(true, |old| old == name) => unique = Some(name.clone()),
+            _ => ambiguous = true,
+        }
+    }
+    for sample in [before.as_ref(), after.as_ref()].into_iter().flatten() {
+        match sample.speaking.as_slice() {
+            [] => missing = true,
+            [name] if unique.as_ref().map_or(true, |old| old == name) => unique = Some(name.clone()),
+            _ => ambiguous = true,
+        }
+    }
+    if ambiguous {
+        TurnMarker::Ambiguous
+    } else if let (Some(_), Some(_), Some(name), false) = (before, after, unique, missing) {
+        TurnMarker::Name(name)
+    } else {
+        TurnMarker::Unobserved
+    }
+}
+
+/// Use observations that bracket a turn. Never carry the last marker into a quick reply.
+pub(crate) fn live_turn_marker(start: f64, end: f64) -> TurnMarker {
+    with_live(|l| match turn_marker(l.history.iter(), start, end) {
+        TurnMarker::Name(name) => remote_name(l, &name).map_or(TurnMarker::Ambiguous, TurnMarker::Name),
+        evidence => evidence,
     })
 }
 
@@ -422,7 +466,8 @@ async fn voice_pass(
     for nm in voices::name_voices(&scores, &names, NAME_MIN_SECONDS, NAME_RATIO) {
         let mut conflict = false;
         for l in lines.iter_mut().filter(|line| owner.get(&line.id) == Some(&nm.cluster)) {
-            if name_for(spans, l.start, l.end, LINE_COVERAGE).is_some_and(|observed| observed != nm.name) {
+            if super::speakers::has_competing_turn(spans, l.start, l.end, &nm.name)
+                || name_for(spans, l.start, l.end, LINE_COVERAGE).is_some_and(|observed| observed != nm.name) {
                 conflict = true;
                 continue;
             }
@@ -506,14 +551,20 @@ pub async fn apply(pool: &SqlitePool, meeting_id: &str, folder: &Path) -> usize 
             changed += 1;
         }
     }
-    // A voice whose lines mostly agree on one name gets that name on its other lines too.
-    for (label, name) in voice_names(&lines, &named, 0.7) {
-        let _ = sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND speaker = ?")
-            .bind(&name)
-            .bind(meeting_id)
-            .bind(&label)
-            .execute(pool)
-            .await;
+    // A matching voice can fill a gap in app observations, but it cannot erase
+    // competing speech evidence, and stronger per-turn assignments have precedence.
+    let directly_named: HashSet<_> = named.iter().map(|(id, _)| id.as_str()).collect();
+    let fallback = voice_names(&lines, &named, 0.7);
+    for line in lines.iter().filter(|line| !directly_named.contains(line.id.as_str())) {
+        let Some(name) = fallback.get(&line.speaker) else { continue };
+        if super::speakers::has_competing_turn(&spans, line.start, line.end, name) {
+            continue;
+        }
+        if sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND id = ? AND speaker = ?")
+            .bind(name).bind(meeting_id).bind(&line.id).bind(&line.speaker).execute(pool).await.is_ok()
+        {
+            changed += 1;
+        }
     }
     changed
 }
@@ -526,16 +577,17 @@ mod live_tests {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn queued_audio_uses_its_own_speaker_and_ignores_later_markers() {
+    fn queued_audio_uses_its_own_speaker_and_does_not_fill_the_handoff() {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         live_reset();
         for (t, name) in [(1.0, "Ana Park"), (1.5, "Ana Park"), (2.0, "Ana Park"), (3.0, "Ben Cho"), (3.5, "Ben Cho"), (4.0, "Ben Cho")] {
             live_publish(t, &[name.to_string()], &[]);
         }
-        assert_eq!(live_name_for_chunk(1.0, 2.5).as_deref(), Some("Ana Park"));
-        assert_eq!(live_name_for_chunk(3.0, 4.5).as_deref(), Some("Ben Cho"));
-        assert_eq!(live_name_for_chunk(1.5, 4.0), None, "split turns are uncertain");
-        assert_eq!(live_name_for_chunk(20.0, 25.0), None, "no observations");
+        assert_eq!(live_turn_marker(1.1, 1.8), TurnMarker::Name("Ana Park".into()));
+        assert_eq!(live_turn_marker(3.1, 3.8), TurnMarker::Name("Ben Cho".into()));
+        assert_eq!(live_turn_marker(2.1, 2.5), TurnMarker::Ambiguous, "the prior marker cannot claim a quick reply");
+        assert_eq!(live_turn_marker(3.6, 4.1), TurnMarker::Unobserved, "the final marker cannot be extrapolated");
+        assert_eq!(live_turn_marker(20.0, 25.0), TurnMarker::Unobserved);
     }
 
     #[test]

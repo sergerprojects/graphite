@@ -4,7 +4,9 @@
 
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
+use super::turns::{split_turns, Speaker, Turn};
 use crate::audio::{AudioChunk, RecordingDeviceType};
+use crate::capture::names::{self, TurnMarker};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +29,77 @@ pub fn reset_speech_detected_flag() {
 /// Filters empty/whitespace-only text; no confidence gating is applied.
 fn should_emit_transcript(text: &str) -> bool {
     !text.trim().is_empty()
+}
+
+struct Recognition {
+    text: String,
+    confidence: Option<f32>,
+    is_partial: bool,
+    token_timing: Option<(Vec<String>, Vec<f32>)>,
+}
+
+impl Recognition {
+    fn untimed(text: String, confidence: Option<f32>, is_partial: bool) -> Self {
+        Self { text, confidence, is_partial, token_timing: None }
+    }
+}
+
+fn speaker_for_interval(chunk: &AudioChunk, start: f64, end: f64) -> Speaker {
+    match chunk.source_for_interval(start, end) {
+        Some(RecordingDeviceType::Microphone) => Speaker::You,
+        Some(RecordingDeviceType::System) => match names::live_turn_marker(start, end) {
+            TurnMarker::Name(name) => Speaker::Remote(Some(name)),
+            TurnMarker::Unobserved => Speaker::Remote(None),
+            TurnMarker::Ambiguous => Speaker::Unknown,
+        },
+        None => Speaker::Unknown,
+    }
+}
+
+async fn label_turn<R: Runtime>(
+    app: &AppHandle<R>,
+    chunk: &AudioChunk,
+    voice_samples: Option<&[f32]>,
+    turn: &Turn<'_>,
+    joined_chunk: bool,
+) -> String {
+    let observed = match &turn.speaker {
+        Speaker::You => return "You".into(),
+        Speaker::Unknown => return "Unknown speaker".into(),
+        Speaker::Remote(name) => name.as_deref(),
+    };
+
+    // A particular turn has stronger identity evidence than a whole-chunk profile.
+    // Never give an unresolved part of a split chunk its neighbor's name.
+    if joined_chunk {
+        return observed.map(str::to_string).unwrap_or_else(|| {
+            if names::is_calendar_one_on_one() { "Others".into() } else { "Unknown speaker".into() }
+        });
+    }
+
+    if let Some(samples) = voice_samples {
+        if let Some((label, remembered)) = crate::audio::live_speakers::label(samples, chunk.sample_rate, turn.start).await {
+            if let Some(name) = observed.map(str::to_string)
+                .or_else(|| remembered.and_then(|name| names::known_remote_name(&name)))
+            {
+                names::note_voice_name(app, &label, &name);
+            }
+            return label;
+        }
+    }
+    if names::is_calendar_one_on_one() {
+        "Others".into()
+    } else {
+        observed.unwrap_or("Others").into()
+    }
+}
+
+fn trace_asr(chunk: &AudioChunk, outcome: &str) {
+    let source = match chunk.device_type {
+        RecordingDeviceType::Microphone => "mic",
+        RecordingDeviceType::System => "system",
+    };
+    crate::capture::trace::note("transcript-asr", &format!("source={source} start_ms={} outcome={outcome}", (chunk.timestamp * 1000.0).round() as u64));
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -128,7 +201,7 @@ pub fn start_transcription_task<R: Runtime>(
                     };
 
                     match chunk {
-                        Some(chunk) => {
+                        Some(mut chunk) => {
                             // PERFORMANCE OPTIMIZATION: Reduce logging in hot path
                             // Only log every 10th chunk per worker to reduce I/O overhead
                             let should_log_this_chunk = chunk.chunk_id % 10 == 0;
@@ -152,47 +225,16 @@ pub fn start_transcription_task<R: Runtime>(
 
                             let chunk_timestamp = chunk.timestamp;
                             let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
-                            let chunk_speaker = match chunk.device_type {
-                                RecordingDeviceType::Microphone => "You".to_string(),
-                                RecordingDeviceType::System => {
-                                    let voice = if crate::audio::live_speakers::enabled() {
-                                        crate::audio::live_speakers::label(&chunk.data, chunk.sample_rate, chunk_timestamp).await
-                                    } else {
-                                        None
-                                    };
-                                    let observed = crate::capture::names::live_name_for_chunk(chunk_timestamp, chunk_timestamp + chunk_duration);
-                                    match voice {
-                                        Some((label, remembered)) => {
-                                            if let Some(name) = observed {
-                                                crate::capture::names::note_voice_name(&app_clone, &label, &name);
-                                            } else if let Some(name) = remembered.and_then(|name| crate::capture::names::known_remote_name(&name)) {
-                                                crate::capture::names::note_voice_name(&app_clone, &label, &name);
-                                            }
-                                            label
-                                        }
-                                        None if crate::capture::names::is_calendar_one_on_one() => "Others".to_string(),
-                                        None => observed.unwrap_or_else(|| "Others".to_string()),
-                                    }
-                                }
-                            };
+                            let voice_samples = crate::audio::live_speakers::enabled().then(|| chunk.data.clone());
+                            let samples = std::mem::take(&mut chunk.data);
 
-                            // Transcribe with provider-agnostic approach
-                            match transcribe_chunk_with_provider(
-                                &engine_clone,
-                                chunk,
-                                &app_clone,
-                            )
-                            .await
-                            {
-                                Ok((transcript, confidence_opt, is_partial)) => {
+                            match transcribe_chunk_with_provider(&engine_clone, &chunk, samples, &app_clone).await {
+                                Ok(recognition) => {
+                                    let Recognition { text: transcript, confidence: confidence_opt, is_partial, token_timing } = recognition;
                                     let confidence_str = match confidence_opt {
                                         Some(c) => format!("{:.2}", c),
                                         None => "N/A".to_string(),
                                     };
-
-                                    info!("🔍 Worker {} transcription result: text='{}', confidence={}, partial={}",
-                worker_id, transcript, confidence_str, is_partial);
-
                                     if should_emit_transcript(&transcript) {
                                         // PERFORMANCE: Only log transcription results, not every processing step
                                         info!("✅ Worker {} transcribed: {} (confidence: {}, partial: {})",
@@ -215,47 +257,36 @@ pub fn start_transcription_task<R: Runtime>(
                                             info!("🔍 Speech already detected in this session, not re-emitting");
                                         }
 
-                                        // Generate sequence ID and calculate timestamps FIRST
-                                        let sequence_id = SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
-                                        let audio_start_time = chunk_timestamp; // Already in seconds from recording start
-                                        let audio_end_time = chunk_timestamp + chunk_duration;
-
-                                        // Save structured transcript segment to recording manager (only final results)
-                                        // Save ALL segments (partial and final) to ensure complete JSON
-                                        // Create structured segment with full timestamp data
-                                        // NOTE: This is now handled via the transcript-update event emission below
-                                        // The recording_commands module listens to these events and saves them
-                                        // This decouples the transcription worker from direct RECORDING_MANAGER access
-
-                                        // Emit transcript update with NEW recording-relative timestamps
-
-                                        let update = TranscriptUpdate {
-                                            text: transcript,
-                                            timestamp: format_current_timestamp(), // Wall-clock for reference
-                                            source: "Audio".to_string(),
-                                            sequence_id,
-                                            chunk_start_time: chunk_timestamp, // Legacy compatibility
-                                            is_partial,
-                                            confidence: confidence_opt.unwrap_or(0.85), // Default for providers without confidence
-                                            // NEW: Recording-relative timestamps for sync
-                                            audio_start_time,
-                                            audio_end_time,
-                                            duration: chunk_duration,
-                                            speaker: Some(chunk_speaker.clone()),
-                                        };
-
+                                        let timing = token_timing.as_ref().map(|(tokens, times)| (tokens.as_slice(), times.as_slice()));
+                                        let turns = split_turns(&transcript, timing, chunk_timestamp, chunk_duration,
+                                            |start, end| speaker_for_interval(&chunk, start, end));
+                                        let joined_chunk = turns.len() > 1;
                                         crate::calendar::silence::note_speech();
-                                        if let Err(e) = app_clone.emit("transcript-update", &update)
-                                        {
-                                            error!(
-                                                "Worker {}: Failed to emit transcript update: {}",
-                                                worker_id, e
-                                            );
+                                        for turn in turns {
+                                            let speaker = label_turn(&app_clone, &chunk, voice_samples.as_deref(), &turn, joined_chunk).await;
+                                            let update = TranscriptUpdate {
+                                                text: turn.text.to_string(),
+                                                timestamp: format_current_timestamp(),
+                                                source: "Audio".to_string(),
+                                                sequence_id: SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst),
+                                                chunk_start_time: turn.start,
+                                                is_partial,
+                                                confidence: confidence_opt.unwrap_or(0.85),
+                                                audio_start_time: turn.start,
+                                                audio_end_time: turn.end,
+                                                duration: turn.end - turn.start,
+                                                speaker: Some(speaker),
+                                            };
+                                            if let Err(e) = app_clone.emit("transcript-update", &update) {
+                                                error!("Worker {}: Failed to emit transcript update: {}", worker_id, e);
+                                            }
                                         }
-                                        // PERFORMANCE: Removed verbose logging of every emission
+                                    } else {
+                                        trace_asr(&chunk, "blank");
                                     }
                                 }
                                 Err(e) => {
+                                    trace_asr(&chunk, "failed");
                                     // Improved error handling with specific cases
                                     match e {
                                         TranscriptionError::AudioTooShort { .. } => {
@@ -424,17 +455,17 @@ pub fn start_transcription_task<R: Runtime>(
 }
 
 /// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
-/// Returns: (text, confidence Option, is_partial)
 async fn transcribe_chunk_with_provider<R: Runtime>(
     engine: &TranscriptionEngine,
-    chunk: AudioChunk,
+    chunk: &AudioChunk,
+    samples: Vec<f32>,
     app: &AppHandle<R>,
-) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
+) -> std::result::Result<Recognition, TranscriptionError> {
     // Convert to 16kHz mono for transcription
     let transcription_data = if chunk.sample_rate != 16000 {
-        crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
+        crate::audio::audio_processing::resample_audio(&samples, chunk.sample_rate, 16000)
     } else {
-        chunk.data
+        samples
     };
 
     // Skip VAD processing here since the pipeline already extracted speech using VAD
@@ -475,7 +506,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                 Ok((text, confidence, is_partial)) => {
                     let cleaned_text = text.trim().to_string();
                     if cleaned_text.is_empty() {
-                        return Ok((String::new(), Some(confidence), is_partial));
+                        return Ok(Recognition::untimed(String::new(), Some(confidence), is_partial));
                     }
 
                     info!(
@@ -483,7 +514,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                         chunk.chunk_id, cleaned_text, confidence, is_partial
                     );
 
-                    Ok((cleaned_text, Some(confidence), is_partial))
+                    Ok(Recognition::untimed(cleaned_text, Some(confidence), is_partial))
                 }
                 Err(e) => {
                     error!(
@@ -507,21 +538,13 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
             }
         }
         TranscriptionEngine::Parakeet(parakeet_engine) => {
-            match parakeet_engine.transcribe_audio(speech_samples).await {
-                Ok(text) => {
-                    let cleaned_text = text.trim().to_string();
-                    if cleaned_text.is_empty() {
-                        return Ok((String::new(), None, false));
-                    }
-
-                    info!(
-                        "Parakeet transcription complete for chunk {}: '{}'",
-                        chunk.chunk_id, cleaned_text
-                    );
-
-                    // Parakeet doesn't provide confidence or partial results
-                    Ok((cleaned_text, None, false))
-                }
+            match parakeet_engine.transcribe_audio_with_timing(speech_samples).await {
+                Ok(result) => Ok(Recognition {
+                    text: result.text.trim().to_string(),
+                    confidence: None,
+                    is_partial: false,
+                    token_timing: Some((result.tokens, result.timestamps)),
+                }),
                 Err(e) => {
                     error!(
                         "Parakeet transcription failed for chunk {}: {}",
@@ -551,7 +574,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                 Ok(result) => {
                     let cleaned_text = result.text.trim().to_string();
                     if cleaned_text.is_empty() {
-                        return Ok((String::new(), result.confidence, result.is_partial));
+                        return Ok(Recognition::untimed(String::new(), result.confidence, result.is_partial));
                     }
 
                     let confidence_str = match result.confidence {
@@ -568,7 +591,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                         result.is_partial
                     );
 
-                    Ok((cleaned_text, result.confidence, result.is_partial))
+                    Ok(Recognition::untimed(cleaned_text, result.confidence, result.is_partial))
                 }
                 Err(e) => {
                     error!(

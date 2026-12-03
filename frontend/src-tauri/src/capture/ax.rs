@@ -122,11 +122,15 @@ impl CallApp {
 
 #[cfg(target_os = "macos")]
 pub use mac::{find_pid, snapshot_app, snapshot_windows, Limits};
+#[cfg(target_os = "macos")]
+pub(crate) use mac::{chrome_tabs, ChromeTab};
 
 /// No accessibility reader off macOS yet: the readers find no call app and the capture
 /// loops idle. (A Windows UI Automation reader would replace this.)
 #[cfg(not(target_os = "macos"))]
 pub use other::{find_pid, snapshot_app, snapshot_windows, Limits};
+#[cfg(not(target_os = "macos"))]
+pub(crate) use other::{chrome_tabs, ChromeTab};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
@@ -158,6 +162,18 @@ mod other {
 
     pub fn snapshot_windows(_pid: i32, _wake_browser: bool, _lim: &Limits) -> Vec<Node> {
         Vec::new()
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    pub(crate) struct ChromeTab;
+
+    impl ChromeTab {
+        pub(crate) fn is_destroyed(&self) -> bool { false }
+        pub(crate) fn is_selected(&self) -> bool { false }
+    }
+
+    pub(crate) fn chrome_tabs(_pid: i32) -> Option<Vec<(String, ChromeTab)>> {
+        None
     }
 }
 
@@ -193,6 +209,8 @@ mod mac {
     extern "C" {
         static kCFBooleanTrue: CFTypeRef;
         fn CFRelease(cf: CFTypeRef);
+        fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+        fn CFEqual(left: CFTypeRef, right: CFTypeRef) -> u8;
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
         fn CFStringGetTypeID() -> usize;
         fn CFArrayGetTypeID() -> usize;
@@ -277,11 +295,25 @@ mod mac {
         String::new()
     }
 
-    fn copy_attr(el: CFTypeRef, name: &Cf) -> Option<Cf> {
+    const AX_INVALID_ELEMENT: AXError = -25202;
+    const AX_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
+    const AX_NO_VALUE: AXError = -25212;
+
+    fn attr_result(el: CFTypeRef, name: &Cf) -> Result<Cf, AXError> {
         let mut out: CFTypeRef = std::ptr::null();
         // SAFETY: out-pointer is valid; on success we own the returned object.
         let err = unsafe { AXUIElementCopyAttributeValue(el, name.0, &mut out) };
-        (err == 0 && !out.is_null()).then(|| Cf(out))
+        if err != 0 {
+            return Err(err);
+        }
+        if out.is_null() {
+            return Err(AX_NO_VALUE);
+        }
+        Ok(Cf(out))
+    }
+
+    fn copy_attr(el: CFTypeRef, name: &Cf) -> Option<Cf> {
+        attr_result(el, name).ok()
     }
 
     fn array_items(a: &Cf) -> Vec<CFTypeRef> {
@@ -431,6 +463,117 @@ mod mac {
             let tree = read(app.0, &attrs, 0, Instant::now(), &mut count, lim);
             (!tree.role.is_empty() || !tree.children.is_empty()).then_some(tree)
         }
+    }
+
+    /// A browser tab's native identity, retained and used on the poller's thread.
+    /// It remains comparable through selection, microphone, and title changes.
+    pub(crate) struct ChromeTab(Cf);
+
+    impl Clone for ChromeTab {
+        fn clone(&self) -> Self {
+            // SAFETY: our owned reference is valid, and the clone owns the new retain.
+            Self(Cf(unsafe { CFRetain(self.0.0) }))
+        }
+    }
+
+    impl PartialEq for ChromeTab {
+        fn eq(&self, other: &Self) -> bool {
+            // SAFETY: both references remain owned during the comparison.
+            unsafe { CFEqual(self.0.0, other.0.0) != 0 }
+        }
+    }
+
+    impl Eq for ChromeTab {}
+
+    impl ChromeTab {
+        pub(crate) fn is_destroyed(&self) -> bool {
+            matches!(attr_result(self.0.0, &cfstr("AXRole")), Err(AX_INVALID_ELEMENT))
+        }
+
+        pub(crate) fn is_selected(&self) -> bool {
+            attr_result(self.0.0, &cfstr("AXValue")).is_ok_and(|value| text_of(value.0) == "true")
+        }
+    }
+
+    /// A complete native tab inventory, independent of the web-content scan budget.
+    /// A failed lookup, unexpected window without a tab strip or traversal limit gives
+    /// None rather than an empty list, so those cases cannot imply a tab was closed.
+    pub(crate) fn chrome_tabs(pid: i32) -> Option<Vec<(String, ChromeTab)>> {
+        // SAFETY: create an owned app element and bound synchronous AX calls.
+        let app = Cf(unsafe { AXUIElementCreateApplication(pid) });
+        if app.0.is_null() {
+            return None;
+        }
+        unsafe { AXUIElementSetMessagingTimeout(app.0, 0.15) };
+        // A hidden app can temporarily expose no windows without closing any tabs.
+        match attr_result(app.0, &cfstr("AXHidden")) {
+            Ok(value) if text_of(value.0) == "false" => {}
+            Err(AX_ATTRIBUTE_UNSUPPORTED | AX_NO_VALUE) => {}
+            _ => return None,
+        }
+        let windows = attr_result(app.0, &cfstr("AXWindows")).ok()?;
+        if unsafe { CFGetTypeID(windows.0) != CFArrayGetTypeID() } {
+            return None;
+        }
+        let attrs = Attrs::new();
+        let mut inventory = Vec::new();
+        let mut remaining = 1_500;
+        let deadline = Instant::now() + Duration::from_millis(450);
+        for window in array_items(&windows) {
+            let before = inventory.len();
+            read_chrome_tabs(window, &attrs, &mut remaining, deadline, 0, &mut inventory)?;
+            if inventory.len() == before {
+                return None;
+            }
+        }
+        (Instant::now() < deadline).then_some(inventory)
+    }
+
+    fn read_chrome_tabs(
+        element: CFTypeRef,
+        attrs: &Attrs,
+        remaining: &mut usize,
+        deadline: Instant,
+        depth: usize,
+        inventory: &mut Vec<(String, ChromeTab)>,
+    ) -> Option<()> {
+        if element.is_null() || *remaining == 0 || depth > 40 || Instant::now() >= deadline {
+            return None;
+        }
+        *remaining -= 1;
+        let role = attr_result(element, &attrs.role).ok()?;
+        let role = string_of(role.0)?;
+        if role == "AXWebArea" {
+            return Some(()); // web pages may have arbitrary tab-like controls.
+        }
+        if role == "AXRadioButton" {
+            let subrole = match attr_result(element, &attrs.subrole) {
+                Ok(value) => string_of(value.0)?,
+                Err(AX_ATTRIBUTE_UNSUPPORTED | AX_NO_VALUE) => return Some(()),
+                Err(_) => return None,
+            };
+            if subrole == "AXTabButton" {
+                let title = attr_result(element, &attrs.title).ok()?;
+                let title = string_of(title.0)?;
+                // SAFETY: array elements are valid while we visit them. The inventory
+                // owns its retained tab, independently of the source array.
+                inventory.push((title, ChromeTab(Cf(unsafe { CFRetain(element) }))));
+            }
+            return Some(());
+        }
+
+        let children = match attr_result(element, &attrs.children) {
+            Ok(value) => value,
+            Err(AX_ATTRIBUTE_UNSUPPORTED | AX_NO_VALUE) => return Some(()),
+            Err(_) => return None,
+        };
+        if unsafe { CFGetTypeID(children.0) != CFArrayGetTypeID() } {
+            return None;
+        }
+        for child in array_items(&children) {
+            read_chrome_tabs(child, attrs, remaining, deadline, depth + 1, inventory)?;
+        }
+        Some(())
     }
 
     /// Just the app's windows (no menu bar), one tree per window. Much lighter than

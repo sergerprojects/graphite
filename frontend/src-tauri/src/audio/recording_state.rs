@@ -22,6 +22,58 @@ pub struct AudioChunk {
     pub timestamp: f64,
     pub chunk_id: u64,
     pub device_type: DeviceType,
+    // Only populated on chunks that have passed live voice detection.
+    pub(crate) source_windows: Vec<AudioSourceWindow>,
+}
+
+impl AudioChunk {
+    /// Strong source evidence for a recording-relative interval. Silence, weak capture,
+    /// or substantial coverage by both inputs is ambiguous.
+    pub(crate) fn source_for_interval(&self, start: f64, end: f64) -> Option<DeviceType> {
+        source_for_interval(&self.source_windows, start, end)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AudioSourceWindow {
+    pub start: f64,
+    pub end: f64,
+    pub mic_energy: f64,
+    pub system_energy: f64,
+}
+
+pub(super) fn source_for_interval(
+    windows: &[AudioSourceWindow],
+    start: f64,
+    end: f64,
+) -> Option<DeviceType> {
+    const SIGNAL_FLOOR: f64 = 1e-8;
+    const SOURCE_RATIO: f64 = 2.5;
+
+    let duration = end - start;
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let mut mic = 0.0;
+    let mut system = 0.0;
+    let first = windows.partition_point(|window| window.end <= start);
+    for window in windows[first..].iter().take_while(|window| window.start < end) {
+        let overlap = end.min(window.end) - start.max(window.start);
+        if window.mic_energy >= SIGNAL_FLOOR && window.mic_energy > SOURCE_RATIO * window.system_energy {
+            mic += overlap;
+        } else if window.system_energy >= SIGNAL_FLOOR
+            && window.system_energy > SOURCE_RATIO * window.mic_energy
+        {
+            system += overlap;
+        }
+    }
+    if mic >= duration * 0.55 && system < duration * 0.20 {
+        Some(DeviceType::Microphone)
+    } else if system >= duration * 0.55 && mic < duration * 0.20 {
+        Some(DeviceType::System)
+    } else {
+        None
+    }
 }
 
 /// Processed audio chunk (post-VAD) for recording
