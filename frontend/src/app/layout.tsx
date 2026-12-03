@@ -24,6 +24,7 @@ import { OnboardingFlow } from '@/components/onboarding'
 import { loadBetaFeatures } from '@/types/betaFeatures'
 import { DownloadProgressToastProvider } from '@/components/shared/DownloadProgressToast'
 import { CalendarMeetingPrompt } from '@/components/Calendar/CalendarMeetingPrompt'
+import { CalendarAlertLayer } from '@/components/Calendar/CalendarAlertLayer'
 import { RecordingChip } from '@/components/RecordingChip'
 import { UpdateNotice } from '@/components/UpdateNotice'
 import { UpdateCheckProvider } from '@/components/UpdateCheckProvider'
@@ -257,6 +258,7 @@ function AppShell({
         <link rel="stylesheet" href="/fonts/brand-fonts.css" />
       </head>
       <body className="font-sans antialiased">
+        <CalendarAlertLayer>
         <AnalyticsProvider>
           <RecordingStateProvider>
             <TranscriptProvider>
@@ -305,6 +307,7 @@ function AppShell({
             </TranscriptProvider>
           </RecordingStateProvider>
         </AnalyticsProvider>
+        </CalendarAlertLayer>
 
         <Toaster position="bottom-center" richColors closeButton />
       </body>

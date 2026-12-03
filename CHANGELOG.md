@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.9.46
+- Meeting alerts stay clickable while a Graphite dialog or side panel is open. You can act on the alert without closing what you were working on, and an alert keeps its place as dialogs open and close.
+
 ## 0.9.45
 - Choose Claude or ChatGPT for meeting chat and summaries. Graphite uses your existing Claude Code or Codex sign-in, and saved provider choices stay in place when you reopen the app.
 - New setup includes an optional chat practice with a fictional meeting. Find the same example later in Settings under AI accounts.

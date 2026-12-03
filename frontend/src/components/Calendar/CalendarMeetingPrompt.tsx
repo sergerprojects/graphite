@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { usePathname, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
+import { CALENDAR_TOASTER_ID } from '@/components/Calendar/CalendarAlertLayer';
 import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateContext';
 import {
   CALENDAR_ADHOC_CALL_EVENT,
@@ -107,6 +108,7 @@ export function CalendarMeetingPrompt() {
         const attendeeCount = event.attendees?.length ?? 0;
         shownRef.current.add(`calendar-${event.id}`);
         toast(`${event.summary} is starting`, {
+          toasterId: CALENDAR_TOASTER_ID,
           id: `calendar-${event.id}`,
           description: `${formatEventTime(event)}${attendeeCount > 0 ? ` · ${attendeeCount} attendee${attendeeCount === 1 ? '' : 's'}` : ''}`,
           duration: 10 * 60 * 1000,
@@ -129,6 +131,7 @@ export function CalendarMeetingPrompt() {
         const event = payload?.event;
         if (!event) return;
         toast(`${event.summary} is starting`, {
+          toasterId: CALENDAR_TOASTER_ID,
           id: `calendar-hop-${event.id}`,
           description: `Switch your notes from ${payload.from}? ${payload.from} is saved first.`,
           duration: 10 * 60 * 1000,
@@ -151,6 +154,7 @@ export function CalendarMeetingPrompt() {
         const title = payload?.title;
         if (!title || isRecordingRef.current) return;
         toast('Take notes on this call?', {
+          toasterId: CALENDAR_TOASTER_ID,
           id: 'calendar-adhoc-call',
           description: title,
           duration: 2 * 60 * 1000,

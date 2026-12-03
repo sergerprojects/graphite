@@ -10,6 +10,61 @@
 @tailwind components;
 @tailwind utilities;
 
+/* A transient menu can block the body without hosting its own alert viewport. */
+[data-calendar-alert-viewport] [data-sonner-toast][data-visible="true"][data-mounted="true"]:not([data-removed="true"]) {
+  pointer-events: auto;
+}
+
+/* Calendar actions can coexist with a modal. Use its flow rather than an overlay over its controls. */
+[data-calendar-alert-dialog-host] {
+  display: contents;
+}
+
+[data-calendar-alert-dialog-host] [data-calendar-alert-viewport] {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+[data-calendar-alert-dialog-host] [data-calendar-alert-viewport]:not(:has([data-sonner-toast])) {
+  display: none;
+}
+
+[data-calendar-alert-dialog-host] [data-calendar-alert-viewport] [data-sonner-toaster] {
+  position: relative;
+  inset: auto;
+  transform: none;
+  display: grid;
+  gap: .5rem;
+  width: 100%;
+  max-height: min(32dvh, 10rem);
+  margin: 0;
+  padding: .625rem 2rem .625rem .625rem;
+  overflow: auto;
+}
+
+[data-calendar-alert-dialog-host] [data-calendar-alert-viewport] [data-sonner-toast] {
+  position: relative;
+  inset: auto;
+  transform: none;
+  height: auto;
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+[data-calendar-alert-dialog-host] [data-calendar-alert-viewport] [data-sonner-toast][data-visible="false"] {
+  display: none;
+}
+
+[data-calendar-alert-dialog-host] [data-calendar-alert-viewport] [data-sonner-toast] > * {
+  opacity: 1;
+}
+
+[data-calendar-alert-dialog-host] [data-calendar-alert-viewport] [data-sonner-toast] [data-content] {
+  flex: 1 1 8rem;
+  min-width: 0;
+}
+
 @keyframes vibrate {
   0% {
     transform: translate(0);
