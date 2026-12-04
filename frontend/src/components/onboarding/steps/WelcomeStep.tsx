@@ -1,5 +1,5 @@
 import React from 'react';
-import { Download, Mic, MessageSquare } from 'lucide-react';
+import { CalendarDays, Download, Mic, MessageSquare } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OnboardingContainer } from '../OnboardingContainer';
 import { usePlatform } from '@/hooks/usePlatform';
@@ -27,6 +27,11 @@ export function WelcomeStep() {
       title: 'Try meeting chat',
       detail: 'Optional. Connect Claude or ChatGPT and ask about a fictional meeting.',
     },
+    {
+      icon: CalendarDays,
+      title: 'Connect your calendar',
+      detail: 'Optional. Use calendar events to name meetings and see who was invited.',
+    },
   ];
 
   return (
@@ -38,7 +43,7 @@ export function WelcomeStep() {
     >
       <div className="flex flex-col items-center space-y-8">
         <div className="w-full max-w-md bg-white rounded-lg border border-gray-200 shadow-sm p-6 space-y-5">
-          <p className="text-sm font-medium text-gray-900">Set up recording and try meeting chat.</p>
+          <p className="text-sm font-medium text-gray-900">Set up recording.</p>
           {steps.map((step, index) => {
             const Icon = step.icon;
             return (

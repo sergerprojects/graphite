@@ -12,6 +12,7 @@ export interface OnboardingContainerProps {
   title: string;
   description?: React.ReactNode;
   children: React.ReactNode;
+  footer?: React.ReactNode;
   step?: number;
   totalSteps?: number;
   stepOffset?: number;

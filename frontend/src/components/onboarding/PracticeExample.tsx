@@ -1,15 +1,18 @@
-import React, { useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { ArrowRight, Loader2 } from 'lucide-react';
 import { ChatProviderConnection, useChatProviderConnection } from '@/components/AI/ChatProviderConnection';
 import { Button } from '@/components/ui/button';
 import { askMeeting, type ChatProvider } from '@/lib/chat';
+import { loadMeetingChatProvider, saveMeetingChatProvider } from '@/lib/meeting-chat-preference';
 
 const EXAMPLE_NOTES = 'Alex will send the mockup on Thursday. Morgan will collect feedback on Friday.';
 const EXAMPLE_QUESTION = 'Who owns each next step, and when is it due?';
 
-export function PracticeExample({ disabled = false }: { disabled?: boolean }) {
+export function PracticeExample({ disabled = false, configureChat = false }: { disabled?: boolean; configureChat?: boolean }) {
   const [provider, setProvider] = useState<ChatProvider>('claude');
+  const [preferredProvider, setPreferredProvider] = useState<ChatProvider>('claude');
+  const [saveFailed, setSaveFailed] = useState(false);
   const [answer, setAnswer] = useState('');
   const [asking, setAsking] = useState(false);
   const [practiceFailed, setPracticeFailed] = useState(false);
@@ -18,6 +21,18 @@ export function PracticeExample({ disabled = false }: { disabled?: boolean }) {
   const connection = useChatProviderConnection(provider);
   const connected = connection.status === 'ready';
   const providerName = provider === 'claude' ? 'Claude' : 'ChatGPT';
+
+  useEffect(() => {
+    const preferred = loadMeetingChatProvider();
+    setProvider(preferred);
+    setPreferredProvider(preferred);
+  }, []);
+
+  function makePreferred() {
+    const saved = saveMeetingChatProvider(provider);
+    setSaveFailed(!saved);
+    if (saved) setPreferredProvider(provider);
+  }
 
   async function practice() {
     if (inFlight.current || !connected || disabled) return;
@@ -58,6 +73,7 @@ export function PracticeExample({ disabled = false }: { disabled?: boolean }) {
               setProvider(event.target.value as ChatProvider);
               setAnswer('');
               setPracticeFailed(false);
+              setSaveFailed(false);
             }}
             className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900"
           >
@@ -68,6 +84,12 @@ export function PracticeExample({ disabled = false }: { disabled?: boolean }) {
         {connected ? <p role="status" className="text-sm text-green-700">{providerName} is connected.</p> : (
           <ChatProviderConnection provider={provider} connection={connection} />
         )}
+        {configureChat && connected && preferredProvider !== provider && (
+          <Button variant="outline" size="sm" onClick={makePreferred} disabled={asking || disabled}>
+            Use {providerName} for meeting chat
+          </Button>
+        )}
+        {saveFailed && <p role="alert" className="text-sm text-red-700">Couldn’t save your meeting chat preference.</p>}
       </section>
 
       <section aria-label="Fictional meeting practice" className="space-y-3 rounded-xl border border-gray-200 bg-white p-4">

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use tauri::{AppHandle, Emitter, Manager, Wry};
 use tokio_util::sync::CancellationToken;
 
-use super::{client, load_cache, refresh_window, init_client, load_ical_url, should_prompt, CalendarEvent, STATE};
+use super::{client, load_cache, refresh_window, init_client, load_ical_url, should_prompt, CalendarEvent};
 use crate::notifications::commands::NotificationManagerState;
 use crate::notifications::types::{Notification, NotificationType};
 
@@ -29,7 +29,7 @@ pub fn start(app: AppHandle<Wry>) {
         // No early return when nothing is configured: the user can paste an
         // iCal link later and the loop picks the new source up.
         super::claude_cal::set_preferred(super::load_claude_tool(&app));
-        init_client(load_ical_url(&app), super::load_prefers_claude(&app)).await;
+        init_client(&app, load_ical_url(&app), super::load_preference(&app)).await;
         load_cache().await;
         let cancel = CANCEL.clone();
         let mut prompted: HashSet<String> = HashSet::new();
@@ -75,7 +75,6 @@ async fn poll_once(
             // Log each distinct error once to avoid spamming every minute.
             if last_error.as_deref() != Some(msg.as_str()) {
                 log::warn!("Calendar: fetch failed: {}", msg);
-                STATE.status.write().await.reason = Some(msg.clone());
             }
             *last_error = Some(msg);
             return;

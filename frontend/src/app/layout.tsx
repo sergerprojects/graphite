@@ -276,17 +276,18 @@ function AppShell({
                               {/* Calendar "meeting starting" record prompt (no-op when calendar is off) */}
                               {!showOnboarding && <CalendarMeetingPrompt />}
                               {!showOnboarding && <RecordingChip />}
-                              {!showOnboarding && <UpdateNotice />}
 
                               {/* Show onboarding or main app */}
                               {showOnboarding ? (
                                 <OnboardingFlow onComplete={handleOnboardingComplete} />
                               ) : (
-                                <div className="flex">
-                                  <AppShortcuts />
-                                  <Sidebar />
-                                  <MainContent>{children}</MainContent>
-                                </div>
+                                <UpdateNotice>
+                                  <div className="flex">
+                                    <AppShortcuts />
+                                    <Sidebar />
+                                    <MainContent>{children}</MainContent>
+                                  </div>
+                                </UpdateNotice>
                               )}
                               {/* Import audio overlay and dialog */}
                               <ImportDropOverlay visible={showDropOverlay} />

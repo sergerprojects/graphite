@@ -6,6 +6,7 @@ import ReactMarkdown from 'react-markdown';
 import { createPortal } from 'react-dom';
 import { askMeeting, type ChatModel, type ChatProvider, type ChatTurn } from '@/lib/chat';
 import { SavedPrompt, loadPrompts } from '@/lib/prompts';
+import { loadMeetingChatProvider, saveMeetingChatProvider } from '@/lib/meeting-chat-preference';
 import { ShareToSlack } from '@/components/Slack/ShareToSlack';
 import { ChatProviderConnection, useChatProviderConnection } from '@/components/AI/ChatProviderConnection';
 
@@ -14,7 +15,6 @@ const MODELS: { value: ChatModel; label: string }[] = [
   { value: 'sonnet', label: 'Balanced' },
   { value: 'opus', label: 'Deep' },
 ];
-const PROVIDER_PREFERENCE = 'graphite.meetingChatProvider';
 
 interface Props {
   /** Latest transcript as plain text, with speaker names. */
@@ -52,23 +52,14 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
   const canAsk = !busy && connection.status === 'ready';
 
   useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(PROVIDER_PREFERENCE);
-      if (saved === 'chatgpt' || saved === 'claude') setProvider(saved);
-    } catch {
-      // The current chat still works when browser storage is unavailable.
-    }
+    setProvider(loadMeetingChatProvider());
     setLoadedProvider(true);
   }, []);
 
   function changeProvider(next: ChatProvider) {
     setProvider(next);
     setError(null);
-    try {
-      window.localStorage.setItem(PROVIDER_PREFERENCE, next);
-    } catch {
-      // Keep the selection for this chat.
-    }
+    saveMeetingChatProvider(next);
   }
 
   useEffect(() => {

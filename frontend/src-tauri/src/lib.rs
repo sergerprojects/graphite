@@ -891,6 +891,7 @@ pub fn run() {
             calendar::calendar_set_source,
             calendar::calendar_diagnose,
             calendar::calendar_connect,
+            calendar::calendar_connect_chatgpt,
             calendar::calendar_upcoming,
             calendar::calendar_agenda,
             calendar::calendar_week,

@@ -24,8 +24,7 @@ export interface CalendarEvent {
 export interface CalendarStatus {
   enabled: boolean;
   reason: string | null;
-  /** 'ical' (private link) or 'google' (gcloud credentials) when enabled. */
-  source?: 'ical' | 'google' | 'claude' | null;
+  source?: 'ical' | 'google' | 'claude' | 'chatgpt' | null;
 }
 
 export const CALENDAR_MEETING_STARTING_EVENT = 'calendar-meeting-starting';
@@ -246,6 +245,11 @@ export async function connectCalendar(): Promise<CalendarCheck> {
   return invoke<CalendarCheck>('calendar_connect');
 }
 
+/** Checks the ChatGPT connected app and switches only after the first calendar read. */
+export async function connectChatGptCalendar(): Promise<CalendarStatus> {
+  return invoke<CalendarStatus>('calendar_connect_chatgpt');
+}
+
 /** The check as plain text a person can paste to an AI assistant to get unstuck. */
 export function checkAsText(c: CalendarCheck): string {
   const steps = c.steps.map((s, i) => `${i + 1}. ${s}`).join('\n');
@@ -253,7 +257,6 @@ export function checkAsText(c: CalendarCheck): string {
     `Graphite calendar setup: ${c.state}`,
     c.message,
     steps && `What to do:\n${steps}`,
-    'You can re-check any time by running: graphite --calendar-doctor (prints JSON, exit code 0 when ready).',
   ]
     .filter(Boolean)
     .join('\n\n');

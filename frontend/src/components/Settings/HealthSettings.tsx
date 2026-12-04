@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Switch } from '@/components/ui/switch';
 import { openExternal } from '@/lib/chat';
 import {
@@ -19,8 +18,6 @@ import {
 } from '@/lib/beta';
 import { findUpdate, installUpdate, restartGraphite } from '@/lib/updater';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
-import { ChatProviderConnection, useChatProviderConnection } from '@/components/AI/ChatProviderConnection';
-import { PracticeExample } from '@/components/onboarding/PracticeExample';
 import type { Update } from '@tauri-apps/plugin-updater';
 
 const row = 'flex items-center justify-between gap-4 rounded-lg border p-4';
@@ -32,10 +29,8 @@ function copy(text: string, done: string) {
   );
 }
 
-/** Updates, account connections, voice models, diagnostics, and storage. */
+/** Updates, voice models, diagnostics, and storage. */
 export function HealthSettings() {
-  const claude = useChatProviderConnection('claude');
-  const chatgpt = useChatProviderConnection('chatgpt');
   const [voice, setVoice] = useState<{ python_env: boolean; model: boolean } | null>(null);
   const [installing, setInstalling] = useState(false);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
@@ -104,7 +99,7 @@ export function HealthSettings() {
         <div className="flex-1">
           <div className="font-medium">Updates</div>
           <div className="text-sm text-gray-600">
-            {updateMsg || 'Graphite checks for updates by itself and installs them between meetings. You can check now.'}
+            {updateMsg || 'Graphite checks for updates and shows them on Home. You can also check now.'}
           </div>
           {update?.newer && !signed && (
             <pre className="mt-2 overflow-x-auto rounded bg-gray-100 p-2 text-xs">{update.command}</pre>
@@ -123,31 +118,6 @@ export function HealthSettings() {
             </>
           )}
           <Button size="sm" variant="outline" onClick={check} disabled={checking}>{checking ? 'Checking…' : 'Check now'}</Button>
-        </div>
-      </div>
-
-      <div className={row}>
-        <div className="space-y-2">
-          <div className="font-medium">AI accounts</div>
-          <p className="text-sm text-gray-600">Connect an account for meeting chat and summaries.</p>
-          <div>
-            <div className="text-sm font-medium">Claude {claude.status === 'ready' && <span className="font-normal text-green-700">· Ready</span>}</div>
-            <ChatProviderConnection provider="claude" connection={claude} />
-          </div>
-          <div>
-            <div className="text-sm font-medium">ChatGPT {chatgpt.status === 'ready' && <span className="font-normal text-green-700">· Ready</span>}</div>
-            <ChatProviderConnection provider="chatgpt" connection={chatgpt} />
-          </div>
-          <Dialog>
-            <DialogTrigger asChild><Button variant="outline" size="sm">Try meeting chat</Button></DialogTrigger>
-            <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
-              <DialogHeader>
-                <DialogTitle>Try meeting chat</DialogTitle>
-                <DialogDescription>Ask Claude or ChatGPT about a fictional meeting.</DialogDescription>
-              </DialogHeader>
-              <PracticeExample />
-            </DialogContent>
-          </Dialog>
         </div>
       </div>
 

@@ -1,5 +1,6 @@
 'use client';
 
+import { UpdateBanner } from '@/components/UpdateNotice';
 import { useState, useEffect } from 'react';
 import { RecordingControls } from '@/components/RecordingControls';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
@@ -242,6 +243,7 @@ export default function Home() {
 
   return (
     <div className="flex flex-col h-screen bg-gray-50">
+      <UpdateBanner />
       {/* All Modals supported*/}
       <SettingsModals
         modals={modals}

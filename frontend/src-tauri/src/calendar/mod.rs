@@ -18,6 +18,7 @@ pub mod people;
 pub mod poller;
 mod recovery;
 pub mod silence;
+mod chatgpt_cal;
 
 use chrono::{DateTime, Duration, NaiveTime, TimeZone, Utc};
 use once_cell::sync::Lazy;
@@ -29,16 +30,19 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
+use tauri::Manager;
 
+use chatgpt_cal::ChatGptCalendar;
 use claude_cal::ClaudeCalendar;
 use google::GoogleCalendarClient;
 use ical::IcalClient;
 
-/// Where events come from. Both yield Google-API-shaped JSON.
+/// Calendar sources yield Google-API-shaped JSON.
 pub(crate) enum Source {
     Google(Arc<GoogleCalendarClient>),
     Ical(Arc<IcalClient>),
     Claude(Arc<ClaudeCalendar>),
+    ChatGpt(ChatGptCalendar),
 }
 
 impl Source {
@@ -47,19 +51,22 @@ impl Source {
             Source::Google(c) => c.list_events(min, max).await,
             Source::Ical(c) => c.list_events(min, max).await,
             Source::Claude(c) => c.list_events(min, max).await,
+            Source::ChatGpt(c) => c.list_events(min, max).await,
         }
     }
 
     async fn directory_name(&self, email: &str) -> anyhow::Result<Option<String>> {
         match self {
             Source::Google(c) => c.directory_name(email).await,
-            Source::Ical(_) | Source::Claude(_) => Ok(None),
+            Source::Ical(_) | Source::Claude(_) | Source::ChatGpt(_) => Ok(None),
         }
     }
 
     async fn invalidate(&self) {
-        if let Source::Claude(c) = self {
-            c.invalidate().await;
+        match self {
+            Source::Claude(c) => c.invalidate().await,
+            Source::ChatGpt(c) => c.invalidate().await,
+            _ => {}
         }
     }
 
@@ -68,6 +75,7 @@ impl Source {
             Source::Google(_) => "google",
             Source::Ical(_) => "ical",
             Source::Claude(_) => "claude",
+            Source::ChatGpt(_) => "chatgpt",
         }
     }
 }
@@ -125,7 +133,7 @@ impl CalendarEvent {
 pub struct CalendarStatus {
     pub enabled: bool,
     pub reason: Option<String>,
-    /// "ical" | "google" when enabled.
+    /// Calendar connection currently selected, when enabled.
     #[serde(default)]
     pub source: Option<String>,
 }
@@ -165,9 +173,29 @@ pub(crate) static STATE: Lazy<CalendarState> = Lazy::new(|| CalendarState {
     updated_at: RwLock::new(None),
 });
 
-/// Pick a source once: the pasted iCal link if there is one, otherwise gcloud
-/// credentials. Returns false (feature off) when neither works.
-pub(crate) async fn init_client(ical_url: Option<String>, prefer_claude: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalendarPreference {
+    Google,
+    Claude,
+    ChatGpt,
+}
+
+impl CalendarPreference {
+    fn from_store(value: Option<&str>) -> Self {
+        match value {
+            Some("claude") => Self::Claude,
+            Some("chatgpt") => Self::ChatGpt,
+            _ => Self::Google,
+        }
+    }
+}
+
+/// Use the private calendar link when one is configured, otherwise the selected source.
+pub(crate) async fn init_client<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    ical_url: Option<String>,
+    preference: CalendarPreference,
+) -> bool {
     if let Some(url) = ical_url {
         *STATE.client.write().await = Some(Arc::new(Source::Ical(Arc::new(IcalClient::new(url)))));
         *STATE.status.write().await = CalendarStatus {
@@ -178,7 +206,20 @@ pub(crate) async fn init_client(ical_url: Option<String>, prefer_claude: bool) -
         log::info!("Calendar: using private iCal link");
         return true;
     }
-    if prefer_claude {
+    if preference == CalendarPreference::ChatGpt {
+        let Ok(app_data) = app.path().app_data_dir() else {
+            *STATE.client.write().await = None;
+            *STATE.status.write().await = CalendarStatus {
+                enabled: false,
+                reason: Some("Graphite could not open its ChatGPT settings.".into()),
+                source: None,
+            };
+            return false;
+        };
+        select_chatgpt(ChatGptCalendar::new(app_data)).await;
+        return true;
+    }
+    if preference == CalendarPreference::Claude {
         *STATE.client.write().await = Some(Arc::new(Source::Claude(Arc::new(ClaudeCalendar::new()))));
         *STATE.status.write().await = CalendarStatus {
             enabled: true,
@@ -251,13 +292,19 @@ pub(crate) async fn resolve_attendee_names(events: &[CalendarEvent]) {
 /// How far the calendar view reaches: from the start of today through the next 7 days.
 const WEEK_EXTRA_DAYS: i64 = 6;
 
-fn cache_path() -> Option<std::path::PathBuf> {
-    dirs::home_dir().map(|h| h.join(".graphite").join("calendar-cache.json"))
+fn cache_path(source: Option<&Source>) -> Option<std::path::PathBuf> {
+    let file = if matches!(source, Some(Source::ChatGpt(_))) {
+        "calendar-cache-chatgpt.json"
+    } else {
+        "calendar-cache.json"
+    };
+    dirs::home_dir().map(|h| h.join(".graphite").join(file))
 }
 
 /// Last good event list from disk (so Home is not empty while the first refresh runs).
 pub(crate) async fn load_cache() {
-    let Some(path) = cache_path() else { return };
+    let selected = STATE.client.read().await;
+    let Some(path) = cache_path(selected.as_deref()) else { return };
     let Ok(raw) = std::fs::read_to_string(&path) else { return };
     let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
     let (Some(at), Some(events)) = (v.get("updated_at").and_then(|x| x.as_str()), v.get("events")) else { return };
@@ -273,8 +320,8 @@ pub(crate) async fn load_cache() {
     }
 }
 
-fn save_cache(events: &[CalendarEvent], at: &str) {
-    let Some(path) = cache_path() else { return };
+fn save_cache(source: &Source, events: &[CalendarEvent], at: &str) {
+    let Some(path) = cache_path(Some(source)) else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -289,14 +336,28 @@ fn save_cache(events: &[CalendarEvent], at: &str) {
 /// Fetch today + the next 7 days from the source and publish them (cache, tray, state).
 pub(crate) async fn refresh_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> anyhow::Result<Vec<CalendarEvent>> {
     let now_local = chrono::Local::now();
-    let events = fetch_events(start_of_today(&now_local), end_of_day_plus(&now_local, WEEK_EXTRA_DAYS)).await?;
-    resolve_attendee_names(&events).await;
+    let source = client().await.ok_or_else(|| anyhow::anyhow!("calendar disabled"))?;
+    let result = fetch_from_source(&source, start_of_today(&now_local), end_of_day_plus(&now_local, WEEK_EXTRA_DAYS)).await;
+    if let Ok(events) = &result {
+        resolve_attendee_names(events).await;
+    }
+    let selected = STATE.client.read().await;
+    if !selected.as_ref().is_some_and(|current| Arc::ptr_eq(current, &source)) {
+        return Ok(Vec::new());
+    }
+    let events = match result {
+        Ok(events) => events,
+        Err(error) => {
+            STATE.status.write().await.reason = Some(error.to_string());
+            return Err(error);
+        }
+    };
     let at = Utc::now().to_rfc3339();
     *STATE.upcoming.write().await = events.clone();
     *STATE.updated_at.write().await = Some(at.clone());
     STATE.status.write().await.reason = None;
     crate::tray::set_calendar_events(app, true, &events);
-    save_cache(&events, &at);
+    save_cache(&source, &events, &at);
     Ok(events)
 }
 
@@ -321,7 +382,7 @@ pub async fn calendar_week() -> WeekView {
         updated_at: STATE.updated_at.read().await.clone(),
         error: status.reason.clone(),
         enabled: status.enabled,
-        can_add_by_link: matches!(client().await.as_deref(), Some(Source::Claude(_))),
+        can_add_by_link: matches!(client().await.as_deref(), Some(Source::Claude(_) | Source::ChatGpt(_))),
     }
 }
 
@@ -331,9 +392,7 @@ pub async fn calendar_refresh(app: tauri::AppHandle<tauri::Wry>) -> WeekView {
     if let Some(c) = client().await {
         c.invalidate().await;
     }
-    if let Err(e) = refresh_window(&app).await {
-        STATE.status.write().await.reason = Some(e.to_string());
-    }
+    let _ = refresh_window(&app).await;
     calendar_week().await
 }
 
@@ -368,7 +427,15 @@ pub(crate) async fn fetch_events(
     let client = client()
         .await
         .ok_or_else(|| anyhow::anyhow!("calendar disabled"))?;
-    let raw = client.list_events(time_min, time_max).await?;
+    fetch_from_source(&client, time_min, time_max).await
+}
+
+async fn fetch_from_source(
+    source: &Source,
+    time_min: DateTime<Utc>,
+    time_max: DateTime<Utc>,
+) -> anyhow::Result<Vec<CalendarEvent>> {
+    let raw = source.list_events(time_min, time_max).await?;
     Ok(raw.iter().filter_map(parse_event).collect())
 }
 
@@ -850,14 +917,10 @@ pub async fn attach_to_saved_meeting(
 
 const SOURCE_KEY: &str = "calendar_source";
 
-/// True when the user chose the Claude connector as the calendar source.
-pub(crate) fn load_prefers_claude<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+pub(crate) fn load_preference<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> CalendarPreference {
     use tauri_plugin_store::StoreExt;
-    app.store(ical::STORE_FILE)
-        .ok()
-        .and_then(|st| st.get(SOURCE_KEY))
-        .and_then(|v| v.as_str().map(|s| s == "claude"))
-        .unwrap_or(false)
+    let stored = app.store(ical::STORE_FILE).ok().and_then(|st| st.get(SOURCE_KEY));
+    CalendarPreference::from_store(stored.as_ref().and_then(Value::as_str))
 }
 
 /// Pick the calendar source: "claude" (your Claude Google connector) or "google" (gcloud sign-in).
@@ -868,15 +931,19 @@ pub async fn calendar_set_source(app: tauri::AppHandle<tauri::Wry>, source: Stri
         return Err("unknown source".to_string());
     }
     let store = app.store(ical::STORE_FILE).map_err(|e| format!("Failed to access store: {}", e))?;
+    let preference = CalendarPreference::from_store(Some(&source));
     store.set(SOURCE_KEY, serde_json::json!(source));
     store.save().map_err(|e| format!("Failed to save store: {}", e))?;
-    init_client(load_ical_url(&app), source == "claude").await;
+    if !init_client(&app, load_ical_url(&app), preference).await {
+        STATE.upcoming.write().await.clear();
+        *STATE.updated_at.write().await = None;
+        crate::tray::set_calendar_events(&app, false, &[]);
+        return Ok(STATE.status.read().await.clone());
+    }
     // Refresh now; the first Claude fetch takes a while, so the UI shows the status immediately.
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = refresh_window(&handle).await {
-            STATE.status.write().await.reason = Some(e.to_string());
-        }
+        let _ = refresh_window(&handle).await;
     });
     Ok(STATE.status.read().await.clone())
 }
@@ -915,14 +982,47 @@ pub async fn calendar_connect(app: tauri::AppHandle<tauri::Wry>) -> Result<docto
         store.set(TOOL_KEY, serde_json::json!(t));
     }
     store.save().map_err(|e| format!("Failed to save store: {}", e))?;
-    init_client(load_ical_url(&app), true).await;
+    init_client(&app, load_ical_url(&app), CalendarPreference::Claude).await;
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = refresh_window(&handle).await {
-            STATE.status.write().await.reason = Some(e.to_string());
-        }
+        let _ = refresh_window(&handle).await;
     });
     Ok(check)
+}
+
+async fn select_chatgpt(calendar: ChatGptCalendar) {
+    *STATE.client.write().await = Some(Arc::new(Source::ChatGpt(calendar)));
+    *STATE.status.write().await = CalendarStatus {
+        enabled: true,
+        reason: None,
+        source: Some("chatgpt".to_string()),
+    };
+    log::info!("Calendar: using the ChatGPT Google Calendar connection");
+}
+
+/// Prove the connected app can read the displayed calendar before switching providers.
+#[tauri::command]
+pub async fn calendar_connect_chatgpt(
+    app: tauri::AppHandle<tauri::Wry>,
+) -> Result<CalendarStatus, String> {
+    use tauri_plugin_store::StoreExt;
+
+    if load_ical_url(&app).is_some() {
+        return Err("Remove the private calendar link before switching calendar connections.".into());
+    }
+    let app_data = app.path().app_data_dir().map_err(|_| "Graphite could not open its ChatGPT settings.")?;
+    let calendar = ChatGptCalendar::new(app_data);
+    let now = chrono::Local::now();
+    calendar.list_events(start_of_today(&now), end_of_day_plus(&now, WEEK_EXTRA_DAYS))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let store = app.store(ical::STORE_FILE).map_err(|e| format!("Failed to access store: {}", e))?;
+    store.set(SOURCE_KEY, serde_json::json!("chatgpt"));
+    store.save().map_err(|e| format!("Failed to save store: {}", e))?;
+    select_chatgpt(calendar).await;
+    let _ = refresh_window(&app).await;
+    Ok(STATE.status.read().await.clone())
 }
 
 /// Saved iCal link from the app store, if any. Never logged.
@@ -955,7 +1055,7 @@ pub async fn calendar_set_ical_url(
             let count = probe.validate().await.map_err(|e| e.to_string())?;
             store.set(ical::STORE_KEY, serde_json::json!(url));
             store.save().map_err(|e| format!("Failed to save store: {}", e))?;
-            init_client(Some(url), false).await;
+            init_client(&app, Some(url), CalendarPreference::Google).await;
             log::info!("Calendar: iCal link connected ({} events in the next week)", count);
             // Show meetings right away instead of waiting for the next poll.
             let _ = refresh_window(&app).await;
@@ -963,7 +1063,7 @@ pub async fn calendar_set_ical_url(
         None => {
             store.delete(ical::STORE_KEY);
             store.save().map_err(|e| format!("Failed to save store: {}", e))?;
-            init_client(None, load_prefers_claude(&app)).await;
+            init_client(&app, None, load_preference(&app)).await;
             if !STATE.status.read().await.enabled {
                 STATE.upcoming.write().await.clear();
                 crate::tray::set_calendar_events(&app, false, &[]);

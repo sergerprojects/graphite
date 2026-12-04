@@ -9,6 +9,7 @@ export function OnboardingContainer({
   title,
   description,
   children,
+  footer,
   step,
   totalSteps = 5,
   stepOffset = 0,
@@ -98,6 +99,7 @@ export function OnboardingContainer({
         <div className="flex-1 overflow-y-auto pr-2">
           <div className="space-y-6">{children}</div>
         </div>
+        {footer && <div className="shrink-0 pt-4">{footer}</div>}
       </div>
     </div>
   );

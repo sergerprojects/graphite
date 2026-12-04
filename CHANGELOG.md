@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.48
+- Connect Google Calendar through ChatGPT during setup or in Calendar settings. Graphite checks that the connected account can read the calendar before switching to it.
+- AI Setup brings account connections, chat and summary choices, and meeting chat practice into one place. The practice uses your chosen chat provider.
+- Release notices stay visible near the top of the app. Restart and update actions wait until recording and meeting processing are finished.
+
 ## 0.9.47
 - Graphite recognizes more confirmed Google Meet exit screens on Mac. An active call or a different live meeting still prevents an automatic stop.
 - When Claude Code saves a large calendar result to disk, Graphite can recover it. If a large request fails, Graphite retries two smaller ranges and keeps your saved calendar if either range still fails.

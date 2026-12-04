@@ -154,9 +154,8 @@ pub fn diagnose(probe: &Probe) -> Check {
             false,
             &format!("Claude Code has \"{}\" but it isn't signed in to Google yet.", s.name),
             &[
-                "Open Claude Code in a terminal (type: claude).",
-                "Type /mcp, pick the Google Calendar entry, and choose Authenticate. Sign in with your work Google account in the browser.",
-                "Come back here and press Connect my calendar again.",
+                "Open Claude’s connector settings and reconnect Google Calendar with your work Google account.",
+                "Return to Graphite and check the Claude connection again.",
             ],
         );
         c.server = Some(s.name.clone());
@@ -167,15 +166,14 @@ pub fn diagnose(probe: &Probe) -> Check {
     // Nothing calendar-like at all.
     let mut steps: Vec<&str> = vec![
         "In Claude (claude.ai, Settings, Connectors) add the Google Calendar connector and sign in with your work Google account. Or, if your company gives you a Google Workspace connector for Claude Code, add that.",
-        "Open Claude Code in a terminal (type: claude), type /mcp, and make sure it shows Google Calendar as connected.",
-        "Come back here and press Connect my calendar.",
+        "Return to Graphite and check the Claude connection again.",
     ];
     // A Claude Code signed in with an API key (instead of a Claude account) never loads claude.ai connectors.
     let api_key = key.as_deref().map(|k| k.to_lowercase().contains("api")).unwrap_or(false);
     if api_key {
         steps.insert(
             0,
-            "This Claude Code is using an API key, which turns off the connectors from your Claude account. In Claude Code type /login and sign in with your Claude account instead.",
+            "Sign in with your Claude work account in Graphite’s AI Setup to use its connected apps.",
         );
     }
     let mut c = check(
@@ -196,9 +194,8 @@ pub async fn probe() -> Result<Probe, Check> {
             false,
             "Claude Code isn't installed on this computer.",
             &[
-                "Install Claude Code from https://claude.com/claude-code (the Claude desktop or web app is not enough).",
-                "Open a terminal, type: claude, and sign in once with your Claude account.",
-                "Come back here and press Connect my calendar.",
+                "Install the Claude desktop app, open its Code tab, then sign in with your work account in Graphite.",
+                "Come back here and check the Claude connection.",
             ],
         ));
     };
@@ -208,8 +205,8 @@ pub async fn probe() -> Result<Probe, Check> {
             false,
             &format!("Graphite couldn't get an answer from Claude Code ({why})."),
             &[
-                "Open a terminal and type: claude. If it asks you to sign in, do that, then quit it.",
-                "Come back here and press Connect my calendar again.",
+                "Open AI Setup in Graphite and check your Claude sign-in.",
+                "Return here and check the Claude connection again.",
             ],
         )
     };
@@ -271,9 +268,8 @@ pub async fn run_check(fetch: bool) -> Check {
             c.state = "fetch_failed".to_string();
             c.message = format!("Claude Code has a calendar connector, but reading it failed: {e}");
             c.steps = vec![
-                "Open Claude Code in a terminal (type: claude) and type /mcp. If Google Calendar shows as disconnected, authenticate it.".to_string(),
-                "Ask Claude Code: \"what is on my calendar today?\". If that fails, your company may be blocking the connector; ask IT for Google Calendar access in Claude.".to_string(),
-                "Then press Connect my calendar again.".to_string(),
+                "Open Claude’s connector settings and confirm that Google Calendar is connected to your work account.".to_string(),
+                "Return to Graphite and check the Claude connection again.".to_string(),
             ];
         }
     }
@@ -399,7 +395,7 @@ mod tests {
         let c = diagnose(&probe(&[("google-calendar", "needs-auth")], &[]));
         assert_eq!(c.state, "needs_auth");
         assert!(!c.ok);
-        assert!(c.steps.iter().any(|s| s.contains("/mcp")));
+        assert!(c.steps.iter().any(|s| s.contains("work Google account")));
     }
 
     #[test]
@@ -421,7 +417,7 @@ mod tests {
         p.api_key_source = Some("apiKeyHelper".to_string());
         let c = diagnose(&p);
         assert_eq!(c.state, "no_calendar_connector");
-        assert!(c.steps[0].contains("/login"));
+        assert!(c.steps[0].contains("Claude work account"));
     }
 
     #[test]

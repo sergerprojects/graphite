@@ -6,7 +6,6 @@ import { invoke } from "@tauri-apps/api/core"
 import Analytics from "@/lib/analytics"
 import { CalendarSettings } from "@/components/Calendar/CalendarSettings"
 import { ParticipantReminder } from "@/components/Settings/ParticipantReminder"
-import { PromptSettings } from "@/components/Settings/PromptSettings"
 import { About } from "@/components/About"
 import { HealthSettings } from "@/components/Settings/HealthSettings"
 import { useConfig, NotificationSettings } from "@/contexts/ConfigContext"
@@ -143,10 +142,6 @@ export function PreferenceSettings() {
           <Switch checked={notificationsEnabledValue} onCheckedChange={setNotificationsEnabled} />
         </div>
         <ParticipantReminder />
-      </section>
-
-      <section className="border-t pt-6">
-        <PromptSettings />
       </section>
 
       <section className="border-t pt-6">

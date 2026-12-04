@@ -104,9 +104,13 @@ fn in_week(event: &CalendarEvent, (first, last): WeekBounds) -> bool {
         .is_some_and(|(start, end)| start < end && start < last && end > first)
 }
 
-fn file_path() -> Result<PathBuf, &'static str> {
+fn file_path(source: &Source) -> Result<PathBuf, &'static str> {
+    let file = match source {
+        Source::ChatGpt(_) => "calendar-recovered-chatgpt.json",
+        _ => "calendar-recovered.json",
+    };
     dirs::home_dir()
-        .map(|home| home.join(".graphite").join("calendar-recovered.json"))
+        .map(|home| home.join(".graphite").join(file))
         .ok_or(SAVE_ERROR)
 }
 
@@ -140,11 +144,16 @@ fn merge(events: &mut Vec<CalendarEvent>, recovered: &[CalendarEvent], week: Wee
 /// matcher and auto-record loop keep using the normal connector snapshot.
 pub(super) async fn presented_events() -> Vec<CalendarEvent> {
     let mut events = STATE.upcoming.read().await.clone();
-    if !matches!(super::client().await.as_deref(), Some(Source::Claude(_))) {
+    let Some(client) = super::client().await else {
+        return events;
+    };
+    if !matches!(client.as_ref(), Source::Claude(_) | Source::ChatGpt(_)) {
         return events;
     }
     let _lock = STATE.recovered.lock().await;
-    let Ok(path) = file_path() else { return events };
+    let Ok(path) = file_path(&client) else {
+        return events;
+    };
     let Ok(mut recovered) = load(&path) else {
         return events;
     };
@@ -163,23 +172,19 @@ pub(super) async fn add(link: &str) -> Result<CalendarEvent, String> {
         event_id,
         calendar_id,
     } = parse_link(link)?;
-    let Some(client) = super::client().await else {
-        return Err(
-            "Connect Google Calendar through Claude Code before adding an event link.".into(),
-        );
+    let message = "Connect Google Calendar through Claude or ChatGPT before adding an event link.";
+    let client = super::client().await.ok_or(message)?;
+    let event = match client.as_ref() {
+        Source::Claude(_) => super::claude_cal::get_event(&event_id, &calendar_id).await?,
+        Source::ChatGpt(calendar) => calendar.get_event(&calendar_id, &event_id).await?,
+        _ => return Err(message.into()),
     };
-    if !matches!(client.as_ref(), Source::Claude(_)) {
-        return Err(
-            "Select the Claude Code Google Calendar connection before adding an event link.".into(),
-        );
-    }
-    let event = super::claude_cal::get_event(&event_id, &calendar_id).await?;
     let _lock = STATE.recovered.lock().await;
     let week = week_bounds();
     if !in_week(&event, week) {
         return Err("This event is outside the dates shown in Graphite's calendar.".into());
     }
-    let path = file_path()?;
+    let path = file_path(&client)?;
     let mut events = load(&path).map_err(|_| SAVE_ERROR)?;
     events.retain(|e| e.id != event.id && in_week(e, week));
     events.push(event.clone());

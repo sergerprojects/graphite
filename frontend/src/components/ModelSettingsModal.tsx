@@ -105,7 +105,7 @@ const GROQ_FALLBACK_MODELS = [
 interface ModelSettingsModalProps {
   modelConfig: ModelConfig;
   setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
-  onSave: (config: ModelConfig) => void;
+  onSave: (config: ModelConfig) => void | Promise<void>;
   skipInitialFetch?: boolean; // Optional: skip fetching config from backend if parent manages it
   layout?: 'inline' | 'dialog';
 }
@@ -117,13 +117,15 @@ export function ModelSettingsModal({
   skipInitialFetch = false,
   layout = 'inline',
 }: ModelSettingsModalProps) {
-  // Use ConfigContext if available, fallback to props for backward compatibility
+  // A parent-managed editor stages changes locally until Save succeeds.
   const configContext = useConfig();
-  const modelConfig = configContext?.modelConfig || propsModelConfig;
-  const setModelConfig = configContext?.setModelConfig || propsSetModelConfig;
+  const modelConfig = skipInitialFetch ? propsModelConfig : configContext?.modelConfig ?? propsModelConfig;
+  const setModelConfig = skipInitialFetch ? propsSetModelConfig : configContext?.setModelConfig ?? propsSetModelConfig;
   const providerApiKeys = configContext?.providerApiKeys;
   const updateProviderApiKey = configContext?.updateProviderApiKey;
 
+  const [isSaving, setIsSaving] = useState(false);
+  const draftModels = useRef<Partial<Record<ModelConfig['provider'], string>>>({});
   const [models, setModels] = useState<OllamaModel[]>([]);
   const [error, setError] = useState<string>('');
   const [apiKey, setApiKey] = useState<string | null>(modelConfig.apiKey || null);
@@ -615,13 +617,13 @@ export function ModelSettingsModal({
 
     // Try to restore from localStorage cache
     const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
-    const cachedModel = map[modelConfig.provider];
+    const cachedModel = draftModels.current[modelConfig.provider] ?? map[modelConfig.provider];
     if (cachedModel && providerModels.includes(cachedModel)) {
       setModelConfig((prev: ModelConfig) => ({ ...prev, model: cachedModel }));
     }
   }, [models, openRouterModels, builtinAiModels, openaiModels, claudeModels, groqModels, modelConfig.provider]);
 
-  const handleSave = async () => {
+  const saveConfig = async () => {
     // For custom-openai provider, save the custom config first
     if (modelConfig.provider === 'custom-openai') {
       try {
@@ -657,7 +659,7 @@ export function ModelSettingsModal({
       // For custom-openai, use the customOpenAIModel as the model field
       model: modelConfig.provider === 'chatgpt' ? 'default' : modelConfig.provider === 'custom-openai' ? customOpenAIModel.trim() : modelConfig.model,
     };
-    setModelConfig(updatedConfig);
+    await onSave(updatedConfig);
 
     // Persist confirmed model choice to per-provider cache
     if (updatedConfig.model) {
@@ -670,8 +672,17 @@ export function ModelSettingsModal({
     if (updateProviderApiKey && updatedConfig.apiKey && updatedConfig.provider !== 'custom-openai') {
       updateProviderApiKey(updatedConfig.provider, updatedConfig.apiKey);
     }
+  };
 
-    onSave(updatedConfig);
+  const handleSave = async () => {
+    setIsSaving(true);
+    try {
+      await saveConfig();
+    } catch {
+      // The save callback reports persistence failures and leaves the dialog open.
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   // Test custom OpenAI connection
@@ -826,15 +837,12 @@ export function ModelSettingsModal({
                 // Clear error state when switching providers
                 setError('');
 
-                // Save current provider's model to localStorage before switching
-                const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
                 if (modelConfig.model) {
-                  map[modelConfig.provider] = modelConfig.model;
-                  localStorage.setItem('providerModelMap', JSON.stringify(map));
+                  draftModels.current[modelConfig.provider] = modelConfig.model;
                 }
 
-                // Try to restore cached model for the new provider
-                const savedModel = map[provider];
+                const map = JSON.parse(localStorage.getItem('providerModelMap') || '{}');
+                const savedModel = draftModels.current[provider] ?? map[provider];
                 const providerModels = modelOptions[provider];
                 const defaultModel = providerModels && providerModels.length > 0
                   ? providerModels[0]
@@ -1415,9 +1423,9 @@ export function ModelSettingsModal({
             isDoneDisabled ? 'bg-gray-400 cursor-not-allowed' : 'bg-blue-600 hover:bg-blue-700'
           )}
           onClick={handleSave}
-          disabled={isDoneDisabled}
+          disabled={isDoneDisabled || isSaving}
         >
-          Save
+          {isSaving ? 'Saving…' : 'Save'}
         </Button>
       </div>
     </div>
