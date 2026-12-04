@@ -239,17 +239,19 @@ export function TranscriptPanel({
   // earlier part, the same way they are when the two recordings are joined.
   const segments = useMemo(() => {
     const shift = earlier.length ? Math.max(0, ...earlier.map(t => t.audio_end_time ?? t.audio_start_time ?? 0)) + 1 : 0;
-    const toSegment = (t: Transcript, prefix: string, by: number) => ({
+    const toSegment = (t: Transcript, prefix: string, by: number, startsNewBlock = false) => ({
       id: `${prefix}${t.id}`,
       timestamp: (t.audio_start_time ?? 0) + by,
       endTime: t.audio_end_time === undefined ? undefined : t.audio_end_time + by,
       text: t.text,
       confidence: t.confidence,
+      isPartial: t.is_partial,
+      startsNewBlock,
       speaker: prefix || !t.speaker ? t.speaker
         : otherName && t.speaker === 'Others' ? otherName
         : (speakerNames[t.speaker] ?? automaticSpeakerNames[t.speaker]) || t.speaker,
     });
-    return [...earlier.map(t => toSegment(t, 'earlier-', 0)), ...transcripts.map(t => toSegment(t, '', shift))];
+    return [...earlier.map(t => toSegment(t, 'earlier-', 0)), ...transcripts.map((t, index) => toSegment(t, '', shift, earlier.length > 0 && index === 0))];
   }, [earlier, transcripts, otherName, speakerNames, automaticSpeakerNames]);
 
   return (
@@ -435,6 +437,7 @@ export function TranscriptPanel({
                     isProcessing={isProcessingStop}
                     isStopping={isStopping}
                     enableStreaming={isRecording}
+                    groupSpeakerRows
                     showConfidence={true}
                   />
                 </div>

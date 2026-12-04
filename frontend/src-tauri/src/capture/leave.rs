@@ -2,7 +2,10 @@
 //! Missing accessibility data or a missing Chrome recording badge is ambiguous.
 
 use super::ax::{self, CallApp, ChromeTab, Limits, Node};
-use super::{perms, trace::StopTrigger};
+use super::{
+    perms,
+    trace::{self, StopTrigger},
+};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Wry};
@@ -67,11 +70,14 @@ fn is_left_text(t: &str) -> bool {
     matches!(
         text.as_str(),
         "you left the meeting"
+            | "you've left the meeting"
+            | "you have left the meeting"
             | "you've been removed from the meeting"
             | "you were removed from the meeting"
             | "this meeting has ended"
             | "the meeting has ended"
             | "your meeting has ended"
+            | "the host has ended this meeting"
     )
 }
 
@@ -96,7 +102,13 @@ fn split_tab_title(title: &str) -> (&str, bool) {
 struct ChromeEvidence {
     live: Vec<LiveMeet>,
     ended: Vec<LiveMeet>,
-    home: bool,
+    terminal_tabs: Vec<TerminalTab>,
+}
+
+#[derive(Debug)]
+struct TerminalTab {
+    title: String,
+    room: Option<String>,
 }
 
 fn is_meet_home(value: &str) -> bool {
@@ -116,22 +128,90 @@ fn is_generic_meet_title(title: &str) -> bool {
     matches!(title, "Meet" | "Google Meet")
 }
 
+/// Browse Chrome's own controls and outer web areas, without letting page
+/// content impersonate a tab strip or the address bar.
+fn walk_chrome_ui<'a>(node: &'a Node, visit: &mut impl FnMut(&'a Node)) {
+    visit(node);
+    if node.role != "AXWebArea" {
+        for child in &node.children {
+            walk_chrome_ui(child, visit);
+        }
+    }
+}
+
+fn is_selected(value: &str) -> bool {
+    matches!(value, "true" | "1")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageState {
+    Live,
+    Ended,
+    Home,
+    Unknown,
+}
+
+fn classify_page(page: &Node, home: bool) -> PageState {
+    let mut controls = false;
+    let mut end_heading = false;
+    let mut end_text = false;
+    let mut exit_action = false;
+    let mut start_meeting = false;
+    let mut meeting_code = false;
+    page.walk(&mut |node| {
+        let labels = [&node.title, &node.desc, &node.value];
+        controls |= (node.subrole == "AXLandmarkRegion"
+            && labels.iter().any(|label| label.as_str() == "Call controls"))
+            || (node.role == "AXButton"
+                && labels.iter().any(|label| label.as_str() == "Leave call"));
+        end_heading |= matches!(node.role.as_str(), "AXHeading" | "AXAlert")
+            && labels.iter().any(|label| is_left_text(label));
+        end_text |= node.role == "AXStaticText" && labels.iter().any(|label| is_left_text(label));
+        exit_action |= matches!(node.role.as_str(), "AXButton" | "AXLink")
+            && labels.iter().any(|label| {
+                matches!(
+                    label.as_str(),
+                    "Rejoin" | "Rejoin call" | "Return to home screen"
+                )
+            });
+        if home {
+            start_meeting |= node.role == "AXButton"
+                && labels.iter().any(|label| label.as_str() == "New meeting");
+            meeting_code |= node.role == "AXTextField"
+                && labels
+                    .iter()
+                    .any(|label| label.as_str() == "Enter a code or link");
+        }
+    });
+    if controls {
+        PageState::Live
+    } else if end_heading || (end_text && exit_action) {
+        PageState::Ended
+    } else if home && start_meeting && meeting_code {
+        PageState::Home
+    } else {
+        PageState::Unknown
+    }
+}
+
 fn inspect_windows(windows: &[Node]) -> ChromeEvidence {
     let mut evidence = ChromeEvidence::default();
     for window in windows {
-        let mut selected = None;
+        let mut selected = Vec::new();
         let mut room = None;
         let mut home_address = false;
         let mut marked = Vec::new();
-        window.walk(&mut |node| {
+        let mut pages = Vec::new();
+        walk_chrome_ui(window, &mut |node| {
             if is_browser_tab(node) {
                 let (title, in_use) = split_tab_title(&node.title);
-                if node.value == "true" {
-                    selected = Some(title);
+                let selected_here = is_selected(&node.value);
+                if selected_here {
+                    selected.push(title);
                 }
                 if in_use {
                     if let Some(meet_title) = title.strip_prefix("Meet - ") {
-                        marked.push((title, meet_title));
+                        marked.push((meet_title, selected_here));
                     }
                 }
             }
@@ -141,65 +221,96 @@ fn inspect_windows(windows: &[Node]) -> ChromeEvidence {
                     room = Some(code);
                 }
             }
-        });
-
-        for (tab, title) in marked {
-            evidence.live.push(LiveMeet {
-                title: title.to_owned(),
-                room: room.filter(|_| selected == Some(tab)).map(str::to_owned),
-            });
-        }
-
-        let Some(tab) = selected else { continue };
-        if !tab.starts_with("Meet - ") && !is_generic_meet_title(tab) {
-            continue;
-        }
-        // Chrome's selected tab, address bar, and web area must all describe the same call.
-        let mut page = None;
-        window.walk(&mut |node| {
-            if page.is_none() && node.role == "AXWebArea" && node.title == tab {
-                page = Some(node);
+            if node.role == "AXWebArea" {
+                pages.push(node);
             }
         });
-        let Some(page) = page else { continue };
-        let title = tab.strip_prefix("Meet - ").unwrap_or(tab);
 
-        let mut controls = false;
-        let mut end_heading = false;
-        let mut start_meeting = false;
-        let mut meeting_code = false;
-        page.walk(&mut |node| {
-            controls |= (node.subrole == "AXLandmarkRegion"
-                && (node.title == "Call controls" || node.desc == "Call controls"))
-                || (node.role == "AXButton"
-                    && (node.title == "Leave call" || node.desc == "Leave call"));
-            end_heading |= matches!(node.role.as_str(), "AXHeading" | "AXAlert")
-                && [&node.title, &node.desc, &node.value]
-                    .into_iter()
-                    .any(|t| is_left_text(t));
-            if home_address && is_generic_meet_title(tab) {
-                start_meeting |= node.role == "AXButton"
-                    && (node.title == "New meeting" || node.desc == "New meeting");
-                meeting_code |= node.role == "AXTextField"
-                    && (node.title == "Enter a code or link"
-                        || node.desc == "Enter a code or link");
-            }
-        });
-        evidence.home |= home_address && !controls && start_meeting && meeting_code;
-        let Some(room) = room else { continue };
-        let call = LiveMeet {
-            title: title.to_owned(),
-            room: Some(room.to_owned()),
+        let selected = match selected.as_slice() {
+            [only] => Some(*only),
+            _ => None,
         };
-        if controls {
+        let mut terminal_selected_tab = false;
+        if let Some(tab) = selected.filter(|tab| {
+            tab.starts_with("Meet - ") || is_generic_meet_title(tab) || is_left_text(tab)
+        }) {
+            let home = home_address && is_generic_meet_title(tab);
+            let mut candidates = pages.into_iter().filter(|page| {
+                // A real URL can correlate the page even after its title changes.
+                // If Chrome exposes no URL, require the selected tab title and address.
+                if page.url.is_empty() {
+                    page.title == tab && (room.is_some() || home)
+                } else if home {
+                    is_meet_home(&page.url)
+                } else {
+                    room.is_some() && room == meet_room(&page.url)
+                }
+            });
+            if let Some(page) = candidates.next().filter(|_| candidates.next().is_none()) {
+                let call = LiveMeet {
+                    title: tab.strip_prefix("Meet - ").unwrap_or(tab).to_owned(),
+                    room: room.map(str::to_owned),
+                };
+                match classify_page(page, home) {
+                    PageState::Live if call.room.is_some() => evidence.live.push(call),
+                    PageState::Ended if call.room.is_some() => {
+                        evidence.ended.push(call);
+                        terminal_selected_tab = true;
+                    }
+                    PageState::Ended | PageState::Home if home => {
+                        terminal_selected_tab = true;
+                    }
+                    _ => {}
+                }
+                if terminal_selected_tab {
+                    evidence.terminal_tabs.push(TerminalTab {
+                        title: tab.to_owned(),
+                        room: room.map(str::to_owned),
+                    });
+                }
+            }
+        }
+
+        for (title, selected_here) in marked {
+            let selected_here = selected_here && selected.is_some();
+            if selected_here && terminal_selected_tab {
+                continue; // Chrome can retain the media badge on this ended tab.
+            }
+            let call = LiveMeet {
+                title: title.to_owned(),
+                room: room.filter(|_| selected_here).map(str::to_owned),
+            };
             if !evidence.live.contains(&call) {
                 evidence.live.push(call);
             }
-        } else if end_heading {
-            evidence.ended.push(call);
         }
     }
     evidence
+}
+
+fn confirmed_same_room(call: &LiveMeet, ended: &LiveMeet) -> bool {
+    call.room
+        .as_ref()
+        .is_some_and(|room| ended.room.as_ref() == Some(room))
+}
+
+fn terminal_for_selected_tab<'a>(
+    candidate: &str,
+    is_selected: impl FnOnce() -> bool,
+    titles: impl Iterator<Item = &'a str>,
+    terminal_tabs: &'a [TerminalTab],
+) -> Option<&'a TerminalTab> {
+    let mut matching = terminal_tabs
+        .iter()
+        .filter(|terminal| terminal.title == candidate);
+    let terminal = matching.next()?;
+    (matching.next().is_none()
+        && titles
+            .filter(|title| split_tab_title(title).0 == candidate)
+            .count()
+            == 1
+        && is_selected())
+    .then_some(terminal)
 }
 
 fn same_call(a: &LiveMeet, b: &LiveMeet) -> bool {
@@ -214,7 +325,7 @@ enum TabPresence {
     Unknown,
     Present,
     Closed,
-    RedirectedHome,
+    EndedPage,
 }
 
 struct TrackedTab {
@@ -239,24 +350,31 @@ impl TrackedTab {
         })
     }
 
-    fn presence(&self, pid: i32, tabs: &[(String, ChromeTab)], home: bool) -> TabPresence {
+    fn presence(
+        &self,
+        pid: i32,
+        tabs: &[(String, ChromeTab)],
+        evidence: &ChromeEvidence,
+    ) -> TabPresence {
         if self.pid != pid {
             return TabPresence::Unknown;
         }
         if let Some((title, tab)) = tabs.iter().find(|(_, tab)| tab == &self.tab) {
             let name = split_tab_title(title).0;
-            // Require the same native tab to be selected and the only candidate for the
-            // homepage observed in the page scan. An unrelated Meet home is not enough.
-            if home
-                && is_generic_meet_title(name)
-                && tab.is_selected()
-                && tabs
-                    .iter()
-                    .filter(|(title, _)| is_generic_meet_title(split_tab_title(title).0))
-                    .count()
-                    == 1
-            {
-                return TabPresence::RedirectedHome;
+            if terminal_for_selected_tab(
+                name,
+                || tab.is_selected(),
+                tabs.iter().map(|(title, _)| title.as_str()),
+                &evidence.terminal_tabs,
+            )
+            .is_some_and(|end| {
+                self.call
+                    .room
+                    .as_ref()
+                    .zip(end.room.as_ref())
+                    .is_none_or(|(before, after)| before == after)
+            }) {
+                return TabPresence::EndedPage;
             }
             return TabPresence::Present;
         }
@@ -311,8 +429,11 @@ impl Watch {
             return None;
         }
         let reason = self.seen.as_ref().and_then(|call| {
-            if tab == TabPresence::RedirectedHome
-                || evidence.ended.iter().any(|ended| same_call(call, ended))
+            if tab == TabPresence::EndedPage
+                || evidence
+                    .ended
+                    .iter()
+                    .any(|ended| confirmed_same_room(call, ended))
             {
                 Some(StopTrigger::MeetEnded)
             } else if tab == TabPresence::Closed {
@@ -345,6 +466,7 @@ async fn run(app: AppHandle<Wry>) {
     let mut watch = Watch::default();
     let mut tracked_tab: Option<TrackedTab> = None;
     let mut page_was_missing = true;
+    let mut awakened_chrome = None;
     let mut ticker = tokio::time::interval(POLL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -358,12 +480,12 @@ async fn run(app: AppHandle<Wry>) {
                 if let Ok(mut latest) = LIVE.lock() {
                     *latest = None;
                 }
+                trace::note("meet-watch", "idle");
                 continue;
             }
         }
-        let pid = perms::accessibility_granted()
-            .then(|| ax::find_pid(CallApp::Chrome))
-            .flatten();
+        let accessible = perms::accessibility_granted();
+        let pid = accessible.then(|| ax::find_pid(CallApp::Chrome)).flatten();
         // Copy the small native inventory before the deeper page scan, but only
         // when acquiring a tab or verifying a change. A steady live tab needs a
         // single native identity check rather than scanning every Chrome window.
@@ -374,15 +496,27 @@ async fn run(app: AppHandle<Wry>) {
                     .is_none_or(|tracked| page_was_missing || tracked.tab.is_destroyed())
             })
             .and_then(ax::chrome_tabs);
+        let wake_browser = pid != awakened_chrome;
+        awakened_chrome = pid;
         let mut evidence = pid
-            .map(|pid| inspect_windows(&ax::snapshot_windows(pid, false, &Limits::poll())))
+            .map(|pid| inspect_windows(&ax::snapshot_windows(pid, wake_browser, &Limits::poll())))
             .unwrap_or_default();
         if let Some(tabs) = &tabs {
             // The bounded page scan may not reach every tab strip. A positive
             // native recording badge still protects the next live call.
-            for (title, _) in tabs {
-                let (title, in_use) = split_tab_title(title);
-                if let Some(title) = title.strip_prefix("Meet - ").filter(|_| in_use) {
+            for (title, tab) in tabs {
+                let (browser_title, in_use) = split_tab_title(title);
+                if let Some(title) = browser_title.strip_prefix("Meet - ").filter(|_| in_use) {
+                    if terminal_for_selected_tab(
+                        browser_title,
+                        || tab.is_selected(),
+                        tabs.iter().map(|(title, _)| title.as_str()),
+                        &evidence.terminal_tabs,
+                    )
+                    .is_some()
+                    {
+                        continue; // Don't re-add the ended tab's stale badge from the inventory.
+                    }
                     if !evidence.live.iter().any(|call| call.title == title) {
                         evidence.live.push(LiveMeet {
                             title: title.to_owned(),
@@ -408,7 +542,7 @@ async fn run(app: AppHandle<Wry>) {
                     tracked_tab = Some(matched);
                 }
             } else if let Some(tracked) = &tracked_tab {
-                tab = tracked.presence(pid, tabs, evidence.home);
+                tab = tracked.presence(pid, tabs, &evidence);
             }
         }
         let now = Instant::now();
@@ -424,7 +558,41 @@ async fn run(app: AppHandle<Wry>) {
                 obs.unique_call = None;
             }
         }
-        let trigger = if recording { watch.observe(&evidence, tab, now) } else { None };
+        let trigger = if recording {
+            watch.observe(&evidence, tab, now)
+        } else {
+            None
+        };
+        if recording {
+            let state = if trigger.is_some() {
+                "terminal_confirmed"
+            } else if watch.candidate.is_some() {
+                "terminal_pending_confirmation"
+            } else if !accessible {
+                "accessibility_unavailable"
+            } else if pid.is_none() {
+                "chrome_unavailable"
+            } else if !evidence.ended.is_empty() && !evidence.live.is_empty() {
+                "terminal_with_live_call"
+            } else if live.is_some_and(|call| call.room.is_some()) {
+                "live_room_observed"
+            } else if live.is_some() {
+                "live_badge_only"
+            } else if !evidence.live.is_empty() {
+                "multiple_live_calls"
+            } else if watch.seen.is_none() {
+                "no_tracked_live_call"
+            } else if !evidence.terminal_tabs.is_empty() {
+                "terminal_not_correlated"
+            } else if tabs.is_none() {
+                "tab_inventory_unavailable"
+            } else if tab == TabPresence::Present {
+                "tab_present_no_terminal_page"
+            } else {
+                "exit_unconfirmed"
+            };
+            trace::note("meet-watch", state);
+        }
         if let Some(trigger) = trigger {
             if let Ok(mut latest) = LIVE.lock() {
                 *latest = None;
@@ -488,6 +656,149 @@ mod tests {
             "Planning",
             vec![node("AXHeading", "You left the meeting", vec![])],
         )
+    }
+
+    #[test]
+    fn selected_terminal_page_is_not_vetoed_by_its_stale_badge() {
+        let mut watch = Watch::default();
+        let t = Instant::now();
+        watch.observe(&inspect_windows(&[live()]), TabPresence::Present, t);
+        let mut ended = end(ROOM);
+        ended.children[0]
+            .title
+            .push_str(" - Camera and microphone recording");
+        let evidence = inspect_windows(&[ended]);
+        assert!(evidence.live.is_empty());
+        assert_eq!(evidence.ended.len(), 1);
+        assert_eq!(
+            watch.observe(
+                &evidence,
+                TabPresence::Present,
+                t + Duration::from_millis(200)
+            ),
+            None
+        );
+        assert_eq!(
+            watch.observe(
+                &evidence,
+                TabPresence::Present,
+                t + Duration::from_millis(1200)
+            ),
+            Some(StopTrigger::MeetEnded)
+        );
+    }
+
+    #[test]
+    fn explicit_call_controls_and_another_live_room_both_veto_stop() {
+        let mut old = end(ROOM);
+        old.children[0].title.push_str(" - Microphone recording");
+        let another = window(
+            OTHER_ROOM,
+            "Other planning",
+            vec![node("AXButton", "Leave call", vec![])],
+        );
+        let evidence = inspect_windows(&[old.clone(), another]);
+        assert_eq!(evidence.live.len(), 1);
+        assert_eq!(evidence.ended.len(), 1);
+        let mut watch = Watch::default();
+        let t = Instant::now();
+        watch.observe(&inspect_windows(&[live()]), TabPresence::Present, t);
+        assert_eq!(watch.observe(&evidence, TabPresence::Present, t), None);
+        assert_eq!(
+            watch.observe(&evidence, TabPresence::Present, t + Duration::from_secs(2)),
+            None
+        );
+        old.children[2]
+            .children
+            .push(node("AXButton", "Leave call", vec![]));
+        let evidence = inspect_windows(&[old]);
+        assert_eq!(evidence.live.len(), 1);
+        assert!(evidence.ended.is_empty());
+    }
+
+    #[test]
+    fn terminal_page_requires_real_meet_scope_and_a_confirmed_room_match() {
+        let mut w = window(
+            ROOM,
+            "Planning",
+            vec![
+                node("AXStaticText", "You've left the meeting", vec![]),
+                node("AXButton", "Rejoin", vec![]),
+            ],
+        );
+        w.children[0].value = "1".into();
+        w.children[2].title = "You left the meeting".into();
+        w.children[2].url = "https://meet.google.com/abc-defg-hij".into();
+        assert_eq!(inspect_windows(&[w.clone()]).ended.len(), 1);
+        w.children[2].children.pop();
+        assert!(inspect_windows(&[w.clone()]).ended.is_empty());
+        w.children[2]
+            .children
+            .push(node("AXButton", "Rejoin", vec![]));
+        w.children[2].url = "https://meet.google.com.evil.example/abc-defg-hij".into();
+        assert!(inspect_windows(&[w]).ended.is_empty());
+
+        let evidence = inspect_windows(&[end(OTHER_ROOM)]);
+        let mut watch = Watch {
+            seen: Some(LiveMeet {
+                title: "Planning".into(),
+                room: None,
+            }),
+            ..Default::default()
+        };
+        let t = Instant::now();
+        assert_eq!(watch.observe(&evidence, TabPresence::Present, t), None);
+        assert_eq!(
+            watch.observe(&evidence, TabPresence::Present, t + Duration::from_secs(3)),
+            None
+        );
+    }
+
+    #[test]
+    fn native_stale_badge_is_ignored_only_for_the_unique_selected_terminal_tab() {
+        let marked = "Meet - Planning - Microphone recording";
+        let mut ended = end(ROOM);
+        ended.children[0].title = marked.into();
+        let evidence = inspect_windows(&[ended]);
+        let terminal = &evidence.terminal_tabs;
+        assert!(terminal_for_selected_tab(
+            "Meet - Planning",
+            || true,
+            [marked].into_iter(),
+            terminal
+        )
+        .is_some());
+        assert!(terminal_for_selected_tab(
+            "Meet - Planning",
+            || false,
+            [marked].into_iter(),
+            terminal
+        )
+        .is_none());
+        assert!(terminal_for_selected_tab(
+            "Meet - Planning",
+            || true,
+            [marked, "Meet - Planning"].into_iter(),
+            terminal
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn meet_landing_exit_panel_is_terminal_even_before_home_fields_load() {
+        let mut landing = window(
+            "https://meet.google.com/landing",
+            "Planning",
+            vec![
+                node("AXStaticText", "You left the meeting", vec![]),
+                node("AXLink", "Return to home screen", vec![]),
+            ],
+        );
+        landing.children[0].title = "Google Meet".into();
+        landing.children[2].title = "Google Meet".into();
+        let evidence = inspect_windows(&[landing]);
+        assert_eq!(evidence.terminal_tabs.len(), 1);
+        assert!(evidence.ended.is_empty(), "home alone has no room binding");
     }
 
     #[test]
@@ -647,7 +958,10 @@ mod tests {
         let t = Instant::now();
         watch.observe(&inspect_windows(&[live()]), TabPresence::Present, t);
         let arbitrary_home = ChromeEvidence {
-            home: true,
+            terminal_tabs: vec![TerminalTab {
+                title: "Google Meet".into(),
+                room: None,
+            }],
             ..Default::default()
         };
         assert_eq!(
@@ -661,7 +975,7 @@ mod tests {
         assert_eq!(
             watch.observe(
                 &arbitrary_home,
-                TabPresence::RedirectedHome,
+                TabPresence::EndedPage,
                 t + Duration::from_secs(2)
             ),
             None
@@ -669,7 +983,7 @@ mod tests {
         assert_eq!(
             watch.observe(
                 &arbitrary_home,
-                TabPresence::RedirectedHome,
+                TabPresence::EndedPage,
                 t + Duration::from_secs(3)
             ),
             Some(StopTrigger::MeetEnded)
@@ -695,15 +1009,20 @@ mod tests {
             node("AXButton", "New meeting", vec![]),
             node("AXTextField", "Enter a code or link", vec![]),
         ];
+        assert!(!inspect_windows(&[home(
+            "https://meet.google.com/landing?authuser=0",
+            controls.clone()
+        )])
+        .terminal_tabs
+        .is_empty());
         assert!(
-            inspect_windows(&[home(
-                "https://meet.google.com/landing?authuser=0",
-                controls.clone()
-            )])
-            .home
+            inspect_windows(&[home("https://meet.google.com.example", controls)])
+                .terminal_tabs
+                .is_empty()
         );
-        assert!(!inspect_windows(&[home("https://meet.google.com.example", controls)]).home);
-        assert!(!inspect_windows(&[home("https://meet.google.com", vec![])]).home);
+        assert!(inspect_windows(&[home("https://meet.google.com", vec![])])
+            .terminal_tabs
+            .is_empty());
     }
 
     #[test]

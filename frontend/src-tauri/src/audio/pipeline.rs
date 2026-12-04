@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use anyhow::Result;
@@ -26,6 +27,9 @@ use super::vad::{ContinuousVadProcessor, DetectedSpeech};
 /// during continuous speech is tracked separately in #756.
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
 const SOURCE_WINDOW_MS: usize = 40;
+// The mic resampler and system tap deliver on different callbacks. Allow a short
+// grace period before treating the unfinished peer window as silence.
+const MIX_PEER_GRACE: Duration = Duration::from_millis(150);
 const CAPTURE_DIAGNOSTIC_SECONDS: usize = 5;
 const CAPTURE_SIGNAL_FLOOR: f64 = 1e-8;
 
@@ -99,6 +103,7 @@ struct AudioMixerRingBuffer {
     window_size_samples: usize,  // Fixed mixing window (e.g., 50ms)
     max_buffer_size: usize,  // Safety limit (e.g., 100ms)
     window_ms: f64,  // Duration of one mixing window, derived from window_size_samples
+    window_ready_since: Option<Instant>,
 }
 
 impl AudioMixerRingBuffer {
@@ -123,6 +128,7 @@ impl AudioMixerRingBuffer {
             window_size_samples,
             max_buffer_size,
             window_ms: window_size_samples as f64 * 1000.0 / sample_rate as f64,
+            window_ready_since: None,
         }
     }
 
@@ -164,17 +170,22 @@ impl AudioMixerRingBuffer {
         }
     }
 
-    fn can_mix(&self) -> bool {
-        self.mic_buffer.len() >= self.window_size_samples ||
-        self.system_buffer.len() >= self.window_size_samples
-    }
-
-    fn extract_window(&mut self) -> Option<MixWindow> {
-        self.can_mix().then(|| self.take_samples(self.window_size_samples))
+    fn extract_window(&mut self, now: Instant) -> Option<MixWindow> {
+        let mic_ready = self.mic_buffer.len() >= self.window_size_samples;
+        let system_ready = self.system_buffer.len() >= self.window_size_samples;
+        if !mic_ready && !system_ready {
+            return None;
+        }
+        let ready_since = *self.window_ready_since.get_or_insert(now);
+        if !(mic_ready && system_ready) && now.duration_since(ready_since) < MIX_PEER_GRACE {
+            return None;
+        }
+        self.window_ready_since = None;
+        Some(self.take_samples(self.window_size_samples))
     }
 
     fn drain_tail(&mut self) -> Option<MixWindow> {
-        let samples = self.mic_buffer.len().max(self.system_buffer.len());
+        let samples = self.mic_buffer.len().max(self.system_buffer.len()).min(self.window_size_samples);
         (samples > 0).then(|| self.take_samples(samples))
     }
 
@@ -215,8 +226,9 @@ impl CaptureDiagnostics {
         let start_ms = self.start_sample * 1000 / sample_rate as usize;
         let end_ms = end_sample * 1000 / sample_rate as usize;
         let mic_ms = self.mic_samples * 1000 / sample_rate as usize;
+        let padded_mic_ms = (end_sample - self.start_sample - self.mic_samples) * 1000 / sample_rate as usize;
         note_transcription_diagnostic("transcript-capture", &format!(
-            "start_ms={start_ms} end_ms={end_ms} mic_ms={mic_ms} mic_signal_windows={} vad_queued={}",
+            "start_ms={start_ms} end_ms={end_ms} mic_ms={mic_ms} padded_mic_ms={padded_mic_ms} mic_signal_windows={} vad_queued={}",
             self.mic_signal_windows, self.vad_queued,
         ));
         *self = Self { start_sample: end_sample, ..Self::default() };
@@ -915,23 +927,21 @@ impl AudioPipeline {
                     // System audio remains raw
                     last_chunk_timestamp = chunk.timestamp;
                     self.ring_buffer.add_samples(chunk.device_type, chunk.data);
-                    while let Some(window) = self.ring_buffer.extract_window() {
-                        self.process_mix_window(window, last_chunk_timestamp);
-                    }
                 }
                 Ok(None) => {
                     info!("Audio pipeline: sender closed after processing {} chunks", self.processed_chunks);
                     break;
                 }
-                Err(_) => {
-                    // Timeout - just continue, VAD handles all segmentation
-                    continue;
-                }
+                Err(_) => {} // Check the mixing deadline even if a peer stream is absent.
+            }
+            let now = Instant::now();
+            while let Some(window) = self.ring_buffer.extract_window(now) {
+                self.process_mix_window(window, last_chunk_timestamp);
             }
         }
 
-        // Drain raw audio first. The final capture window is often shorter than 600ms.
-        if let Some(window) = self.ring_buffer.drain_tail() {
+        // Drain queued audio first, without waiting for a peer that has closed.
+        while let Some(window) = self.ring_buffer.drain_tail() {
             self.process_mix_window(window, last_chunk_timestamp);
         }
         match self.vad_processor.flush_detected() {
@@ -1165,6 +1175,42 @@ mod tests {
         assert_eq!(VAD_REDEMPTION_TIME_MS, 500);
     }
 
+
+    #[test]
+    fn waits_for_a_short_mic_turn_crossing_the_mixer_boundary() {
+        let now = Instant::now();
+        let mut buffer = AudioMixerRingBuffer::new(16000);
+        let window = buffer.window_size_samples;
+        let late_tail = 768; // 48ms, the size of one gap in the field capture counters.
+        let initial_voice = 1_440;
+
+        buffer.add_samples(DeviceType::System, vec![0.0; window]);
+        let mut first_mic = vec![0.0; window - late_tail];
+        first_mic[window - late_tail - initial_voice..].fill(0.25);
+        buffer.add_samples(DeviceType::Microphone, first_mic);
+        assert!(buffer.extract_window(now).is_none());
+
+        buffer.add_samples(DeviceType::Microphone, vec![0.25; late_tail]);
+        let first = buffer.extract_window(now + Duration::from_millis(100)).unwrap();
+        assert_eq!(first.mic_samples, window);
+        assert!(first.mic[..window - initial_voice - late_tail].iter().all(|&x| x == 0.0));
+        assert!(first.mic[window - initial_voice - late_tail..].iter().all(|&x| x == 0.25));
+        assert!(first.system.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn missing_peer_only_delays_a_window_until_the_grace_deadline() {
+        let now = Instant::now();
+        let mut buffer = AudioMixerRingBuffer::new(16000);
+        let window = buffer.window_size_samples;
+        buffer.add_samples(DeviceType::Microphone, vec![0.25; window]);
+        assert!(buffer.extract_window(now).is_none());
+        assert!(buffer.extract_window(now + MIX_PEER_GRACE - Duration::from_millis(1)).is_none());
+        let mixed = buffer.extract_window(now + MIX_PEER_GRACE).unwrap();
+        assert_eq!(mixed.mic_samples, window);
+        assert!(mixed.system.iter().all(|&x| x == 0.0));
+        assert!(buffer.drain_tail().is_none());
+    }
 
     #[tokio::test]
     async fn drains_partial_mic_and_system_window_at_shutdown() {

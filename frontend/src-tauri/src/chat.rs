@@ -313,11 +313,21 @@ pub struct ToolResult {
 
 /// Parse `--output-format stream-json` lines into the MCP tool results they contain.
 pub fn lift_tool_results(stdout: &str) -> Vec<ToolResult> {
+    let projects = dirs::home_dir().map(|home| home.join(".claude").join("projects"));
+    lift_tool_results_in(stdout, projects.as_deref())
+}
+
+fn lift_tool_results_in(stdout: &str, projects: Option<&std::path::Path>) -> Vec<ToolResult> {
     use serde_json::Value;
+    let mut session_id = None;
     let mut uses: Vec<(String, String)> = Vec::new(); // (tool_use_id, tool name)
     let mut results: Vec<(String, String, bool)> = Vec::new(); // (tool_use_id, text, is_error)
     for line in stdout.lines() {
         let Ok(ev) = serde_json::from_str::<Value>(line) else { continue };
+        if ev.get("type").and_then(Value::as_str) == Some("system")
+            && ev.get("subtype").and_then(Value::as_str) == Some("init") {
+            session_id = ev.get("session_id").and_then(Value::as_str).map(String::from);
+        }
         let Some(content) = ev.pointer("/message/content").and_then(|c| c.as_array()) else { continue };
         for b in content {
             match b.get("type").and_then(|t| t.as_str()) {
@@ -352,29 +362,98 @@ pub fn lift_tool_results(stdout: &str) -> Vec<ToolResult> {
             results
                 .iter()
                 .find(|(rid, _, _)| *rid == id)
-                .map(|(_, text, is_error)| ToolResult { tool, text: unpersist(text), is_error: *is_error })
+                .map(|(_, text, is_error)| {
+                    let (text, is_error) = match restore_tool_output(text, projects, session_id.as_deref()) {
+                        Ok(Some(restored)) => (restored, false),
+                        Ok(None) => (text.clone(), *is_error),
+                        Err(()) => (TOOL_OUTPUT_UNAVAILABLE.to_string(), true),
+                    };
+                    ToolResult { tool, text, is_error }
+                })
         })
         .collect()
 }
 
-/// Claude Code swaps very large tool results for "<persisted-output> ... saved to: <file>".
-fn unpersist(text: &str) -> String {
-    let big = text.trim_start().starts_with("<persisted-output>") || text.contains("exceeds maximum");
-    if !big {
-        return text.to_string();
-    }
-    let re = regex::Regex::new(r"saved to:?\s*(/\S+?\.(?:txt|json))").unwrap();
-    let Some(path) = re.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()) else {
-        return text.to_string();
+pub(crate) const TOOL_OUTPUT_UNAVAILABLE: &str = "Claude saved a large response, but Graphite couldn't read it.";
+
+fn persisted_tool_path(text: &str) -> Result<Option<&str>, ()> {
+    use once_cell::sync::Lazy;
+
+    // These are CLI status lines, not arbitrary references to files in a result.
+    static SAVED: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"(?i)^(?:error: result \([^)]*\) exceeds maximum allowed tokens\.\s+output has been saved to|output too large \([^)]*\)\.\s+full output saved to):?\s+(.+)$")
+            .expect("valid Claude output marker")
+    });
+    let text = text.trim_start();
+    let wrapped = text.strip_prefix("<persisted-output>");
+    let first_line = wrapped.unwrap_or(text).trim_start().lines().next().unwrap_or("");
+    let Some(captures) = SAVED.captures(first_line) else {
+        return if wrapped.is_some() { Err(()) } else { Ok(None) };
     };
-    let Ok(body) = std::fs::read_to_string(&path) else { return text.to_string() };
-    // The file may wrap the text as [{"type":"text","text":"..."}].
-    if let Ok(serde_json::Value::Array(a)) = serde_json::from_str::<serde_json::Value>(&body) {
-        if a.first().and_then(|x| x.get("type")).and_then(|t| t.as_str()) == Some("text") {
-            return a.iter().filter_map(|x| x.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("");
-        }
+    let path = captures.get(1).ok_or(())?.as_str().trim();
+    let path = path.strip_suffix('.').unwrap_or(path).trim_matches(['`', '"', '\'']);
+    Ok(Some(path))
+}
+
+/// Handle Claude Code's inline status wrappers and read only its file for this session.
+fn restore_tool_output(
+    text: &str,
+    projects: Option<&std::path::Path>,
+    session_id: Option<&str>,
+) -> Result<Option<String>, ()> {
+    use serde_json::Value;
+    use std::io::Read;
+    use std::path::{Component, Path};
+
+    let Some(path) = persisted_tool_path(text)? else {
+        return Ok(None);
+    };
+    let path = Path::new(path);
+    let session_id = session_id.ok_or(())?;
+    let projects = projects.ok_or(())?;
+    let relative = path.strip_prefix(projects).map_err(|_| ())?;
+    if !path.is_absolute()
+        || !matches!(path.extension().and_then(|s| s.to_str()), Some("txt" | "json"))
+        || !relative.components().all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(());
     }
-    body
+
+    let projects = projects.canonicalize().map_err(|_| ())?;
+    let path = path.canonicalize().map_err(|_| ())?;
+    let mut components = path.strip_prefix(projects).map_err(|_| ())?.components();
+    match (
+        components.next(), components.next(), components.next(),
+        components.next(), components.next(),
+    ) {
+        (
+            Some(Component::Normal(_)),
+            Some(Component::Normal(session)),
+            Some(Component::Normal(output_dir)),
+            Some(Component::Normal(_)),
+            None,
+        ) if session == session_id && output_dir == "tool-results" && path.is_file() => {}
+        _ => return Err(()),
+    }
+
+    const MAX_TOOL_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+    let mut body = String::new();
+    std::fs::File::open(path).map_err(|_| ())?
+        .take(MAX_TOOL_OUTPUT_BYTES + 1).read_to_string(&mut body).map_err(|_| ())?;
+    if body.trim().is_empty() || body.len() as u64 > MAX_TOOL_OUTPUT_BYTES {
+        return Err(());
+    }
+
+    // Some Claude versions serialize MCP text blocks into the saved file.
+    let output = match serde_json::from_str::<Value>(&body) {
+        Ok(Value::String(text)) => text,
+        Ok(Value::Array(blocks)) if !blocks.is_empty() && blocks.iter().all(|block| {
+            block.get("type").and_then(Value::as_str) == Some("text")
+                && block.get("text").and_then(Value::as_str).is_some()
+        }) => blocks.iter().filter_map(|block| block.get("text").and_then(Value::as_str)).collect::<String>(),
+        _ => body,
+    };
+    Ok(Some(output))
 }
 
 /// Ask Claude Code to make exactly one MCP tool call and return that call's raw result.
@@ -452,6 +531,7 @@ pub async fn call_mcp_tools(
         .iter()
         .map(|(tool, _)| match results.iter().find(|r| r.tool == *tool) {
             Some(r) if !r.is_error => Ok(r.text.clone()),
+            Some(r) if r.text == TOOL_OUTPUT_UNAVAILABLE => Err(r.text.clone()),
             Some(r) => Err(format!("The connector returned an error: {}", r.text.chars().take(200).collect::<String>())),
             None => {
                 let server = tool.strip_prefix("mcp__").and_then(|t| t.split("__").next()).unwrap_or("connector");
@@ -555,6 +635,94 @@ mod tests {
         let stream = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Bash","input":{}}]}}
 {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t9","content":"x"}]}}"#;
         assert!(lift_tool_results(stream).is_empty());
+    }
+
+    fn workspace_transcript_envelope(tool_content: &str, session_id: &str, is_error: bool) -> String {
+        use serde_json::json;
+        [
+            json!({ "type": "system", "subtype": "init", "session_id": session_id }),
+            json!({ "type": "assistant", "message": { "content": [
+                { "type": "tool_use", "id": "fixture-use", "name": "mcp__google-workspace__get_events" }
+            ] }}),
+            json!({ "type": "user", "message": { "content": [
+                { "type": "tool_result", "tool_use_id": "fixture-use", "is_error": is_error,
+                  "content": [{ "type": "text", "text": tool_content }] }
+            ] }}),
+        ].iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn restores_workspace_calendar_with_large_details_from_a_quoted_path() {
+        use crate::calendar::{claude_cal::events_from_workspace_text, parse_event};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("test profile").join(".claude").join("projects");
+        let output = projects.join("fictional-project").join("test-session").join("tool-results");
+        std::fs::create_dir_all(&output).unwrap();
+        let file = output.join("get-events-fixture.txt");
+        let mut events = "Successfully retrieved 14 events from calendar 'primary' for alex@example.com:\n".to_string();
+        for i in 0..14 {
+            use std::fmt::Write;
+            writeln!(events, "- \"Fictional project {i}\" (Starts: 2030-12-04T10:00:00-05:00, Ends: 2030-12-04T10:30:00-05:00)").unwrap();
+            writeln!(events, "  Description: {}", "Review mock decisions and next steps. ".repeat(27)).unwrap();
+            writeln!(events, "  Organizer: <pat@example.com>\n  Attendee Details: alex@example.com: accepted\n    pat@example.com: accepted (organizer)\n  Meeting Link: https://meet.google.com/abc-defg-hij\n  ID: event-{i} | Link: https://calendar.google.com/calendar/event?eid=fixture-{i}").unwrap();
+        }
+        assert!((17_000..21_000).contains(&events.len()), "fixture length {}", events.len());
+        let serialized = json!([{ "type": "text", "text": json!({ "result": events }).to_string() }]);
+        std::fs::write(&file, serialized.to_string()).unwrap();
+        let marker = format!("<persisted-output>\nOutput too large (19KB). Full output saved to: \"{}\"\n\nPreview:\n</persisted-output>", file.display());
+        assert!(events_from_workspace_text(&marker).is_err());
+
+        let result = lift_tool_results_in(&workspace_transcript_envelope(&marker, "test-session", true), Some(&projects));
+        assert!(!result[0].is_error);
+        let raw = events_from_workspace_text(&result[0].text).unwrap();
+        let restored: Vec<_> = raw.iter().filter_map(parse_event).collect();
+        assert_eq!(restored.len(), 14);
+        let last = restored.last().unwrap();
+        assert_eq!(last.id, "event-13");
+        assert_eq!(last.attendees.len(), 2);
+        assert_eq!(last.organizer.as_deref(), Some("pat@example.com"));
+        assert_eq!(last.video_url.as_deref(), Some("https://meet.google.com/abc-defg-hij"));
+        assert!(last.description.as_deref().unwrap().starts_with("Review mock decisions"));
+    }
+
+    #[test]
+    fn recognizes_windows_spill_paths_and_does_not_read_outside_the_stream_session() {
+        let path = r"C:\Users\Fictional Person\.claude\projects\example\fixture\tool-results\output.json";
+        let windows_marker = format!("Error: result (18900 characters) exceeds maximum allowed tokens. Output has been saved to `{path}`.");
+        assert_eq!(persisted_tool_path(&windows_marker), Ok(Some(path)));
+
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        let other_session = projects.join("example").join("other").join("tool-results");
+        std::fs::create_dir_all(&other_session).unwrap();
+        let file = other_session.join("output.json");
+        std::fs::write(&file, "{\"events\":[]}").unwrap();
+        let unrelated = temp.path().join("unrelated.txt");
+        std::fs::write(&unrelated, "other fictional data").unwrap();
+        let current_session = projects.join("example").join("fixture").join("tool-results");
+        std::fs::create_dir_all(&current_session).unwrap();
+        let files = vec![file, unrelated.clone(), current_session.join("missing.txt")];
+        #[cfg(unix)]
+        let files = {
+            let mut files = files;
+            let alias = current_session.join("alias.txt");
+            std::os::unix::fs::symlink(&unrelated, &alias).unwrap();
+            files.push(alias);
+            files
+        };
+        for file in files {
+            let marker = format!("Error: result (18900 characters) exceeds maximum allowed tokens. Output has been saved to {}.", file.display());
+            let result = lift_tool_results_in(&workspace_transcript_envelope(&marker, "fixture", false), Some(&projects));
+            assert!(result[0].is_error);
+            assert_eq!(result[0].text, TOOL_OUTPUT_UNAVAILABLE);
+        }
+
+        let authorization = "Google authorization is required for this calendar.";
+        let result = lift_tool_results_in(&workspace_transcript_envelope(authorization, "fixture", true), Some(&projects));
+        assert!(result[0].is_error);
+        assert_eq!(result[0].text, authorization);
     }
 
     #[test]

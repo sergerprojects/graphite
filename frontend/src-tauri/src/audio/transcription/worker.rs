@@ -56,6 +56,51 @@ fn speaker_for_interval(chunk: &AudioChunk, start: f64, end: f64) -> Speaker {
     }
 }
 
+enum TurnAttribution<'a> {
+    Final(&'a str),
+    IdentifyRemote {
+        observed: Option<&'a str>,
+        fallback: &'a str,
+    },
+}
+
+fn turn_attribution<'a>(
+    chunk: &AudioChunk,
+    turn: &'a Turn<'_>,
+    joined_chunk: bool,
+    one_on_one: bool,
+) -> TurnAttribution<'a> {
+    let observed = match &turn.speaker {
+        Speaker::You => return TurnAttribution::Final("You"),
+        Speaker::Unknown => return TurnAttribution::Final("Unknown speaker"),
+        Speaker::Remote(name) => name.as_deref(),
+    };
+
+    if joined_chunk {
+        if let Some(name) = observed {
+            return TurnAttribution::Final(name);
+        }
+        // The word groups that formed the turn may have gaps. Require strong remote
+        // evidence across the complete clip before handing it to voice identification.
+        if chunk.source_for_interval(turn.start, turn.end) != Some(RecordingDeviceType::System) {
+            return TurnAttribution::Final("Unknown speaker");
+        }
+    }
+
+    TurnAttribution::IdentifyRemote {
+        observed,
+        fallback: if one_on_one { "Others" } else { observed.unwrap_or("Others") },
+    }
+}
+
+fn remote_clip<'a>(samples: &'a [f32], chunk: &AudioChunk, turn: &Turn<'_>) -> Option<&'a [f32]> {
+    let rate = f64::from(chunk.sample_rate);
+    // Round inward so a sample from an adjacent speaker never enters this fingerprint.
+    let first = ((turn.start - chunk.timestamp) * rate).ceil() as usize;
+    let last = ((turn.end - chunk.timestamp) * rate).floor() as usize;
+    samples.get(first..last.min(samples.len())).filter(|clip| !clip.is_empty())
+}
+
 async fn label_turn<R: Runtime>(
     app: &AppHandle<R>,
     chunk: &AudioChunk,
@@ -63,21 +108,15 @@ async fn label_turn<R: Runtime>(
     turn: &Turn<'_>,
     joined_chunk: bool,
 ) -> String {
-    let observed = match &turn.speaker {
-        Speaker::You => return "You".into(),
-        Speaker::Unknown => return "Unknown speaker".into(),
-        Speaker::Remote(name) => name.as_deref(),
+    let (observed, fallback) = match turn_attribution(chunk, turn, joined_chunk, names::is_calendar_one_on_one()) {
+        TurnAttribution::Final(label) => return label.into(),
+        TurnAttribution::IdentifyRemote { observed, fallback } => (observed, fallback),
     };
 
-    // A particular turn has stronger identity evidence than a whole-chunk profile.
-    // Never give an unresolved part of a split chunk its neighbor's name.
-    if joined_chunk {
-        return observed.map(str::to_string).unwrap_or_else(|| {
-            if names::is_calendar_one_on_one() { "Others".into() } else { "Unknown speaker".into() }
-        });
-    }
-
-    if let Some(samples) = voice_samples {
+    let samples = voice_samples.and_then(|samples| {
+        if joined_chunk { remote_clip(samples, chunk, turn) } else { Some(samples) }
+    });
+    if let Some(samples) = samples {
         if let Some((label, remembered)) = crate::audio::live_speakers::label(samples, chunk.sample_rate, turn.start).await {
             if let Some(name) = observed.map(str::to_string)
                 .or_else(|| remembered.and_then(|name| names::known_remote_name(&name)))
@@ -87,11 +126,9 @@ async fn label_turn<R: Runtime>(
             return label;
         }
     }
-    if names::is_calendar_one_on_one() {
-        "Others".into()
-    } else {
-        observed.unwrap_or("Others").into()
-    }
+
+    // Confirmed remote audio without a name still qualifies for later speaker matching.
+    fallback.into()
 }
 
 fn trace_asr(chunk: &AudioChunk, outcome: &str) {
@@ -657,3 +694,57 @@ fn format_recording_time(seconds: f64) -> String {
             assert!(!should_emit_transcript("   "));
         }
     }
+
+#[cfg(test)]
+mod speaker_attribution_tests {
+    use super::*;
+    use crate::audio::recording_state::AudioSourceWindow;
+
+    fn source_window(start: f64, end: f64, mic_energy: f64, system_energy: f64) -> AudioSourceWindow {
+        AudioSourceWindow { start, end, mic_energy, system_energy }
+    }
+
+    fn fictional_chunk() -> AudioChunk {
+        AudioChunk {
+            data: Vec::new(),
+            sample_rate: 100,
+            timestamp: 0.0,
+            chunk_id: 0,
+            device_type: RecordingDeviceType::System,
+            source_windows: vec![
+                source_window(0.0, 0.25, 0.1, 0.0),
+                source_window(0.25, 1.0, 0.0, 0.1),
+            ],
+        }
+    }
+
+    #[test]
+    fn group_reply_with_a_proven_remote_source_stays_eligible_for_saved_attribution() {
+        let chunk = fictional_chunk();
+        let reply = Turn { text: "I'll review the fixture.", start: 0.25, end: 1.0, speaker: Speaker::Remote(None) };
+        assert!(matches!(
+            turn_attribution(&chunk, &reply, true, false),
+            TurnAttribution::IdentifyRemote { observed: None, fallback: "Others" },
+        ));
+        let samples: Vec<_> = (0..100).map(|n| n as f32).collect();
+        assert_eq!(remote_clip(&samples, &chunk, &reply), Some(&samples[25..100]));
+    }
+
+    #[test]
+    fn mixed_clip_and_contradictory_markers_cannot_gain_a_name() {
+        let chunk = fictional_chunk();
+        let mixed = Turn { text: "Yes, I'll check.", start: 0.0, end: 1.0, speaker: Speaker::Remote(None) };
+        for one_on_one in [false, true] {
+            assert!(matches!(turn_attribution(&chunk, &mixed, true, one_on_one), TurnAttribution::Final("Unknown speaker")));
+            let conflicting = Turn { speaker: Speaker::Unknown, start: 0.25, ..mixed };
+            assert!(matches!(turn_attribution(&chunk, &conflicting, true, one_on_one), TurnAttribution::Final("Unknown speaker")));
+        }
+    }
+
+    #[test]
+    fn a_confirmed_name_on_its_own_turn_still_wins() {
+        let chunk = fictional_chunk();
+        let reply = Turn { text: "I'll review the fixture.", start: 0.25, end: 1.0, speaker: Speaker::Remote(Some("Ana".into())) };
+        assert!(matches!(turn_attribution(&chunk, &reply, true, false), TurnAttribution::Final("Ana")));
+    }
+}

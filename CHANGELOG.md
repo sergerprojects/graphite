@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.47
+- Graphite recognizes more confirmed Google Meet exit screens on Mac. An active call or a different live meeting still prevents an automatic stop.
+- When Claude Code saves a large calendar result to disk, Graphite can recover it. If a large request fails, Graphite retries two smaller ranges and keeps your saved calendar if either range still fails.
+- Transcripts group consecutive lines from the same speaker into paragraphs. The audio pipeline preserves short mic turns that arrive across adjacent buffers, and speaker names require matching evidence for each turn.
+
 ## 0.9.46
 - Meeting alerts stay clickable while a Graphite dialog or side panel is open. You can act on the alert without closing what you were working on, and an alert keeps its place as dialogs open and close.
 

@@ -181,15 +181,12 @@ fn event_from_exact_response(raw: &str, expected_id: &str) -> Result<super::Cale
 
 async fn fetch_with(tool: &str, kind: Kind, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Value>> {
     if kind == Kind::Text {
-        let args = json!({
-            "calendar_id": "primary",
-            "time_min": from.to_rfc3339(),
-            "time_max": to.to_rfc3339(),
-            "max_results": 250,
-            "detailed": true,
-        });
-        let raw = crate::chat::call_mcp_tool(tool, &args, FETCH_TIMEOUT).await.map_err(|e| anyhow!(e))?;
-        return events_from_workspace_text(&raw);
+        return tokio::time::timeout(
+            FETCH_TIMEOUT,
+            workspace_with_spill_retry(from, to, |start, end| fetch_workspace(tool, start, end)),
+        )
+        .await
+        .map_err(|_| anyhow!("Claude took too long to read the calendar."))?;
     }
     let mut all: Vec<Value> = Vec::new();
     let mut token: Option<String> = None;
@@ -212,6 +209,43 @@ async fn fetch_with(tool: &str, kind: Kind, from: DateTime<Utc>, to: DateTime<Ut
         }
     }
     Ok(all)
+}
+
+async fn fetch_workspace(tool: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Value>> {
+    let args = json!({
+        "calendar_id": "primary",
+        "time_min": from.to_rfc3339(),
+        "time_max": to.to_rfc3339(),
+        "max_results": 250,
+        "detailed": true,
+    });
+    let raw = crate::chat::call_mcp_tool(tool, &args, FETCH_TIMEOUT).await.map_err(|e| anyhow!(e))?;
+    events_from_workspace_text(&raw)
+}
+
+/// A failed spill gets one retry using two narrower queries. Both must succeed
+/// before the caller can replace the saved calendar; meetings may cross the split.
+async fn workspace_with_spill_retry<F, Fut>(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    fetch: F,
+) -> Result<Vec<Value>>
+where
+    F: Fn(DateTime<Utc>, DateTime<Utc>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>>>,
+{
+    match fetch(from, to).await {
+        Err(e) if e.to_string() == crate::chat::TOOL_OUTPUT_UNAVAILABLE && to - from > ChronoDuration::hours(1) => {}
+        result => return result,
+    }
+    let midpoint = from + (to - from) / 2;
+    let (mut earlier, later) = tokio::try_join!(fetch(from, midpoint), fetch(midpoint, to))?;
+    let mut seen = std::collections::HashSet::new();
+    earlier.extend(later);
+    earlier.retain(|event| {
+        event.get("id").and_then(Value::as_str).map_or(true, |id| seen.insert(id.to_owned()))
+    });
+    Ok(earlier)
 }
 
 /// "cheryl.cochran@x.com" -> "Cheryl Cochran". Only when the address is clearly first.last;
@@ -422,6 +456,44 @@ mod tests {
         let wrapped = serde_json::json!({ "result": WORKSPACE }).to_string();
         assert_eq!(events_from_workspace_text(&wrapped).unwrap().len(), 3);
         assert!(events_from_workspace_text("Something else entirely").is_err());
+    }
+
+    #[tokio::test]
+    async fn workspace_retries_one_split_after_a_failed_spill_and_deduplicates_the_boundary() {
+        let start = "2030-12-04T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let middle = start + ChronoDuration::hours(24);
+        let end = start + ChronoDuration::hours(48);
+        let events = workspace_with_spill_retry(start, end, |after, before| async move {
+            match (after, before) {
+                (a, b) if a == start && b == end => Err(anyhow!(crate::chat::TOOL_OUTPUT_UNAVAILABLE)),
+                (a, b) if a == start && b == middle => Ok(vec![json!({"id":"boundary","description":"keep detail"})]),
+                (a, b) if a == middle && b == end => Ok(vec![json!({"id":"boundary"}), json!({"id":"later"})]),
+                _ => panic!("unexpected range"),
+            }
+        }).await.unwrap();
+        assert_eq!(events, [json!({"id":"boundary","description":"keep detail"}), json!({"id":"later"})]);
+    }
+
+    #[tokio::test]
+    async fn workspace_does_not_retry_auth_errors_or_return_a_partial_week() {
+        let start = "2030-12-04T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let middle = start + ChronoDuration::hours(24);
+        let end = start + ChronoDuration::hours(48);
+        let failure = workspace_with_spill_retry(start, end, |after, before| async move {
+            assert_eq!((after, before), (start, end));
+            Err(anyhow!("Google authorization required"))
+        }).await.unwrap_err();
+        assert_eq!(failure.to_string(), "Google authorization required");
+
+        let failure = workspace_with_spill_retry(start, end, |after, before| async move {
+            match (after, before) {
+                (a, b) if a == start && b == end => Err(anyhow!(crate::chat::TOOL_OUTPUT_UNAVAILABLE)),
+                (a, b) if a == start && b == middle => Ok(vec![json!({"id":"incomplete"})]),
+                (a, b) if a == middle && b == end => Err(anyhow!("slice failed")),
+                _ => panic!("unexpected range"),
+            }
+        }).await.unwrap_err();
+        assert_eq!(failure.to_string(), "slice failed");
     }
 
     #[test]

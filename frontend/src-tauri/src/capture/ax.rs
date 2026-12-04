@@ -17,6 +17,9 @@ pub struct Node {
     pub help: String,
     pub dom_id: String,
     pub dom_classes: Vec<String>,
+    /// Used in memory by the Meet watcher to correlate a selected page.
+    #[serde(skip)]
+    pub url: String,
     /// x, y, width, height in screen points.
     pub frame: Option<[f64; 4]>,
     pub children: Vec<Node>,
@@ -213,6 +216,8 @@ mod mac {
         fn CFEqual(left: CFTypeRef, right: CFTypeRef) -> u8;
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
         fn CFStringGetTypeID() -> usize;
+        fn CFURLGetTypeID() -> usize;
+        fn CFURLGetString(url: CFTypeRef) -> CFTypeRef;
         fn CFArrayGetTypeID() -> usize;
         fn CFBooleanGetTypeID() -> usize;
         fn CFNumberGetTypeID() -> usize;
@@ -330,6 +335,7 @@ mod mac {
         role: Cf,
         subrole: Cf,
         title: Cf,
+        url: Cf,
         desc: Cf,
         value: Cf,
         id: Cf,
@@ -346,6 +352,7 @@ mod mac {
                 role: cfstr("AXRole"),
                 subrole: cfstr("AXSubrole"),
                 title: cfstr("AXTitle"),
+                url: cfstr("AXURL"),
                 desc: cfstr("AXDescription"),
                 value: cfstr("AXValue"),
                 id: cfstr("AXIdentifier"),
@@ -387,6 +394,16 @@ mod mac {
             dom_id: get(&a.dom_id),
             ..Default::default()
         };
+        if node.role == "AXWebArea" {
+            if let Some(url) = copy_attr(el, &a.url) {
+                // SAFETY: CFURLGetString borrows from the retained, type-checked URL.
+                node.url = if unsafe { CFGetTypeID(url.0) == CFURLGetTypeID() } {
+                    string_of(unsafe { CFURLGetString(url.0) })
+                } else {
+                    string_of(url.0)
+                }.unwrap_or_default();
+            }
+        }
         if let Some(list) = copy_attr(el, &a.dom_classes) {
             node.dom_classes = array_items(&list).into_iter().filter_map(string_of).collect();
         }
@@ -491,7 +508,7 @@ mod mac {
         }
 
         pub(crate) fn is_selected(&self) -> bool {
-            attr_result(self.0.0, &cfstr("AXValue")).is_ok_and(|value| text_of(value.0) == "true")
+            attr_result(self.0.0, &cfstr("AXValue")).is_ok_and(|value| matches!(text_of(value.0).as_str(), "true" | "1"))
         }
     }
 
