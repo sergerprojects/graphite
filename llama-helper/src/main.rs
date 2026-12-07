@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use encoding_rs;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
@@ -286,6 +286,19 @@ struct ModelState {
     last_activity: Arc<AtomicU64>,
 }
 
+const PROMPT_BATCH_TOKENS: u32 = 2048;
+
+fn check_prompt_budget(prompt_tokens: usize, context_size: u32, max_tokens: i32) -> Result<()> {
+    ensure!(prompt_tokens > 0, "Prompt contains no tokens");
+    let output_tokens = max_tokens.max(0) as usize;
+    let prompt_limit = (context_size as usize).saturating_sub(output_tokens);
+    ensure!(
+        prompt_tokens <= prompt_limit,
+        "prompt_too_long: {prompt_tokens} input tokens exceed the {prompt_limit}-token prompt budget (context {context_size}, reserved output {output_tokens})"
+    );
+    Ok(())
+}
+
 impl ModelState {
     fn new() -> Result<Self> {
         let backend = LlamaBackend::init().context("Failed to init LlamaBackend")?;
@@ -354,6 +367,12 @@ impl ModelState {
     ) -> Result<String> {
         let start_time = Instant::now();
         let model = self.model.as_ref().context("Model not loaded")?;
+        let tokens_list = model
+            .str_to_token(&prompt, AddBos::Always)
+            .context("Failed to tokenize prompt")?;
+        check_prompt_budget(tokens_list.len(), self.context_size, max_tokens)?;
+        let n_prompt_tokens = i32::try_from(tokens_list.len()).context("Prompt is too long")?;
+        eprintln!("📝 Tokenized prompt: {n_prompt_tokens} tokens");
 
         // Calculate thread count (conservative default: max(1, (Cores / 2) + 2))
         // This ensures the UI thread is never starved
@@ -368,7 +387,7 @@ impl ModelState {
             .with_n_ctx(Some(
                 NonZeroU32::new(self.context_size).context("Invalid ctx size")?,
             ))
-            .with_n_batch(self.context_size)
+            .with_n_batch(self.context_size.min(PROMPT_BATCH_TOKENS))
             .with_n_threads(threads)
             .with_n_threads_batch(threads);
 
@@ -376,29 +395,24 @@ impl ModelState {
             .new_context(&self.backend, ctx_params)
             .context("unable to create the llama_context")?;
 
-        let tokens_list = model
-            .str_to_token(&prompt, AddBos::Always)
-            .with_context(|| "failed to tokenize prompt")?;
-
-        eprintln!("📝 Tokenized prompt: {} tokens", tokens_list.len());
-
-        // Use context size for batch capacity to handle long prompts
-        let batch_size = self.context_size as usize;
+        // llama.cpp can adjust the requested limits when creating its context.
+        check_prompt_budget(tokens_list.len(), ctx.n_ctx().min(self.context_size), max_tokens)?;
+        let batch_size = ctx.n_batch() as usize;
+        ensure!(batch_size > 0, "Local model batch size is zero");
         let mut batch = LlamaBatch::new(batch_size, 1);
-
-        let last_index: i32 = (tokens_list.len() - 1) as i32;
-        for (i, token) in (0_i32..).zip(tokens_list.into_iter()) {
-            let is_last = i == last_index;
-            batch
-                .add(token, i, &[0], is_last)
-                .context("Failed to add token to batch")?;
+        let mut n_cur = 0;
+        for prompt_batch in tokens_list.chunks(batch_size) {
+            batch.clear();
+            for &token in prompt_batch {
+                batch
+                    .add(token, n_cur, &[0], n_cur == n_prompt_tokens - 1)
+                    .context("Failed to add prompt token to batch")?;
+                n_cur += 1;
+            }
+            ctx.decode(&mut batch).context("Failed to decode prompt batch")?;
         }
-
-        ctx.decode(&mut batch).context("llama_decode() failed")?;
         let prompt_time = start_time.elapsed();
 
-        let n_prompt_tokens = batch.n_tokens();
-        let mut n_cur = n_prompt_tokens;
         let mut decoder = encoding_rs::UTF_8.new_decoder();
         let mut output = String::new();
 
@@ -676,6 +690,16 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_budget_accounts_for_actual_tokens_and_reserved_output() {
+        assert!(check_prompt_budget(28_672, 32_768, 4_096).is_ok());
+        for prompt_tokens in [28_673, 32_769] {
+            let error = check_prompt_budget(prompt_tokens, 32_768, 4_096).unwrap_err();
+            assert!(error.to_string().starts_with("prompt_too_long:"));
+        }
+        assert!(check_prompt_budget(0, 32_768, 4_096).is_err());
+    }
 
     #[test]
     fn generate_request_defaults_penalties_when_omitted() {

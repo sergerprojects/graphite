@@ -19,6 +19,7 @@ pub mod poller;
 mod recovery;
 pub mod silence;
 mod chatgpt_cal;
+mod system_calendar;
 
 use chrono::{DateTime, Duration, NaiveTime, TimeZone, Utc};
 use once_cell::sync::Lazy;
@@ -43,6 +44,7 @@ pub(crate) enum Source {
     Ical(Arc<IcalClient>),
     Claude(Arc<ClaudeCalendar>),
     ChatGpt(ChatGptCalendar),
+    Apple(String),
 }
 
 impl Source {
@@ -52,13 +54,14 @@ impl Source {
             Source::Ical(c) => c.list_events(min, max).await,
             Source::Claude(c) => c.list_events(min, max).await,
             Source::ChatGpt(c) => c.list_events(min, max).await,
+            Source::Apple(id) => system_calendar::list_events(id, min, max).await,
         }
     }
 
     async fn directory_name(&self, email: &str) -> anyhow::Result<Option<String>> {
         match self {
             Source::Google(c) => c.directory_name(email).await,
-            Source::Ical(_) | Source::Claude(_) | Source::ChatGpt(_) => Ok(None),
+            Source::Ical(_) | Source::Claude(_) | Source::ChatGpt(_) | Source::Apple(_) => Ok(None),
         }
     }
 
@@ -76,6 +79,7 @@ impl Source {
             Source::Ical(_) => "ical",
             Source::Claude(_) => "claude",
             Source::ChatGpt(_) => "chatgpt",
+            Source::Apple(_) => "apple",
         }
     }
 }
@@ -178,6 +182,7 @@ pub(crate) enum CalendarPreference {
     Google,
     Claude,
     ChatGpt,
+    Apple,
 }
 
 impl CalendarPreference {
@@ -185,6 +190,7 @@ impl CalendarPreference {
         match value {
             Some("claude") => Self::Claude,
             Some("chatgpt") => Self::ChatGpt,
+            Some("apple") if cfg!(target_os = "macos") => Self::Apple,
             _ => Self::Google,
         }
     }
@@ -218,6 +224,12 @@ pub(crate) async fn init_client<R: tauri::Runtime>(
         };
         select_chatgpt(ChatGptCalendar::new(app_data)).await;
         return true;
+    }
+    if preference == CalendarPreference::Apple {
+        if let Some(id) = load_apple_calendar(app) {
+            select_apple_calendar(id).await;
+            return true;
+        }
     }
     if preference == CalendarPreference::Claude {
         *STATE.client.write().await = Some(Arc::new(Source::Claude(Arc::new(ClaudeCalendar::new()))));
@@ -293,10 +305,10 @@ pub(crate) async fn resolve_attendee_names(events: &[CalendarEvent]) {
 const WEEK_EXTRA_DAYS: i64 = 6;
 
 fn cache_path(source: Option<&Source>) -> Option<std::path::PathBuf> {
-    let file = if matches!(source, Some(Source::ChatGpt(_))) {
-        "calendar-cache-chatgpt.json"
-    } else {
-        "calendar-cache.json"
+    let file = match source {
+        Some(Source::ChatGpt(_)) => "calendar-cache-chatgpt.json",
+        Some(Source::Apple(_)) => return None, // Never reuse another selected calendar's disk cache.
+        _ => "calendar-cache.json",
     };
     dirs::home_dir().map(|h| h.join(".graphite").join(file))
 }
@@ -507,7 +519,7 @@ pub fn detect_video_url(raw: &Value) -> Option<String> {
         }
     }
 
-    for field in ["location", "description"] {
+    for field in ["location", "description", "htmlLink"] {
         if let Some(text) = raw.get(field).and_then(|v| v.as_str()) {
             if let Some(url) = find_video_url_in_text(text) {
                 return Some(url);
@@ -546,7 +558,7 @@ pub fn parse_event(raw: &Value) -> Option<CalendarEvent> {
         .iter()
         .filter(|a| a.get("resource").and_then(|v| v.as_bool()) != Some(true))
         .filter_map(|a| {
-            let email = a.get("email")?.as_str()?.to_string();
+            let email = a.get("email").and_then(Value::as_str).unwrap_or_default().to_string();
             let name = a
                 .get("displayName")
                 .and_then(|v| v.as_str())
@@ -554,6 +566,9 @@ pub fn parse_event(raw: &Value) -> Option<CalendarEvent> {
                 .map(String::from)
                 .or_else(|| people::lookup(&email))
                 .unwrap_or_else(|| email.split('@').next().unwrap_or(&email).to_string());
+            if email.is_empty() && name.is_empty() {
+                return None;
+            }
             Some(CalendarAttendee {
                 name,
                 email,
@@ -1025,6 +1040,53 @@ pub async fn calendar_connect_chatgpt(
     Ok(STATE.status.read().await.clone())
 }
 
+const APPLE_CALENDAR_KEY: &str = "apple_calendar_id";
+
+fn load_apple_calendar<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
+    use tauri_plugin_store::StoreExt;
+    app.store(ical::STORE_FILE).ok()?.get(APPLE_CALENDAR_KEY)?
+        .as_str().filter(|id| !id.is_empty()).map(String::from)
+}
+
+async fn select_apple_calendar(id: String) {
+    *STATE.client.write().await = Some(Arc::new(Source::Apple(id)));
+    *STATE.status.write().await = CalendarStatus {
+        enabled: true,
+        reason: None,
+        source: Some("apple".to_string()),
+    };
+}
+
+#[tauri::command]
+pub async fn calendar_list_apple() -> Result<Vec<system_calendar::CalendarChoice>, String> {
+    system_calendar::list_calendars().await
+}
+
+#[tauri::command]
+pub async fn calendar_connect_apple(
+    app: tauri::AppHandle<tauri::Wry>,
+    id: String,
+) -> Result<CalendarStatus, String> {
+    use tauri_plugin_store::StoreExt;
+    if load_ical_url(&app).is_some() {
+        return Err("Remove the private calendar link before switching calendar connections.".into());
+    }
+    let now = chrono::Local::now();
+    // The settings button obtains permission before showing choices. This command never prompts.
+    system_calendar::list_events(&id, start_of_today(&now), end_of_day_plus(&now, WEEK_EXTRA_DAYS))
+        .await.map_err(|e| e.to_string())?;
+    let store = app.store(ical::STORE_FILE).map_err(|_| "Could not open calendar settings.")?;
+    store.set(APPLE_CALENDAR_KEY, serde_json::json!(id));
+    store.set(SOURCE_KEY, serde_json::json!("apple"));
+    store.save().map_err(|_| "Could not save the Apple Calendar selection.")?;
+    select_apple_calendar(id).await;
+    STATE.upcoming.write().await.clear();
+    *STATE.updated_at.write().await = None;
+    crate::tray::set_calendar_events(&app, true, &[]);
+    let _ = refresh_window(&app).await;
+    Ok(STATE.status.read().await.clone())
+}
+
 /// Saved iCal link from the app store, if any. Never logged.
 pub(crate) fn load_ical_url<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
     use tauri_plugin_store::StoreExt;
@@ -1268,6 +1330,21 @@ mod tests {
             "end": {"dateTime": end},
             "organizer": {"email": "boss@example.com"},
         })
+    }
+
+    #[test]
+    fn apple_calendar_preserves_named_attendees_and_join_urls() {
+        let raw = serde_json::json!({
+            "id": "fixture",
+            "summary": "Planning session",
+            "start": {"dateTime":"2026-12-07T15:00:00Z"},
+            "end": {"dateTime":"2026-12-07T15:30:00Z"},
+            "htmlLink": "https://meet.google.com/abc-defg-hij",
+            "attendees": [{"email":"","displayName":"Example Person","responseStatus":"accepted"}]
+        });
+        let event = parse_event(&raw).expect("fixture should be a timed event");
+        assert_eq!(event.attendees[0].name, "Example Person");
+        assert_eq!(event.video_url.as_deref(), Some("https://meet.google.com/abc-defg-hij"));
     }
 
     #[test]

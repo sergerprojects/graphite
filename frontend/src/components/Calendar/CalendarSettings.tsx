@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { disable, enable, isEnabled } from '@tauri-apps/plugin-autostart';
 import { Switch } from '@/components/ui/switch';
+import { usePlatform } from '@/hooks/usePlatform';
 import { ChatProviderConnection, useChatProviderConnection } from '@/components/AI/ChatProviderConnection';
 import { openExternal, type ChatProvider } from '@/lib/chat';
 import { Input } from '@/components/ui/input';
@@ -17,14 +18,15 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import {
-  CalendarEvent,
+  type AppleCalendarChoice,
   CalendarRecordMode,
   CalendarStatus,
   CalendarCheck,
   checkAsText,
   connectChatGptCalendar,
   connectCalendar,
-  formatEventTime,
+  connectAppleCalendar,
+  listAppleCalendars,
   getCalendarRecordMode,
   getCalendarStatus,
   setCalendarSource,
@@ -32,16 +34,16 @@ import {
   getSilenceStopMinutes,
   setSilenceStopMinutes,
   setIgnoredApps,
-  getUpcomingCalendarEvents,
   setCalendarIcalUrl,
   setCalendarRecordMode,
 } from '@/lib/calendar';
 
 const SOURCE_LABELS = {
-  chatgpt: 'ChatGPT’s Google Calendar connection',
-  ical: 'a private Google Calendar link',
-  claude: 'Claude’s Google Calendar connection',
-  google: 'Google Calendar',
+  apple: 'Apple Calendar',
+  chatgpt: 'Google Calendar through ChatGPT',
+  ical: 'a private calendar link',
+  claude: 'Google Calendar through Claude',
+  google: 'Google Calendar (existing sign-in)',
 };
 
 const MODE_LABELS: Record<CalendarRecordMode, string> = {
@@ -68,15 +70,29 @@ function CalendarConnectorSetup({ provider }: { provider: ChatProvider }) {
   );
 }
 
+type CalendarConnectionState = {
+  connected: boolean;
+  busy: boolean;
+};
+
 /** One slice of the calendar and auto-record settings: launch at login, calendar connection, or auto-record rules. */
-export function CalendarSettings({ section }: { section: 'login' | 'calendar' | 'record' }) {
+export function CalendarSettings({
+  section,
+  onConnectionChange,
+}: {
+  section: 'login' | 'calendar' | 'record';
+  onConnectionChange?: (state: CalendarConnectionState) => void;
+}) {
+  const platform = usePlatform();
+  const [appleBusy, setAppleBusy] = useState(false);
+  const [appleChoices, setAppleChoices] = useState<AppleCalendarChoice[] | null>(null);
+  const [appleSelection, setAppleSelection] = useState('');
+  const [appleError, setAppleError] = useState<string>();
   const [status, setStatus] = useState<CalendarStatus | null>(null);
   const [mode, setMode] = useState<CalendarRecordMode>('prompt');
-  const [events, setEvents] = useState<CalendarEvent[]>([]);
+  const [route, setRoute] = useState<'apple' | 'google' | null>(null);
   const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null);
   const [meetingAlert, setMeetingAlert] = useState<boolean | null>(null);
-  const [linkInput, setLinkInput] = useState('');
-  const [connecting, setConnecting] = useState(false);
   const [connectingChatGpt, setConnectingChatGpt] = useState(false);
   const [chatGptError, setChatGptError] = useState<string>();
   const [chatGptSetupOpen, setChatGptSetupOpen] = useState(false);
@@ -88,11 +104,15 @@ export function CalendarSettings({ section }: { section: 'login' | 'calendar' | 
   const [silenceMinutes, setSilenceMinutes] = useState('10');
 
   useEffect(() => {
-    isEnabled().then(setLaunchAtLogin).catch(() => setLaunchAtLogin(null));
-    invoke<boolean>('get_meeting_alert').then(setMeetingAlert).catch(() => setMeetingAlert(null));
-    getIgnoredApps().then(apps => setIgnoredText(apps.join(', ')));
-    getSilenceStopMinutes().then(m => setSilenceMinutes(String(m)));
-  }, []);
+    if (section === 'login') {
+      isEnabled().then(setLaunchAtLogin).catch(() => setLaunchAtLogin(null));
+      invoke<boolean>('get_meeting_alert').then(setMeetingAlert).catch(() => setMeetingAlert(null));
+    }
+    if (section === 'record') {
+      getIgnoredApps().then(apps => setIgnoredText(apps.join(', ')));
+      getSilenceStopMinutes().then(m => setSilenceMinutes(String(m)));
+    }
+  }, [section]);
 
   const handleLaunchAtLogin = async (checked: boolean) => {
     const previous = launchAtLogin;
@@ -107,35 +127,18 @@ export function CalendarSettings({ section }: { section: 'login' | 'calendar' | 
 
   useEffect(() => {
     let active = true;
-    (async () => {
-      const [s, m, upcoming] = await Promise.all([
-        getCalendarStatus(),
-        getCalendarRecordMode(),
-        getUpcomingCalendarEvents(),
-      ]);
-      if (!active) return;
-      setStatus(s);
-      setMode(m);
-      setEvents(upcoming.slice(0, 3));
-    })();
-    return () => {
-      active = false;
-    };
-  }, []);
+    if (section === 'calendar') getCalendarStatus().then(next => { if (active) setStatus(next); });
+    if (section === 'record') getCalendarRecordMode().then(next => { if (active) setMode(next); });
+    return () => { active = false; };
+  }, [section]);
 
-  const refreshEvents = async () => {
-    const [s, upcoming] = await Promise.all([getCalendarStatus(), getUpcomingCalendarEvents()]);
-    setStatus(s);
-    setEvents(upcoming.slice(0, 3));
-  };
+  const refreshStatus = async () => setStatus(await getCalendarStatus());
 
   const handleDisconnectProvider = async () => {
     setSourceBusy(true);
     try {
-      const next = await setCalendarSource('google');
-      setStatus(next);
+      setStatus(await setCalendarSource('google'));
       setCheck(null);
-      await refreshEvents();
     } catch (error) {
       toast.error('Could not switch', { description: String(error) });
     } finally {
@@ -155,7 +158,6 @@ export function CalendarSettings({ section }: { section: 'login' | 'calendar' | 
       } else {
         toast.success('Google Calendar connected through ChatGPT');
       }
-      await refreshEvents();
     } catch (error) {
       setChatGptError(String(error));
       setChatGptSetupOpen(true);
@@ -171,7 +173,7 @@ export function CalendarSettings({ section }: { section: 'login' | 'calendar' | 
       setCheck(result);
       if (result.ok) toast.success('Calendar connected');
       else setClaudeSetupOpen(true);
-      await refreshEvents();
+      await refreshStatus();
     } catch (error) {
       toast.error('Could not check the calendar', { description: String(error) });
     } finally {
@@ -179,25 +181,10 @@ export function CalendarSettings({ section }: { section: 'login' | 'calendar' | 
     }
   };
 
-  const handleConnect = async () => {
-    setConnecting(true);
-    try {
-      await setCalendarIcalUrl(linkInput);
-      setLinkInput('');
-      toast.success('Google Calendar connected');
-      await refreshEvents();
-    } catch (error) {
-      toast.error('Could not connect calendar', { description: String(error) });
-    } finally {
-      setConnecting(false);
-    }
-  };
-
-  const handleDisconnect = async () => {
+  const handleRemoveCalendarLink = async () => {
     setSourceBusy(true);
     try {
-      await setCalendarIcalUrl(null);
-      await refreshEvents();
+      setStatus(await setCalendarIcalUrl(null));
     } catch (error) {
       toast.error('Could not remove calendar link', { description: String(error) });
     } finally {
@@ -239,7 +226,41 @@ export function CalendarSettings({ section }: { section: 'login' | 'calendar' | 
     }
   };
 
-  const changingConnection = connecting || connectingChatGpt || checking || sourceBusy;
+  const chooseAppleCalendar = async () => {
+    setAppleBusy(true);
+    setAppleError(undefined);
+    try {
+      const calendars = await listAppleCalendars();
+      setAppleChoices(calendars);
+      setAppleSelection('');
+    } catch (error) {
+      setAppleError(String(error));
+    } finally {
+      setAppleBusy(false);
+    }
+  };
+
+  const handleConnectAppleCalendar = async () => {
+    if (!appleSelection) return;
+    setAppleBusy(true);
+    setAppleError(undefined);
+    try {
+      const result = await connectAppleCalendar(appleSelection);
+      setStatus(result);
+      setAppleChoices(null);
+    } catch (error) {
+      setAppleError(String(error));
+    } finally {
+      setAppleBusy(false);
+    }
+  };
+
+  const changingConnection = connectingChatGpt || checking || sourceBusy || appleBusy;
+  const calendarRoute = platform === 'macos' ? route ?? (status?.source === 'apple' ? 'apple' : 'google') : 'google';
+  const calendarConnected = status?.enabled === true && !status.reason;
+  useEffect(() => {
+    onConnectionChange?.({ connected: calendarConnected, busy: changingConnection });
+  }, [onConnectionChange, calendarConnected, changingConnection]);
 
   return (
     <div className="space-y-4">
@@ -280,124 +301,144 @@ export function CalendarSettings({ section }: { section: 'login' | 'calendar' | 
       )}
 
       {section === 'calendar' && (
-        <>
-      <div className="p-4 border rounded-lg bg-gray-50 space-y-3">
-        <div className="font-medium">Google Calendar</div>
-        <div className="text-sm text-gray-600 break-words">
-          {status === null
-            ? 'Checking…'
-            : status.enabled
-              ? `Using ${status.source ? SOURCE_LABELS[status.source] : 'your calendar connection'}${status.reason ? ` (last sync error: ${status.reason})` : ''}`
-              : 'Choose a calendar connection below.'}
-        </div>
+        <div className="space-y-3 rounded-lg border bg-gray-50 p-4">
+          {status === null && <p role="status" className="text-sm text-gray-600">Checking calendar connection…</p>}
+          {status?.enabled && (
+            <div role="status" className="space-y-1 break-words text-sm">
+              <p className="font-medium">{`Using ${status.source ? SOURCE_LABELS[status.source] : 'your calendar connection'}`}</p>
+              {status.reason && <p className="text-amber-900">{status.reason}</p>}
+            </div>
+          )}
+          {!status?.enabled && status?.source && status.reason && (
+            <p role="alert" className="break-words text-sm text-amber-900">{status.reason}</p>
+          )}
 
-        <p className="text-sm text-gray-600">
-          Calendar and your AI account are set up separately. You can change your meeting assistant in AI Setup.
-        </p>
-
-        {status?.source !== 'ical' && (
-          <div className="rounded-lg border p-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0 flex-1 text-sm text-gray-700">
-                <div className="font-medium">ChatGPT’s Google Calendar connection</div>
-                <details className="text-xs text-gray-600" open={chatGptSetupOpen} onToggle={event => setChatGptSetupOpen(event.currentTarget.open)}>
-                  <summary className="cursor-pointer">Set up ChatGPT and Google Calendar</summary>
-                  {chatGptSetupOpen && <CalendarConnectorSetup provider="chatgpt" />}
-                </details>
-              </div>
-              <Button size="sm" onClick={handleConnectChatGpt} disabled={changingConnection || status === null}>
-                {connectingChatGpt ? 'Checking…' : status?.source === 'chatgpt' ? 'Check ChatGPT' : 'Connect through ChatGPT'}
+          {platform === 'macos' && status?.source !== 'ical' && (
+            <div role="group" aria-label="Calendar connection" className="grid gap-2 sm:grid-cols-2">
+              <Button type="button" variant="outline" aria-pressed={calendarRoute === 'google'} onClick={() => setRoute('google')}
+                disabled={changingConnection || status === null}
+                className="h-auto flex-col items-start whitespace-normal px-3 py-2 text-left aria-pressed:border-gray-700">
+                Google Calendar
+                <span className="text-xs font-normal text-gray-600">Connect through ChatGPT or Claude</span>
+              </Button>
+              <Button type="button" variant="outline" aria-pressed={calendarRoute === 'apple'} onClick={() => setRoute('apple')}
+                disabled={changingConnection || status === null}
+                className="h-auto flex-col items-start whitespace-normal px-3 py-2 text-left aria-pressed:border-gray-700">
+                Calendar on this Mac
+                <span className="text-xs font-normal text-gray-600">Use a synced calendar</span>
               </Button>
             </div>
-            {chatGptError && <p role="alert" className="mt-2 text-xs text-amber-900">{chatGptError}</p>}
-          </div>
-        )}
+          )}
 
-        {status?.source !== 'ical' && (
-          <div className="space-y-3 rounded-lg border p-3">
-            <div className="flex items-center justify-between gap-3">
-              <div className="text-sm text-gray-700">
-                <div className="font-medium">
-                  Claude’s Google Calendar connection
+          {calendarRoute === 'apple' && status?.source !== 'ical' && (
+            <div className="space-y-2 rounded-lg border p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1 text-sm">
+                  <p className="text-xs text-gray-600">
+                    Choose a calendar synced to this Mac. To add your work Google account, go to System Settings → Internet Accounts and turn on Calendars. You can keep using Google Calendar in your browser.
+                  </p>
                 </div>
-                <div className="text-xs text-gray-500">
-                  <details open={claudeSetupOpen} onToggle={event => setClaudeSetupOpen(event.currentTarget.open)}>
-                    <summary className="cursor-pointer">Set up Claude and Google Calendar</summary>
-                    {claudeSetupOpen && <CalendarConnectorSetup provider="claude" />}
-                  </details>
-                </div>
-              </div>
-              <Button size="sm" onClick={handleConnectClaude} disabled={changingConnection || status === null}>
-                {checking ? 'Checking… (up to 30 s)' : status?.source === 'claude' ? 'Check Claude' : 'Connect through Claude'}
-              </Button>
-            </div>
-
-            {check && (
-              <div className={`rounded-md border p-3 text-sm space-y-2 ${check.ok ? 'border-green-200 bg-green-50 text-green-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
-                <div className="font-medium">{check.ok ? '✓ ' : ''}{check.message}</div>
-                {check.steps.length > 0 && (
-                  <ol className="list-decimal pl-5 space-y-1 text-xs">
-                    {check.steps.map((st, i) => (
-                      <li key={i}>{st}</li>
-                    ))}
-                  </ol>
-                )}
-                {!check.ok && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      navigator.clipboard.writeText(checkAsText(check)).then(
-                        () => toast.success('Copied. Paste it to your AI assistant and it can finish the setup.'),
-                        () => toast.error('Could not copy'),
-                      );
-                    }}
-                  >
-                    Copy these steps for my AI assistant
-                  </Button>
-                )}
-              </div>
-            )}
-
-          </div>
-        )}
-
-        {(status?.source === 'claude' || status?.source === 'chatgpt') && (
-          <Button variant="outline" size="sm" onClick={handleDisconnectProvider} disabled={changingConnection}>
-            Disconnect {SOURCE_LABELS[status.source]}
-          </Button>
-        )}
-
-        {status?.source === 'ical' ? (
-          <Button variant="outline" size="sm" onClick={handleDisconnect} disabled={changingConnection}>
-            Remove link
-          </Button>
-        ) : (
-          <details className="text-sm">
-            <summary className="cursor-pointer text-xs text-gray-500">Private Google Calendar link</summary>
-            <div className="space-y-2 pt-2">
-              <p className="text-xs text-gray-500">
-                In Google Calendar open Settings → your calendar → Integrate calendar and copy the{' '}
-                <b>Secret address in iCal format</b>. Some companies disable this option. The link stays on this computer. Anyone with the link can read your calendar, so keep it private. Calendar changes can take a few hours to appear.
-              </p>
-              <div className="flex gap-2">
-                <Input
-                  type="password"
-                  autoComplete="off"
-                  placeholder="https://calendar.google.com/calendar/ical/…/basic.ics"
-                  value={linkInput}
-                  onChange={e => setLinkInput(e.target.value)}
-                />
-                <Button size="sm" onClick={handleConnect} disabled={changingConnection || !linkInput.trim()}>
-                  {connecting ? 'Checking…' : 'Connect'}
+                <Button size="sm" onClick={() => void chooseAppleCalendar()} disabled={changingConnection || status === null}>
+                  {appleBusy ? 'Checking…' : 'Choose a calendar'}
                 </Button>
               </div>
+              {appleChoices && (
+                appleChoices.length === 0 ? (
+                  <p className="text-xs text-gray-600">No calendars found. Check that Calendars is enabled for your account in System Settings.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    <select aria-label="Apple calendar to read" value={appleSelection} onChange={event => setAppleSelection(event.target.value)}
+                      className="min-w-0 flex-1 rounded border bg-white px-2 text-sm" disabled={changingConnection}>
+                      <option value="">Choose a calendar</option>
+                      {appleChoices.map(choice => (
+                        <option key={choice.id} value={choice.id}>{choice.name}{choice.account ? ` · ${choice.account}` : ''}</option>
+                      ))}
+                    </select>
+                    <Button size="sm" disabled={!appleSelection || changingConnection} onClick={() => void handleConnectAppleCalendar()}>Use this calendar</Button>
+                  </div>
+                )
+              )}
+              {appleError && <p role="alert" className="text-xs text-amber-900">{appleError}</p>}
             </div>
-          </details>
-        )}
-      </div>
+          )}
 
-        </>
+          {calendarRoute === 'google' && status?.source !== 'ical' && (
+            <div className="space-y-3">
+              <p className="text-xs text-gray-600">Choose how to connect your work Google Calendar.</p>
+              <div className="rounded-lg border p-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1 text-sm text-gray-700">
+                    <div className="font-medium">ChatGPT</div>
+                    <p className="text-xs text-gray-600">Reads calendar events without model calls.</p>
+                    <details className="text-xs text-gray-600" open={chatGptSetupOpen} onToggle={event => setChatGptSetupOpen(event.currentTarget.open)}>
+                      <summary className="cursor-pointer">Set up ChatGPT and Google Calendar</summary>
+                      {chatGptSetupOpen && <CalendarConnectorSetup provider="chatgpt" />}
+                    </details>
+                  </div>
+                  <Button size="sm" onClick={handleConnectChatGpt} disabled={changingConnection || status === null}>
+                    {connectingChatGpt ? 'Checking…' : status?.source === 'chatgpt' ? 'Check ChatGPT' : 'Use ChatGPT'}
+                  </Button>
+                </div>
+                {chatGptError && <p role="alert" className="mt-2 text-xs text-amber-900">{chatGptError}</p>}
+              </div>
+
+              <div className="space-y-3 rounded-lg border p-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-sm text-gray-700">
+                    <div className="font-medium">Claude</div>
+                    <p className="text-xs text-gray-600">Uses Haiku and counts toward your Claude usage.</p>
+                    <details className="text-xs text-gray-600" open={claudeSetupOpen} onToggle={event => setClaudeSetupOpen(event.currentTarget.open)}>
+                      <summary className="cursor-pointer">Set up Claude and Google Calendar</summary>
+                      {claudeSetupOpen && <CalendarConnectorSetup provider="claude" />}
+                    </details>
+                  </div>
+                  <Button size="sm" onClick={handleConnectClaude} disabled={changingConnection || status === null}>
+                    {checking ? 'Checking…' : status?.source === 'claude' ? 'Check Claude' : 'Use Claude'}
+                  </Button>
+                </div>
+
+                {check && (
+                  <div className={`rounded-md border p-3 text-sm space-y-2 ${check.ok ? 'border-green-200 bg-green-50 text-green-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
+                    <div className="font-medium">{check.ok ? '✓ ' : ''}{check.message}</div>
+                    {check.steps.length > 0 && (
+                      <ol className="list-decimal pl-5 space-y-1 text-xs">
+                        {check.steps.map((st, i) => (
+                          <li key={i}>{st}</li>
+                        ))}
+                      </ol>
+                    )}
+                    {!check.ok && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          navigator.clipboard.writeText(checkAsText(check)).then(
+                            () => toast.success('Copied. Paste it to your AI assistant and it can finish the setup.'),
+                            () => toast.error('Could not copy'),
+                          );
+                        }}
+                      >
+                        Copy these steps for my AI assistant
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {(status?.source === 'claude' || status?.source === 'chatgpt' || status?.source === 'apple') && (
+            <Button variant="outline" size="sm" onClick={handleDisconnectProvider} disabled={changingConnection}>
+              Disconnect {SOURCE_LABELS[status.source]}
+            </Button>
+          )}
+
+          {status?.source === 'ical' && (
+            <Button variant="outline" size="sm" onClick={handleRemoveCalendarLink} disabled={changingConnection}>
+              Remove existing calendar link
+            </Button>
+          )}
+        </div>
       )}
 
       {section === 'record' && (

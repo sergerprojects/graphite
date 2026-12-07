@@ -4,17 +4,13 @@ import { type RefObject, useEffect, useRef, useState } from 'react';
 import { ArrowUp, Maximize2, MessageSquare, Minimize2, SquarePen, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { createPortal } from 'react-dom';
-import { askMeeting, type ChatModel, type ChatProvider, type ChatTurn } from '@/lib/chat';
+import { askMeeting, type ChatTurn } from '@/lib/chat';
 import { SavedPrompt, loadPrompts } from '@/lib/prompts';
-import { loadMeetingChatProvider, saveMeetingChatProvider } from '@/lib/meeting-chat-preference';
 import { ShareToSlack } from '@/components/Slack/ShareToSlack';
-import { ChatProviderConnection, useChatProviderConnection } from '@/components/AI/ChatProviderConnection';
-
-const MODELS: { value: ChatModel; label: string }[] = [
-  { value: 'haiku', label: 'Fast' },
-  { value: 'sonnet', label: 'Balanced' },
-  { value: 'opus', label: 'Deep' },
-];
+import { ChatProviderConnection } from '@/components/AI/ChatProviderConnection';
+import { AIProviderSettings } from '@/components/AI/AIProviderSettings';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
+import { useMeetingAi } from '@/hooks/useMeetingAi';
 
 interface Props {
   /** Latest transcript as plain text, with speaker names. */
@@ -38,29 +34,14 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [model, setModel] = useState<ChatModel>('sonnet');
-  const [provider, setProvider] = useState<ChatProvider>('claude');
-  const [loadedProvider, setLoadedProvider] = useState(false);
   const [open, setOpen] = useState(false);
   // Pop the chat out to the whole window, like a full chat page.
   const [expanded, setExpanded] = useState(false);
   const messagesRef = useRef<HTMLDivElement>(null);
   const visible = dock?.open ?? open;
   const [prompts, setPrompts] = useState<SavedPrompt[]>([]);
-  const usingChatGPT = provider === 'chatgpt';
-  const connection = useChatProviderConnection(loadedProvider ? provider : null);
-  const canAsk = !busy && connection.status === 'ready';
-
-  useEffect(() => {
-    setProvider(loadMeetingChatProvider());
-    setLoadedProvider(true);
-  }, []);
-
-  function changeProvider(next: ChatProvider) {
-    setProvider(next);
-    setError(null);
-    saveMeetingChatProvider(next);
-  }
+  const { provider, label, loading, connection } = useMeetingAi();
+  const canAsk = !busy && provider !== null && connection.status === 'ready';
 
   useEffect(() => {
     const load = () => setPrompts(loadPrompts());
@@ -88,7 +69,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
 
   const ask = async (question: string) => {
     const q = question.trim();
-    if (!q || !canAsk) return;
+    if (!q || !canAsk || !provider) return;
     showConversation();
     setError(null);
     setInput('');
@@ -96,7 +77,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
     setTurns([...history, { role: 'user', text: q }]);
     setBusy(true);
     try {
-      const answer = await askMeeting({ question: q, transcript: await getTranscript(), notes, title, attendees, history, model, provider, finished });
+      const answer = await askMeeting({ question: q, transcript: await getTranscript(), notes, title, attendees, history, provider, finished });
       setTurns(t => [...t, { role: 'assistant', text: answer }]);
     } catch (e) {
       setTurns(history);
@@ -198,30 +179,25 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
           aria-label="Ask about this meeting"
           autoFocus={big}
         />
-        <select
-          value={provider}
-          onChange={e => changeProvider(e.target.value as ChatProvider)}
-          disabled={!loadedProvider || busy || connection.signingIn}
-          className="rounded-md bg-transparent px-1 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-60"
-          aria-label="AI provider"
-        >
-          <option value="claude">Claude</option>
-          <option value="chatgpt">ChatGPT</option>
-        </select>
-        {!usingChatGPT && (
-          <select
-            value={model}
-            onChange={e => setModel(e.target.value as ChatModel)}
-            className="rounded-md bg-transparent px-1 py-1 text-xs text-gray-500 hover:bg-gray-100"
-            aria-label="Answer speed"
-          >
-            {MODELS.map(m => (
-              <option key={m.value} value={m.value}>
-                {m.label}
-              </option>
-            ))}
-          </select>
-        )}
+        <Dialog>
+          <DialogTrigger asChild>
+            <button
+              type="button"
+              disabled={loading || busy}
+              className="shrink-0 rounded-md px-1.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-60"
+              aria-label={loading ? 'Loading AI provider' : `Change Graphite AI provider (currently ${label})`}
+            >
+              {loading ? 'Loading AI…' : label}
+            </button>
+          </DialogTrigger>
+          <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>Graphite AI provider</DialogTitle>
+              <DialogDescription>Changes apply across Graphite.</DialogDescription>
+            </DialogHeader>
+            <AIProviderSettings />
+          </DialogContent>
+        </Dialog>
         {!big && !dock && (
           <button
             onClick={() => {
@@ -244,11 +220,19 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
           <ArrowUp className="h-4 w-4" />
         </button>
       </div>
-      {loadedProvider && <ChatProviderConnection provider={provider} connection={connection} />}
-      {(visible || expanded || usingChatGPT) && (
-        <p className="px-2 pb-1 pt-0.5 text-xs text-gray-600">
-          Sending shares your question, transcript, notes, meeting details and this chat history with {usingChatGPT ? 'ChatGPT via your signed-in account' : 'Claude via Claude Code'}.
-        </p>
+      {provider === 'local' && connection.status === 'missing' && (
+        <p className="px-2 pb-1 pt-0.5 text-xs text-gray-600">Open the provider settings above to download the local model.</p>
+      )}
+      {!loading && !provider && (
+        <p className="px-2 pb-1 pt-0.5 text-xs text-gray-600">Choose an AI provider above to use meeting chat with this setup.</p>
+      )}
+      {(provider === 'claude' || provider === 'chatgpt') && (
+        <>
+          <ChatProviderConnection provider={provider} connection={connection} />
+          <p className="px-2 pb-1 pt-0.5 text-xs text-gray-600">
+            Sending shares your question, transcript, notes, meeting details and this chat history with {label}.
+          </p>
+        </>
       )}
     </div>
   );

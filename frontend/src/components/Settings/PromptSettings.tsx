@@ -24,7 +24,7 @@ export function PromptSettings() {
       <div>
         <div className="font-medium">Quick questions</div>
         <div className="text-sm text-gray-600">
-          Buttons above the chat box during a meeting. Click one to send that question to the AI provider selected in chat.
+          Buttons above the chat box during a meeting. Click one to send that question to the AI provider selected in AI Setup.
         </div>
       </div>
       <ul className="space-y-2">

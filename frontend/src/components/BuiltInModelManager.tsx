@@ -31,14 +31,16 @@ interface DownloadProgressInfo {
 
 interface BuiltInModelManagerProps {
   selectedModel: string;
-  onModelSelect: (model: string) => void;
+  onModelSelect?: (model: string) => void;
   layout?: 'inline' | 'dialog';
+  onlyModel?: string;
 }
 
 export function BuiltInModelManager({
   selectedModel,
   onModelSelect,
   layout = 'inline',
+  onlyModel,
 }: BuiltInModelManagerProps) {
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -51,13 +53,14 @@ export function BuiltInModelManager({
     try {
       setIsLoading(true);
       const data = (await invoke('builtin_ai_list_models')) as ModelInfo[];
-      setModels(data);
+      const visibleModels = onlyModel ? data.filter(model => model.name === onlyModel) : data;
+      setModels(visibleModels);
 
       // Auto-select first available model if none selected
-      if (data.length > 0 && !selectedModel) {
-        const firstAvailable = data.find((m) => m.status.type === 'available');
+      if (!onlyModel && visibleModels.length > 0 && !selectedModel) {
+        const firstAvailable = visibleModels.find((m) => m.status.type === 'available');
         if (firstAvailable) {
-          onModelSelect(firstAvailable.name);
+          onModelSelect?.(firstAvailable.name);
         }
       }
     } catch (error) {
@@ -71,14 +74,12 @@ export function BuiltInModelManager({
 
   useEffect(() => {
     fetchModels();
-  }, []);
+  }, [onlyModel]);
 
   // Listen for download progress events
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-
-    const setupListener = async () => {
-      unlisten = await listen('builtin-ai-download-progress', (event: any) => {
+    const setupListener = () =>
+      listen('builtin-ai-download-progress', (event: any) => {
         const { model, progress, downloaded_mb, total_mb, speed_mbps, status } = event.payload;
 
         // Update percentage progress
@@ -186,17 +187,11 @@ export function BuiltInModelManager({
           // Don't show error toast here - DownloadProgressToast already handles it
           // Don't call fetchModels() - it would overwrite error status with not_downloaded
         }
-      });
-    };
+      }).catch(() => undefined);
 
-    setupListener();
-
-    return () => {
-      if (unlisten) {
-        unlisten();
-      }
-    };
-  }, []);
+    const subscription = setupListener();
+    return () => { void subscription.then(unlisten => unlisten?.()).catch(() => {}); };
+  }, [onlyModel]);
 
   const downloadModel = async (modelName: string) => {
     try {
@@ -277,9 +272,7 @@ export function BuiltInModelManager({
 
   return (
     <div>
-      <div className="flex items-center justify-between mb-4">
-        <h4 className="text-sm font-bold">Built-in AI Models</h4>
-      </div>
+      {!onlyModel && <h4 className="mb-4 text-sm font-bold">Built-in AI Models</h4>}
 
       <div
         className={cn(
@@ -307,11 +300,11 @@ export function BuiltInModelManager({
                 selectedModel === model.name
                   ? 'ring-2 ring-gray-800 border-gray-800'
                   : 'border-gray-200 hover:border-gray-300',
-                isAvailable && !modelIsDownloading && 'cursor-pointer'
+                !onlyModel && isAvailable && !modelIsDownloading && 'cursor-pointer'
               )}
               onClick={() => {
-                if (isAvailable && !modelIsDownloading) {
-                  onModelSelect(model.name);
+                if (!onlyModel && isAvailable && !modelIsDownloading) {
+                  onModelSelect?.(model.name);
                 }
               }}
             >
@@ -326,7 +319,7 @@ export function BuiltInModelManager({
                           <span className="h-2 w-2 rounded-full bg-green-600"></span>
                           Ready
                         </span>
-                        {selectedModel === model.name && (
+                        {!onlyModel && selectedModel === model.name && (
                           <span className="shrink-0 rounded bg-blue-100 px-2 py-0.5 text-xs font-medium text-blue-700">
                             Selected
                           </span>

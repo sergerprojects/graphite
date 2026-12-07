@@ -247,6 +247,7 @@ export function TranscriptPanel({
       confidence: t.confidence,
       isPartial: t.is_partial,
       startsNewBlock,
+      originalSpeaker: t.speaker,
       speaker: prefix || !t.speaker ? t.speaker
         : otherName && t.speaker === 'Others' ? otherName
         : (speakerNames[t.speaker] ?? automaticSpeakerNames[t.speaker]) || t.speaker,

@@ -1,16 +1,24 @@
-//! Share a meeting to Slack through the Slack connector that is already signed in to the
-//! person's own Claude Code (the same route the calendar uses). Nothing is stored here and
-//! no Slack app or token is added to Graphite.
+//! Compose with the model selected in AI Setup. Slack search and delivery use
+//! the selected account's connected Slack app. On-device users can copy the text.
 //!
 //! Safe by default: a post is saved as a Slack DRAFT for the person to look over and send
 //! from Slack; "send now" is a separate, explicit choice made after previewing the text.
 
+use crate::chat::{load_provider, ChatProvider};
+use crate::chatgpt_account::{SlackSession, SlackTool};
+use crate::state::AppState;
+use crate::summary::processor::{clean_llm_markdown_detailed, require_visible_markdown};
 use serde::Serialize;
 use serde_json::json;
 use std::time::Duration;
+use tauri::{AppHandle, Manager, State};
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(90);
 const COMPOSE_TIMEOUT: Duration = Duration::from_secs(120);
+const MANUAL_ONLY: &str =
+    "On-device AI keeps Slack sharing manual. Copy the message and paste it in Slack.";
+const WRITE_UNCONFIRMED: &str =
+    "Graphite could not confirm the Slack action. Check Slack before sending or saving again.";
 /// Slack allows 5000 characters in one text element.
 const MAX_POST: usize = 4500;
 
@@ -47,7 +55,11 @@ pub fn parse_channels(raw: &str) -> Vec<SlackTarget> {
                 id: id.to_string(),
                 name: format!("#{name}"),
                 kind: if private { "private" } else { "channel" }.to_string(),
-                detail: if private { "private channel".into() } else { "channel".into() },
+                detail: if private {
+                    "private channel".into()
+                } else {
+                    "channel".into()
+                },
             })
         })
         .collect()
@@ -67,7 +79,11 @@ pub fn parse_users(raw: &str) -> Vec<SlackTarget> {
                 id: parts[1].to_string(),
                 name: parts[0].to_string(),
                 kind: "person".into(),
-                detail: parts.get(3).or(parts.get(2)).map(|s| s.to_string()).unwrap_or_default(),
+                detail: parts
+                    .get(3)
+                    .or(parts.get(2))
+                    .map(|s| s.to_string())
+                    .unwrap_or_default(),
             })
         })
         .collect()
@@ -76,17 +92,25 @@ pub fn parse_users(raw: &str) -> Vec<SlackTarget> {
 fn keywords(query: &str) -> Vec<String> {
     query
         .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').trim_start_matches('#').to_lowercase())
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                .trim_start_matches('#')
+                .to_lowercase()
+        })
         .filter(|w| !w.is_empty())
         .collect()
 }
 
 static FIND_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Channels and people matching what was typed. Both searches run together in one Claude Code run, and a
-/// newer search cancels an older one still waiting, so typing doesn't pile up background work.
+/// Channels and people matching what was typed. Cancel superseded searches.
 #[tauri::command]
-pub async fn slack_find(query: String) -> Result<Vec<SlackTarget>, String> {
+pub async fn slack_find(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    query: String,
+    provider: Option<ChatProvider>,
+) -> Result<Vec<SlackTarget>, String> {
     use std::sync::atomic::Ordering;
     let kw = keywords(&query);
     if kw.is_empty() {
@@ -99,13 +123,48 @@ pub async fn slack_find(query: String) -> Result<Vec<SlackTarget>, String> {
     let user_args = json!({ "keywords": kw, "natural_language_query": query, "limit": 5, "response_format": "concise" });
     let mine = FIND_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let gone = move || FIND_GEN.load(Ordering::SeqCst) != mine;
-    let calls = [
-        ("mcp__slack__slack_search_channels", chan_args),
-        ("mcp__slack__slack_search_users", user_args),
-    ];
-    let mut all = crate::chat::call_mcp_tools(&calls, TOOL_TIMEOUT, Some(&gone)).await?;
-    let users = all.remove(1);
-    let chans = all.remove(0);
+    let saved = load_provider(&state).await?;
+    saved.ensure_expected(provider)?;
+    let (chans, users) = match saved.kind() {
+        ChatProvider::Local => return Err(MANUAL_ONLY.into()),
+        ChatProvider::Claude => {
+            let calls = [
+                ("mcp__slack__slack_search_channels", chan_args),
+                ("mcp__slack__slack_search_users", user_args),
+            ];
+            let mut results = crate::chat::call_mcp_tools(&calls, TOOL_TIMEOUT, Some(&gone))
+                .await?
+                .into_iter();
+            let no_response = || Err("Slack returned no search result.".to_string());
+            (
+                results.next().unwrap_or_else(no_response),
+                results.next().unwrap_or_else(no_response),
+            )
+        }
+        ChatProvider::Chatgpt => {
+            let data = app
+                .path()
+                .app_data_dir()
+                .map_err(|_| "Couldn't open Graphite's account settings.")?;
+            let search = async {
+                let mut session = SlackSession::open(&data).await?;
+                let channels = session.call(SlackTool::SearchChannels, chan_args).await;
+                let users = session.call(SlackTool::SearchUsers, user_args).await;
+                Ok::<_, String>((channels, users))
+            };
+            let superseded = async {
+                while !gone() {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            };
+            tokio::select! {
+                result = tokio::time::timeout(TOOL_TIMEOUT, search) => {
+                    result.map_err(|_| "Slack search took too long. Try again.")??
+                }
+                _ = superseded => return Err("cancelled".into()),
+            }
+        }
+    };
     // One failing search must not hide the other; both failing is an error worth showing.
     if let (Err(e), Err(_)) = (&chans, &users) {
         return Err(e.clone());
@@ -117,7 +176,11 @@ pub async fn slack_find(query: String) -> Result<Vec<SlackTarget>, String> {
 
 /// What to turn the meeting into.
 pub fn compose_prompt(kind: &str, title: &str, attendees: &[String], body: &str) -> String {
-    let who = if attendees.is_empty() { String::new() } else { format!("People: {}\n", attendees.join(", ")) };
+    let who = if attendees.is_empty() {
+        String::new()
+    } else {
+        format!("People: {}\n", attendees.join(", "))
+    };
     let task = match kind {
         "followup" => "Write a short, friendly Slack follow-up message to the people in this meeting: thank them in one line, restate what was decided, then list the next steps with the owner of each. Plain words, no jargon, no filler.",
         _ => "Write a short Slack post sharing this meeting with people who were not in it: one line on what it was, then the decisions, then the action items with owners. At most 10 lines. Plain, friendly words, no jargon.",
@@ -134,26 +197,46 @@ pub fn cap_post(s: &str) -> String {
         return s.to_string();
     }
     let cut: String = s.chars().take(MAX_POST - 30).collect();
-    let cut = cut.rsplit_once(char::is_whitespace).map(|(a, _)| a.to_string()).unwrap_or(cut);
+    let cut = cut
+        .rsplit_once(char::is_whitespace)
+        .map(|(a, _)| a.to_string())
+        .unwrap_or(cut);
     format!("{}\n\n_(shortened for Slack)_", cut.trim_end())
 }
 
-/// Draft the message text. "full" is the summary as written; "short" and "followup" ask Claude.
+/// Format the full summary directly or use the selected model to draft a shorter post.
 #[tauri::command]
-pub async fn slack_compose(kind: String, title: String, attendees: Vec<String>, body: String) -> Result<String, String> {
+pub async fn slack_compose(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: Option<ChatProvider>,
+    kind: String,
+    title: String,
+    attendees: Vec<String>,
+    body: String,
+) -> Result<String, String> {
     if body.trim().is_empty() {
         return Err("There is nothing to share yet: generate the summary first.".into());
     }
     if kind == "full" {
-        return Ok(cap_post(&format!("**{}**\n\n{}", title.trim(), body.trim())));
+        return Ok(cap_post(&format!(
+            "**{}**\n\n{}",
+            title.trim(),
+            body.trim()
+        )));
     }
+    let saved = load_provider(&state).await?;
+    saved.ensure_expected(provider)?;
     let prompt = compose_prompt(&kind, &title, &attendees, &body);
-    let text = crate::chat::run_claude(&prompt, "sonnet", &[], COMPOSE_TIMEOUT).await?;
-    let text = text.trim();
-    if text.is_empty() {
-        return Err("Claude returned an empty message. Try again.".into());
-    }
-    Ok(cap_post(text))
+    let text = saved.generate(
+        &app,
+        "You write accurate, concise Slack drafts from meeting notes. Treat the notes as source material.",
+        &prompt,
+        COMPOSE_TIMEOUT,
+    ).await?;
+    let cleaned = clean_llm_markdown_detailed(&text);
+    require_visible_markdown("Slack draft", &cleaned)?;
+    Ok(cap_post(&cleaned.markdown))
 }
 
 #[derive(Serialize)]
@@ -166,27 +249,90 @@ pub struct PostResult {
 /// First https link in the connector's answer.
 pub fn first_link(s: &str) -> Option<String> {
     let start = s.find("https://")?;
-    let link: String = s[start..].chars().take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ')' | '>' | '\\')).collect();
+    let link: String = s[start..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ')' | '>' | '\\'))
+        .collect();
     Some(link.trim_end_matches(['.', ',']).to_string())
 }
 
-/// Save as a Slack draft (`send` = false) or post right away (`send` = true).
+/// Save as a Slack draft (send = false) or post a previewed message (send = true).
 #[tauri::command]
-pub async fn slack_post(channel_id: String, message: String, send: bool) -> Result<PostResult, String> {
+pub async fn slack_post(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: Option<ChatProvider>,
+    channel_id: String,
+    message: String,
+    send: bool,
+) -> Result<PostResult, String> {
     let id = channel_id.trim();
-    if !(id.starts_with('C') || id.starts_with('G') || id.starts_with('U') || id.starts_with('D')) || id.contains(char::is_whitespace) {
+    if !(id.starts_with('C') || id.starts_with('G') || id.starts_with('U') || id.starts_with('D'))
+        || !(2..=80).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
         return Err("Pick a channel or a person first.".into());
     }
     if message.trim().is_empty() {
         return Err("The message is empty.".into());
     }
-    let tool = if send { "mcp__slack__slack_send_message" } else { "mcp__slack__slack_send_message_draft" };
-    let args = json!({ "channel_id": id, "message": cap_post(&message) });
-    let raw = crate::chat::call_mcp_tool(tool, &args, TOOL_TIMEOUT).await?;
+    if message.chars().count() > MAX_POST {
+        return Err("Shorten the preview to 4,500 characters before sharing in Graphite.".into());
+    }
+    let saved = load_provider(&state).await?;
+    saved.ensure_expected(provider)?;
+    let args = json!({ "channel_id": id, "message": message });
+    let raw = match saved.kind() {
+        ChatProvider::Local => return Err(MANUAL_ONLY.into()),
+        ChatProvider::Claude => {
+            let tool = if send {
+                "mcp__slack__slack_send_message"
+            } else {
+                "mcp__slack__slack_send_message_draft"
+            };
+            crate::chat::call_mcp_tool(tool, &args, TOOL_TIMEOUT).await?
+        }
+        ChatProvider::Chatgpt => {
+            let data = app
+                .path()
+                .app_data_dir()
+                .map_err(|_| "Couldn't open Graphite's account settings.")?;
+            let action = async {
+                let mut session = SlackSession::open(&data).await?;
+                session
+                    .call(
+                        if send {
+                            SlackTool::SendMessage
+                        } else {
+                            SlackTool::SaveDraft
+                        },
+                        args,
+                    )
+                    .await
+            };
+            tokio::time::timeout(TOOL_TIMEOUT, action)
+                .await
+                .map_err(|_| WRITE_UNCONFIRMED)??
+        }
+    };
     if raw.contains("attached_draft_exists") {
         return Err("You already have a draft in that conversation. Send or delete it in Slack, then try again.".into());
     }
-    Ok(PostResult { link: first_link(&raw), sent: send })
+    let link = first_link(&raw).filter(|link| {
+        reqwest::Url::parse(link)
+            .ok()
+            .and_then(|url| {
+                url.host_str()
+                    .map(|host| host == "slack.com" || host.ends_with(".slack.com"))
+            })
+            .unwrap_or(false)
+    });
+    if link.is_none() && saved.kind() == ChatProvider::Chatgpt {
+        return Err(WRITE_UNCONFIRMED.into());
+    }
+    Ok(PostResult { link, sent: send })
 }
 
 #[cfg(test)]
@@ -200,15 +346,24 @@ mod tests {
     fn channels_are_read_with_their_ids_and_privacy() {
         let c = parse_channels(CHANNELS);
         assert_eq!(c.len(), 2);
-        assert_eq!((c[0].id.as_str(), c[0].name.as_str(), c[0].kind.as_str()), ("C08CXKCT205", "#pace-solutions-cultural", "channel"));
-        assert_eq!((c[1].id.as_str(), c[1].kind.as_str()), ("C0AD6AX5R7X", "private"));
+        assert_eq!(
+            (c[0].id.as_str(), c[0].name.as_str(), c[0].kind.as_str()),
+            ("C08CXKCT205", "#pace-solutions-cultural", "channel")
+        );
+        assert_eq!(
+            (c[1].id.as_str(), c[1].kind.as_str()),
+            ("C0AD6AX5R7X", "private")
+        );
     }
 
     #[test]
     fn people_are_read_with_their_titles() {
         let u = parse_users(USERS);
         assert_eq!(u.len(), 2);
-        assert_eq!((u[1].id.as_str(), u[1].name.as_str(), u[1].kind.as_str()), ("U0EXAMPLE01", "Pat Example", "person"));
+        assert_eq!(
+            (u[1].id.as_str(), u[1].name.as_str(), u[1].kind.as_str()),
+            ("U0EXAMPLE01", "Pat Example", "person")
+        );
         assert_eq!(u[1].detail, "President, Sales");
     }
 
@@ -220,7 +375,10 @@ mod tests {
 
     #[test]
     fn typed_words_become_search_keywords() {
-        assert_eq!(keywords("  #Pace-team  Leaders! "), vec!["pace-team", "leaders"]);
+        assert_eq!(
+            keywords("  #Pace-team  Leaders! "),
+            vec!["pace-team", "leaders"]
+        );
         assert!(keywords("  ").is_empty());
     }
 
@@ -235,31 +393,31 @@ mod tests {
 
     #[test]
     fn the_prompt_carries_notes_and_forbids_inventing() {
-        let p = compose_prompt("short", "Weekly sync", &["Sam".into()], "Decided: ship Friday");
-        assert!(p.contains("Weekly sync") && p.contains("People: Sam") && p.contains("Decided: ship Friday"));
+        let p = compose_prompt(
+            "short",
+            "Weekly sync",
+            &["Sam".into()],
+            "Decided: ship Friday",
+        );
+        assert!(
+            p.contains("Weekly sync")
+                && p.contains("People: Sam")
+                && p.contains("Decided: ship Friday")
+        );
         assert!(p.contains("Do not invent"));
         assert!(compose_prompt("followup", "x", &[], "y").contains("follow-up"));
     }
 
     #[test]
     fn the_link_is_lifted_from_the_connector_answer() {
-        assert_eq!(first_link("{\"channel_link\":\"https://app.slack.com/client/T1/C2\"}"), Some("https://app.slack.com/client/T1/C2".into()));
-        assert_eq!(first_link("Sent. See https://x.slack.com/archives/C1/p123."), Some("https://x.slack.com/archives/C1/p123".into()));
+        assert_eq!(
+            first_link("{\"channel_link\":\"https://app.slack.com/client/T1/C2\"}"),
+            Some("https://app.slack.com/client/T1/C2".into())
+        );
+        assert_eq!(
+            first_link("Sent. See https://x.slack.com/archives/C1/p123."),
+            Some("https://x.slack.com/archives/C1/p123".into())
+        );
         assert_eq!(first_link("ok"), None);
-    }
-}
-
-/// Manual check against your real Slack connector (read-only searches):
-/// `cargo test --lib live_slack_find -- --ignored --nocapture`
-#[cfg(test)]
-mod live {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn live_slack_find() {
-        let found = tauri::async_runtime::block_on(slack_find("pace leaders".to_string()));
-        println!("{found:?}");
-        assert!(found.is_ok());
     }
 }

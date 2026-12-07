@@ -289,7 +289,11 @@ pub(crate) async fn generate_summary(
         let run = async {
             let timeout = std::time::Duration::from_secs(600);
             if provider == &LLMProvider::ClaudeCode {
-                crate::chat::run_claude(&prompt, "sonnet", &[], timeout).await
+                let model = match model_name {
+                    "haiku" | "sonnet" | "opus" => model_name,
+                    _ => return Err("Choose a Claude model in Graphite Settings → AI Setup.".into()),
+                };
+                crate::chat::run_claude(&prompt, model, &[], timeout).await
             } else {
                 let data = app_data_dir.ok_or("Couldn't open Graphite's account settings.")?;
                 crate::chatgpt_account::run(&prompt, data, timeout).await

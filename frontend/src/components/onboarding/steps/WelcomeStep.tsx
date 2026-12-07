@@ -24,8 +24,8 @@ export function WelcomeStep() {
     },
     {
       icon: MessageSquare,
-      title: 'Try meeting chat',
-      detail: 'Optional. Connect Claude or ChatGPT and ask about a fictional meeting.',
+      title: 'Set up Graphite AI',
+      detail: 'Optional. Use AI on this device or connect Claude or ChatGPT and try a fictional question.',
     },
     {
       icon: CalendarDays,

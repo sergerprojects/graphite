@@ -1,42 +1,56 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import type { ChatProvider, ChatProviderStatus } from '../../src/lib/chat';
+import type { ChatProvider, ChatProviderStatus, MeetingAiProvider } from '../../src/lib/chat';
 
+import type { ModelConfig } from '../../src/services/configService';
+
+const originalConfig = { ...await import('../../src/contexts/ConfigContext') };
 const previousChat = { ...await import('../../src/lib/chat') };
 let renderer: ReactTestRenderer | undefined;
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
 const preferences = new Map<string, string>();
+const localModel: ModelConfig = { provider: 'builtin-ai', model: 'qwen3.5:4b', whisperModel: 'base' };
+const cloudModel: ModelConfig = { provider: 'chatgpt', model: 'default', whisperModel: 'base' };
+let savedConfig: ModelConfig;
+let configLoading: boolean;
+const config = { ...originalConfig, useConfig: () => ({ modelConfig: savedConfig, isModelConfigLoading: configLoading }) };
+let localStatus: ChatProviderStatus;
 let chatgptStatus: ChatProviderStatus;
 let failSignIn: boolean;
 const getTranscript = mock(async () => 'Fictional transcript');
 const invoke = mock(async (command: string, args?: Record<string, unknown>) => {
-  if (command === 'chat_provider_status') return args?.provider === 'chatgpt' ? chatgptStatus : 'ready';
+  if (command === 'chat_provider_status') return args?.provider === 'chatgpt' ? chatgptStatus : args?.provider === 'local' ? localStatus : 'ready';
   if (command === 'chat_provider_sign_in') {
     if (failSignIn) throw new Error('Fictional native error');
     chatgptStatus = 'ready';
     return;
   }
   if (command === 'open_external') return;
-  if (command === 'meeting_chat') return args?.provider === 'chatgpt' ? 'ChatGPT answer' : 'Claude answer';
+  if (command === 'meeting_chat') return args?.provider === 'chatgpt' ? 'ChatGPT answer' : 'Local answer';
   throw new Error(`Unexpected command: ${command}`);
 });
 const chat = {
   ...previousChat,
-  chatProviderStatus: (provider: ChatProvider) => invoke('chat_provider_status', { provider }),
+  chatProviderStatus: (provider: MeetingAiProvider) => invoke('chat_provider_status', { provider }),
   signInChatProvider: (provider: ChatProvider) => invoke('chat_provider_sign_in', { provider }),
   openExternal: (url: string) => invoke('open_external', { url }),
   askMeeting: (args: Parameters<typeof previousChat.askMeeting>[0]) => invoke('meeting_chat', args),
 };
 mock.module('../../src/lib/chat', () => chat);
+mock.module('../../src/contexts/ConfigContext', () => config);
 const { LiveChat } = await import('../../src/components/Live/LiveChat');
 
 beforeEach(() => {
+  savedConfig = localModel;
+  configLoading = false;
+  localStatus = 'ready';
   chatgptStatus = 'ready';
   failSignIn = false;
   preferences.clear();
   invoke.mockClear();
   getTranscript.mockClear();
   mock.module('../../src/lib/chat', () => chat);
+  mock.module('../../src/contexts/ConfigContext', () => config);
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: Object.assign(new EventTarget(), {
@@ -52,23 +66,26 @@ afterEach(async () => {
   if (renderer) await act(async () => renderer?.unmount());
   renderer = undefined;
   mock.module('../../src/lib/chat', () => previousChat);
+  mock.module('../../src/contexts/ConfigContext', () => originalConfig);
   if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
   else Reflect.deleteProperty(globalThis, 'window');
 });
 
+function meetingChat(finished = false) {
+  return (
+    <LiveChat
+      title="Fictional meeting"
+      attendees={['Example Person']}
+      getTranscript={getTranscript}
+      notes="Fictional notes"
+      finished={finished}
+      dock={finished ? undefined : { open: true, onOpenChange: () => {}, toggleRef: { current: null } }}
+    />
+  );
+}
+
 async function render(finished = false) {
-  await act(async () => {
-    renderer = create(
-      <LiveChat
-        title="Fictional meeting"
-        attendees={['Example Person']}
-        getTranscript={getTranscript}
-        notes="Fictional notes"
-        finished={finished}
-        dock={finished ? undefined : { open: true, onOpenChange: () => {}, toggleRef: { current: null } }}
-      />,
-    );
-  });
+  await act(async () => { renderer = create(meetingChat(finished)); });
 }
 
 function control(label: string) {
@@ -83,56 +100,51 @@ async function send() {
   await act(async () => await control('Send').props.onClick());
 }
 
-describe('meeting chat provider', () => {
-  test('defaults to Claude, retains speed and draft, and switches only on an explicit send', async () => {
+describe('meeting chat uses the saved Graphite AI provider', () => {
+  test('ignores the old chat preference, keeps the draft, and sends only by explicit action', async () => {
+    preferences.set('graphite.meetingChatProvider', 'chatgpt');
     await render();
-    expect(control('AI provider').props.value).toBe('claude');
-    expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(['chat_provider_status']);
-    await change('Answer speed', 'haiku');
+    expect(control('Change Graphite AI provider (currently On this device)')).toBeDefined();
+    expect(invoke).toHaveBeenLastCalledWith('chat_provider_status', { provider: 'local' });
     await change('Ask about this meeting', 'First question');
     await send();
     expect(invoke).toHaveBeenLastCalledWith('meeting_chat', expect.objectContaining({
-      provider: 'claude', model: 'haiku', question: 'First question', finished: false,
+      provider: 'local', question: 'First question', finished: false,
     }));
+    expect(invoke.mock.lastCall?.[1]).not.toHaveProperty('model');
 
     await change('Ask about this meeting', 'Keep this draft');
-    await change('AI provider', 'chatgpt');
-    expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(['chat_provider_status', 'meeting_chat', 'chat_provider_status']);
+    savedConfig = cloudModel;
+    await act(async () => renderer!.update(meetingChat()));
     expect(getTranscript).toHaveBeenCalledTimes(1);
     expect(control('Ask about this meeting').props.value).toBe('Keep this draft');
-    expect(renderer!.root.findAllByProps({ 'aria-label': 'Answer speed' })).toHaveLength(0);
-    const disclosure = JSON.stringify(renderer!.toJSON());
-    expect(disclosure).toContain('ChatGPT via your signed-in account');
-    expect(disclosure).toContain('chat history');
+    expect(control('Change Graphite AI provider (currently ChatGPT)')).toBeDefined();
+    expect(renderer!.root.findAllByType('p').map(node => node.children.join('')).join(' ')).toContain('this chat history with ChatGPT');
 
     await send();
     expect(invoke).toHaveBeenLastCalledWith('meeting_chat', expect.objectContaining({
       provider: 'chatgpt', question: 'Keep this draft', transcript: 'Fictional transcript', notes: 'Fictional notes',
-      history: [{ role: 'user', text: 'First question' }, { role: 'assistant', text: 'Claude answer' }],
+      history: [{ role: 'user', text: 'First question' }, { role: 'assistant', text: 'Local answer' }],
     }));
-    await change('AI provider', 'claude');
-    expect(control('Answer speed').props.value).toBe('haiku');
-    expect(getTranscript).toHaveBeenCalledTimes(2);
   });
 
-  test('signs in by request and keeps the saved meeting draft until an explicit send', async () => {
+  test('saved chat waits for an explicitly configured account to be signed in', async () => {
+    savedConfig = cloudModel;
     chatgptStatus = 'signed_out';
     await render(true);
     await change('Ask about this meeting', 'Saved meeting question');
-    await change('AI provider', 'chatgpt');
     expect(control('Send').props.disabled).toBe(true);
     await send();
     expect(getTranscript).not.toHaveBeenCalled();
 
-    const signIn = () => clickButton('Sign in to ChatGPT');
     failSignIn = true;
-    await signIn();
+    await clickButton('Sign in to ChatGPT');
     expect(renderer!.root.findByProps({ role: 'alert' }).props.children).toContain('finish signing in');
     expect(control('Send').props.disabled).toBe(true);
 
     failSignIn = false;
-    await signIn();
-    expect(invoke.mock.calls.slice(-2).map(([command, payload]) => [command, payload])).toEqual([
+    await clickButton('Sign in to ChatGPT');
+    expect(invoke.mock.calls.slice(-2)).toEqual([
       ['chat_provider_sign_in', { provider: 'chatgpt' }],
       ['chat_provider_status', { provider: 'chatgpt' }],
     ]);
@@ -144,28 +156,34 @@ describe('meeting chat provider', () => {
     }));
   });
 
-  test('offers the official desktop download without opening it on provider selection', async () => {
-    chatgptStatus = 'missing';
+  test('blocks sends during saved config loading and without the local model', async () => {
+    configLoading = true;
+    localStatus = 'missing';
     await render();
-    await change('AI provider', 'chatgpt');
-    expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(['chat_provider_status', 'chat_provider_status']);
-    await clickButton('Get ChatGPT');
-    expect(invoke).toHaveBeenLastCalledWith('open_external', { url: 'https://chatgpt.com/download' });
+    await change('Ask about this meeting', 'Unsent question');
+    await send();
+    expect(invoke).not.toHaveBeenCalled();
+
+    configLoading = false;
+    await act(async () => renderer!.update(meetingChat()));
+    expect(control('Send').props.disabled).toBe(true);
+    await send();
+    expect(invoke.mock.calls).toEqual([['chat_provider_status', { provider: 'local' }]]);
     expect(getTranscript).not.toHaveBeenCalled();
   });
 
-  test('remembers an explicit provider across meetings without carrying questions or history', async () => {
+  test('keeps the expected provider while waiting for the transcript', async () => {
+    let resolveTranscript!: (transcript: string) => void;
+    getTranscript.mockImplementationOnce(() => new Promise(resolve => { resolveTranscript = resolve; }));
     await render();
-    await change('Ask about this meeting', 'Previous unsent question');
-    await change('AI provider', 'chatgpt');
-    await act(async () => renderer!.unmount());
-    invoke.mockClear();
+    await change('Ask about this meeting', 'Question submitted to local AI');
+    let pending!: Promise<void>;
+    await act(async () => { pending = control('Send').props.onClick(); });
 
-    await render(true);
-    expect(control('AI provider').props.value).toBe('chatgpt');
-    expect(control('Ask about this meeting').props.value).toBe('');
-    expect(invoke.mock.calls).toEqual([['chat_provider_status', { provider: 'chatgpt' }]]);
-    expect(getTranscript).not.toHaveBeenCalled();
+    savedConfig = cloudModel;
+    await act(async () => renderer!.update(meetingChat()));
+    await act(async () => { resolveTranscript('Fictional transcript'); await pending; });
+    expect(invoke).toHaveBeenLastCalledWith('meeting_chat', expect.objectContaining({ provider: 'local' }));
   });
 });
 

@@ -24,7 +24,7 @@ export interface CalendarEvent {
 export interface CalendarStatus {
   enabled: boolean;
   reason: string | null;
-  source?: 'ical' | 'google' | 'claude' | 'chatgpt' | null;
+  source?: 'ical' | 'google' | 'claude' | 'chatgpt' | 'apple' | null;
 }
 
 export const CALENDAR_MEETING_STARTING_EVENT = 'calendar-meeting-starting';
@@ -246,6 +246,20 @@ export async function connectCalendar(): Promise<CalendarCheck> {
 }
 
 /** Checks the ChatGPT connected app and switches only after the first calendar read. */
+export interface AppleCalendarChoice {
+  id: string;
+  name: string;
+  account: string;
+}
+
+export async function listAppleCalendars(): Promise<AppleCalendarChoice[]> {
+  return invoke('calendar_list_apple');
+}
+
+export async function connectAppleCalendar(id: string): Promise<CalendarStatus> {
+  return invoke('calendar_connect_apple', { id });
+}
+
 export async function connectChatGptCalendar(): Promise<CalendarStatus> {
   return invoke<CalendarStatus>('calendar_connect_chatgpt');
 }

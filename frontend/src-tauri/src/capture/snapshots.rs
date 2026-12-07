@@ -39,6 +39,88 @@ pub fn stage_in_pixels(window: [f64; 4], stage: [f64; 4], pic_w: usize, pic_h: u
     (x as usize, y as usize, (stage[2] * sx) as usize, (stage[3] * sy) as usize)
 }
 
+enum ShareCrop {
+    Clear([f64; 4]),
+    Recovered([f64; 4]),
+    TileOverlap,
+    NoShare,
+}
+
+/// Find the largest rectangle in the reported stage that excludes every known tile.
+/// Search tile edges in both directions, so a right-side tile cannot make us
+/// discard the usable area above a multi-row gallery.
+fn largest_clear_stage(stage: [f64; 4], tiles: &[active::Tile]) -> Option<[f64; 4]> {
+    const MARGIN: f64 = 2.0;
+    let [left, top, width, height] = stage;
+    let (right, bottom) = (left + width, top + height);
+    let mut blockers: Vec<_> = tiles.iter().filter_map(|tile| {
+        let [x, y, w, h] = tile.rect;
+        let rect = [
+            (x - MARGIN).max(left), (y - MARGIN).max(top),
+            (x + w + MARGIN).min(right), (y + h + MARGIN).min(bottom),
+        ];
+        (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
+    }).collect();
+    blockers.sort_by(|a, b| a[1].total_cmp(&b[1]));
+
+    let mut edges: Vec<_> = blockers.iter().flat_map(|r| [r[0], r[2]]).collect();
+    edges.extend([left, right]);
+    edges.sort_by(f64::total_cmp);
+    edges.dedup();
+
+    let mut best = None;
+    let mut best_area = 0.0;
+    for (i, &x0) in edges.iter().enumerate() {
+        for &x1 in &edges[i + 1..] {
+            let width = x1 - x0;
+            if width < 200.0 {
+                continue;
+            }
+            let mut gap_start = top;
+            let mut consider_gap = |y0: f64, y1: f64| {
+                let height = y1 - y0;
+                if height >= 150.0 && width * height > best_area {
+                    best_area = width * height;
+                    best = Some([x0, y0, width, height]);
+                }
+            };
+            for tile in blockers.iter().filter(|r| r[0] < x1 && r[2] > x0) {
+                consider_gap(gap_start, tile[1]);
+                gap_start = gap_start.max(tile[3]);
+            }
+            consider_gap(gap_start, bottom);
+        }
+    }
+    best
+}
+
+fn share_crop(stage: [f64; 4], tiles: &[active::Tile], controls_top: Option<f64>) -> ShareCrop {
+    let trim_controls = |mut region: [f64; 4]| {
+        if let Some(top) = controls_top {
+            let cut = region[1] + region[3] - top;
+            if top > region[1] + region[3] * 0.5 && cut > 0.0 && cut <= region[3] * 0.17 {
+                region[3] = (top - 2.0 - region[1]).max(0.0);
+            }
+        }
+        region
+    };
+    let strip_removed = active::without_tile_strip(stage, tiles);
+    let region = trim_controls(active::without_tiles(strip_removed, tiles));
+    let coverage = active::tile_coverage(region, tiles);
+    if region[2] > 0.0 && region[3] > 0.0 && coverage < 0.2 {
+        return ShareCrop::Clear(region);
+    }
+
+    // A share plus gallery can fool the strip heuristic. Look for a substantial
+    // tile-free area in the original stage before treating it as just the call.
+    if let Some(clear) = largest_clear_stage(stage, tiles).map(trim_controls) {
+        if clear[3] >= 150.0 && clear[2] * clear[3] >= 0.35 * stage[2] * stage[3] {
+            return ShareCrop::Recovered(clear);
+        }
+    }
+    if coverage >= 0.5 { ShareCrop::NoShare } else { ShareCrop::TileOverlap }
+}
+
 pub fn start(app: AppHandle<Wry>) {
     // Apple objects are not Send, so everything lives on one dedicated thread.
     let _ = std::thread::Builder::new()
@@ -136,29 +218,25 @@ async fn tick(app: &AppHandle<Wry>, dir: &Path, keeper: &mut Keeper) -> Result<b
     // The strip of people's tiles beside or under the share moves constantly and is not
     // the shared content: cut it off before looking for the content.
     let tiles = meet::meet_page(win).map(active::meet_tiles).unwrap_or_default();
-    let mut region = active::without_tile_strip(share.stage, &tiles);
-    // Then whatever tiles still reach into it, whatever shape the strip is (two columns of small
-    // tiles in a big call, a row, an L).
-    region = active::without_tiles(region, &tiles);
-    // The call-controls bar (and the reaction tray over it) floats over the bottom of the stage.
-    // It is a thin bar: a "bar" that would take more than a sixth of the stage is something else.
-    if let Some(top) = meet::controls_top(win) {
-        let cut = region[1] + region[3] - top;
-        if top > region[1] + region[3] * 0.5 && cut > 0.0 && cut <= region[3] * 0.17 {
-            region[3] = (top - 2.0 - region[1]).max(0.0);
+    let region = match share_crop(share.stage, &tiles, meet::controls_top(win)) {
+        ShareCrop::Clear(region) => {
+            super::trace::note("snapshot-crop", "standard crop clear");
+            region
         }
-    }
-    // Meet keeps its "Presentation" area in the page after a share ends, and then the stage
-    // is just the people. A presentation is content, not faces: skip it.
-    if active::tile_coverage(region, &tiles) >= 0.5 {
-        keeper.reset_picture();
-        return Ok(false);
-    }
-    // People's faces still inside what we are about to keep: not sure what this is, so keep nothing.
-    if active::tile_coverage(region, &tiles) >= 0.2 {
-        super::trace::note("snapshots", "people's tiles overlap the shared area; skipped this picture");
-        return Ok(true);
-    }
+        ShareCrop::Recovered(region) => {
+            super::trace::note("snapshot-crop", "found tile-free presentation area");
+            region
+        }
+        ShareCrop::NoShare => {
+            super::trace::note("snapshot-crop", "no substantial area outside participant tiles");
+            keeper.reset_picture();
+            return Ok(false);
+        }
+        ShareCrop::TileOverlap => {
+            super::trace::note("snapshot-crop", "participant tiles overlap presentation; skipped");
+            return Ok(true);
+        }
+    };
     let (px, py, pw, ph) = stage_in_pixels(wf, region, pic.w, pic.h);
     let page_pic = pic.crop(px, py, pw, ph);
     let from_page = page_pic.as_ref().and_then(|p| {
@@ -228,6 +306,54 @@ fn ocr_bytes(dir: &Path, png: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tile(rect: [f64; 4]) -> active::Tile {
+        active::Tile {
+            name: String::new(),
+            is_self: false,
+            classes: Default::default(),
+            area: rect[2] * rect[3],
+            rect,
+        }
+    }
+
+    #[test]
+    fn recovers_a_slide_above_a_deep_gallery_with_a_side_tile() {
+        let stage = [0.0, 0.0, 1500.0, 1000.0];
+        let mut tiles: Vec<_> = (0..6).flat_map(|column| {
+            (0..3).map(move |row| tile([250.0 * f64::from(column), 468.0 + 177.0 * f64::from(row), 244.0, 171.0]))
+        }).collect();
+        tiles.push(tile([1240.0, 0.0, 185.0, 462.0]));
+        let legacy = active::without_tiles(active::without_tile_strip(stage, &tiles), &tiles);
+        assert!(active::tile_coverage(legacy, &tiles) >= 0.5);
+
+        let ShareCrop::Recovered(region) = share_crop(stage, &tiles, None) else {
+            panic!("should recover the visible presentation above the gallery");
+        };
+        assert_eq!(region, [0.0, 0.0, 1238.0, 466.0]);
+        assert_eq!(active::tile_coverage(region, &tiles), 0.0);
+    }
+
+    #[test]
+    fn does_not_capture_a_full_gallery_or_its_thin_edge_gaps() {
+        let stage = [0.0, 0.0, 1200.0, 900.0];
+        let tiles: Vec<_> = (0..4).flat_map(|column| {
+            (0..4).map(move |row| tile([300.0 * f64::from(column), 225.0 * f64::from(row), 294.0, 219.0]))
+        }).collect();
+        assert!(matches!(share_crop(stage, &tiles, None), ShareCrop::NoShare));
+        assert!(largest_clear_stage(stage, &tiles).is_none());
+    }
+
+    #[test]
+    fn standard_presentation_crop_still_clears_the_bottom_row() {
+        let stage = [0.0, 0.0, 1200.0, 900.0];
+        let tiles: Vec<_> = (0..5).map(|i| tile([240.0 * f64::from(i), 724.0, 234.0, 170.0])).collect();
+        let ShareCrop::Clear(region) = share_crop(stage, &tiles, None) else {
+            panic!("the ordinary presentation crop should still work");
+        };
+        assert_eq!(region, [0.0, 0.0, 1200.0, 722.0]);
+        assert_eq!(active::tile_coverage(region, &tiles), 0.0);
+    }
 
     #[test]
     fn window_match_allows_small_differences() {

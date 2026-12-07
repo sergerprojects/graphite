@@ -32,5 +32,5 @@ ditto "$TMP/out/Graphite.app" "$APP"
 xattr -cr "$APP"
 
 echo "Done. Opening Graphite..."
-echo "Tip: summaries and chat use Claude Code (claude.com/claude-code). Install it and run 'claude' once to sign in."
+echo "Tip: new setups use on-device AI by default. Choose your provider in Settings > AI Setup and connect a calendar in Settings > Calendar if you like."
 open "$APP"

@@ -220,6 +220,46 @@ impl Session {
         }
     }
 
+    async fn discover_apps_tools(
+        &mut self,
+        thread_id: &str,
+        unavailable: &str,
+    ) -> Result<Value, String> {
+        let result = self
+            .request(
+                "mcpServerStatus/list",
+                json!({
+                    "serverName": APPS_SERVER,
+                    "threadId": thread_id,
+                    "detail": "toolsAndAuthOnly",
+                }),
+            )
+            .await
+            .map_err(|_| unavailable.to_owned())?;
+        result["data"]
+            .as_array()
+            .and_then(|servers| servers.iter().find(|server| server["name"] == APPS_SERVER))
+            .and_then(|server| server.get("tools"))
+            .filter(|tools| tools.is_object())
+            .cloned()
+            .ok_or_else(|| unavailable.to_owned())
+    }
+
+    async fn call_app(
+        &mut self,
+        thread_id: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value, String> {
+        self.request(
+            "mcpServer/tool/call",
+            json!({
+                "server": APPS_SERVER, "threadId": thread_id, "tool": tool, "arguments": arguments,
+            }),
+        )
+        .await
+    }
+
     async fn signed_in(&mut self) -> Result<bool, String> {
         let result = self
             .request("account/read", json!({ "refreshToken": false }))
@@ -382,7 +422,7 @@ pub async fn run(prompt: &str, app_data: &Path, timeout: Duration) -> Result<Str
     .map_err(|_| "ChatGPT took too long to answer. Try again.".to_string())?
 }
 
-const CALENDAR_SERVER: &str = "codex_apps";
+const APPS_SERVER: &str = "codex_apps";
 const CALENDAR_CONNECTOR_ID: &str = "connector_947e0d954944416db111db556030eea6";
 const CALENDAR_CONNECT: &str = "Connect Google Calendar in the ChatGPT Apps settings with your work Google account, then check again in Graphite. Your workspace may need to enable the app.";
 const CALENDAR_READ: &str = "ChatGPT could not read Google Calendar. Check that the Google Calendar app is connected to your work account.";
@@ -421,27 +461,9 @@ impl CalendarSession {
             .await?;
         // Discover only the built-in Apps server on this thread. Meeting chat disables Apps,
         // and this session never starts a model turn or grants tool approvals.
-        let result = session
-            .request(
-                "mcpServerStatus/list",
-                json!({
-                    "serverName": CALENDAR_SERVER,
-                    "threadId": thread_id,
-                    "detail": "toolsAndAuthOnly",
-                }),
-            )
-            .await
-            .map_err(|_| CALENDAR_CONNECT)?;
-        let tools = result["data"]
-            .as_array()
-            .and_then(|servers| {
-                servers
-                    .iter()
-                    .find(|server| server["name"] == CALENDAR_SERVER)
-            })
-            .and_then(|server| server.get("tools"))
-            .cloned()
-            .ok_or(CALENDAR_CONNECT)?;
+        let tools = session
+            .discover_apps_tools(&thread_id, CALENDAR_CONNECT)
+            .await?;
         Ok(Self {
             session,
             thread_id,
@@ -460,15 +482,7 @@ impl CalendarSession {
         }
         let response = self
             .session
-            .request(
-                "mcpServer/tool/call",
-                json!({
-                    "server": CALENDAR_SERVER,
-                    "threadId": self.thread_id,
-                    "tool": name,
-                    "arguments": arguments,
-                }),
-            )
+            .call_app(&self.thread_id, name, arguments)
             .await
             .map_err(|_| CALENDAR_READ)?;
         if response["isError"] == true {
@@ -480,6 +494,137 @@ impl CalendarSession {
             .cloned()
             .ok_or_else(|| CALENDAR_READ.into())
     }
+}
+
+const SLACK_CONNECTOR_ID: &str = "asdk_app_69a1d78e929881919bba0dbda1f6436d";
+const SLACK_CONNECT: &str = "Connect Slack to your work account in ChatGPT Apps, then try again. If the app is unavailable in your workspace, copy the message into Slack.";
+const SLACK_UNAVAILABLE: &str =
+    "ChatGPT could not open its Slack connection. Copy your message into Slack or try again later.";
+const SLACK_WRITE_UNCONFIRMED: &str =
+    "Graphite could not confirm the Slack action. Check Slack before sending or saving again.";
+
+#[derive(Clone, Copy)]
+pub(crate) enum SlackTool {
+    SearchChannels,
+    SearchUsers,
+    SaveDraft,
+    SendMessage,
+}
+
+impl SlackTool {
+    fn name(self) -> &'static str {
+        match self {
+            Self::SearchChannels => "slack.slack_search_channels",
+            Self::SearchUsers => "slack.slack_search_users",
+            Self::SaveDraft => "slack.slack_send_message_draft",
+            Self::SendMessage => "slack.slack_send_message",
+        }
+    }
+
+    fn read_only(self) -> bool {
+        matches!(self, Self::SearchChannels | Self::SearchUsers)
+    }
+}
+
+pub(crate) struct SlackSession {
+    session: Session,
+    thread_id: String,
+    tools: Value,
+}
+
+impl SlackSession {
+    pub(crate) async fn open(app_data: &Path) -> Result<Self, String> {
+        let executable = find_codex().ok_or(SLACK_UNAVAILABLE)?;
+        Self::open_with_executable(&executable, app_data).await
+    }
+
+    async fn open_with_executable(executable: &Path, app_data: &Path) -> Result<Self, String> {
+        let mut session = Session::start(executable, app_data, true)
+            .await
+            .map_err(|_| SLACK_UNAVAILABLE)?;
+        if !session.signed_in().await.map_err(|_| SLACK_UNAVAILABLE)? {
+            return Err(
+                "Sign in to ChatGPT in Graphite → Settings → AI Setup, then try again.".into(),
+            );
+        }
+        let thread_id = session
+            .ephemeral_thread("Graphite direct Slack connection.")
+            .await
+            .map_err(|_| SLACK_UNAVAILABLE)?;
+        let tools = session
+            .discover_apps_tools(&thread_id, SLACK_CONNECT)
+            .await?;
+        Ok(Self {
+            session,
+            thread_id,
+            tools,
+        })
+    }
+
+    pub(crate) async fn call(
+        &mut self,
+        tool: SlackTool,
+        arguments: Value,
+    ) -> Result<String, String> {
+        let name = tool.name();
+        if !is_slack_tool(&self.tools[name], tool) {
+            return Err(SLACK_CONNECT.into());
+        }
+        // Pass the previewed text and recipient directly to Slack. No model turn,
+        // approval override, fallback account, or retry is allowed for a write.
+        let failure = if tool.read_only() {
+            SLACK_UNAVAILABLE
+        } else {
+            SLACK_WRITE_UNCONFIRMED
+        };
+        let response = self
+            .session
+            .call_app(&self.thread_id, name, arguments)
+            .await
+            .map_err(|_| failure)?;
+        if response["isError"] == true {
+            if slack_result_text(&response)
+                .is_some_and(|text| text.contains("attached_draft_exists"))
+            {
+                return Err("You already have a draft in that conversation. Send or delete it in Slack, then try again.".into());
+            }
+            return Err(failure.into());
+        }
+        slack_result_text(&response).ok_or_else(|| failure.into())
+    }
+}
+
+fn is_slack_tool(tool: &Value, expected: SlackTool) -> bool {
+    tool["name"] == expected.name()
+        && tool.pointer("/_meta/connector_id").and_then(Value::as_str) == Some(SLACK_CONNECTOR_ID)
+        && tool
+            .pointer("/annotations/readOnlyHint")
+            .and_then(Value::as_bool)
+            == Some(expected.read_only())
+        && tool
+            .pointer("/annotations/destructiveHint")
+            .and_then(Value::as_bool)
+            == Some(false)
+        && tool
+            .pointer("/annotations/openWorldHint")
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn slack_result_text(response: &Value) -> Option<String> {
+    if let Some(body) = response
+        .get("structuredContent")
+        .filter(|value| value.is_object())
+    {
+        return Some(body.to_string());
+    }
+    let content = response.get("content")?.as_array()?;
+    let mut text = content
+        .iter()
+        .filter(|item| item["type"] == "text")
+        .filter_map(|item| item.get("text").and_then(Value::as_str));
+    let result = text.next()?;
+    (text.next().is_none() && !result.trim().is_empty()).then(|| result.to_owned())
 }
 
 fn is_calendar_read_tool(tool: &Value, name: &str) -> bool {
@@ -570,6 +715,84 @@ done
         tool["annotations"]["destructiveHint"] = json!(false);
         tool["_meta"]["connector_id"] = json!("different-app");
         assert!(!is_calendar_read_tool(&tool, name));
+    }
+
+    fn fixture_slack_tool(tool: SlackTool) -> Value {
+        json!({
+            "name": tool.name(),
+            "_meta": {"connector_id": SLACK_CONNECTOR_ID},
+            "annotations": {
+                "readOnlyHint": tool.read_only(),
+                "destructiveHint": false,
+                "openWorldHint": true,
+            },
+        })
+    }
+
+    #[test]
+    fn slack_requires_exact_connector_action_and_side_effects() {
+        let mut tool = fixture_slack_tool(SlackTool::SaveDraft);
+        assert!(is_slack_tool(&tool, SlackTool::SaveDraft));
+        assert!(!is_slack_tool(&tool, SlackTool::SendMessage));
+        assert!(!is_slack_tool(&tool, SlackTool::SearchUsers));
+        tool["_meta"]["connector_id"] = json!("other_connector");
+        assert!(!is_slack_tool(&tool, SlackTool::SaveDraft));
+        tool["_meta"]["connector_id"] = json!(SLACK_CONNECTOR_ID);
+        tool["annotations"]["destructiveHint"] = json!(true);
+        assert!(!is_slack_tool(&tool, SlackTool::SaveDraft));
+    }
+
+    #[tokio::test]
+    async fn previewed_slack_draft_is_passed_verbatim_without_a_model_turn() {
+        let fixture = tempfile::tempdir().unwrap();
+        let executable = fixture.path().join("app-server");
+        let name = SlackTool::SaveDraft.name();
+        let advertised = json!({
+            "id": 4, "result": {"data": [{"name": APPS_SERVER, "tools": { (name): fixture_slack_tool(SlackTool::SaveDraft)}}]},
+        });
+        let response = json!({
+            "id": 5, "result": {"isError": false, "structuredContent": {"channel_link": "https://app.slack.com/client/T1/C123"}},
+        });
+        std::fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r request; do
+  case "$request" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"id":1,"result":{{}}}}' ;;
+    *'"method":"initialized"'*) ;;
+    *'"method":"account/read"'*) printf '%s\n' '{{"id":2,"result":{{"account":{{"type":"chatgpt"}}}}}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{{"id":3,"result":{{"thread":{{"id":"fixture-thread","ephemeral":true}},"sandbox":{{"type":"readOnly","networkAccess":false}},"instructionSources":[]}}}}' ;;
+    *'"method":"mcpServerStatus/list"'*) printf '%s\n' '{advertised}' ;;
+    *'"method":"mcpServer/tool/call"'*'"channel_id":"C123","message":"  Previewed text.  "'*'"tool":"{name}"'*) printf '%s\n' '{response}' ;;
+    *) exit 95 ;;
+  esac
+done
+"#,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut session =
+                SlackSession::open_with_executable(&executable, fixture.path()).await?;
+            session
+                .call(
+                    SlackTool::SaveDraft,
+                    json!({
+                        "channel_id": "C123",
+                        "message": "  Previewed text.  ",
+                    }),
+                )
+                .await
+        })
+        .await
+        .expect("mock server should finish")
+        .unwrap();
+        assert_eq!(
+            result,
+            r#"{"channel_link":"https://app.slack.com/client/T1/C123"}"#
+        );
     }
 
     #[tokio::test]

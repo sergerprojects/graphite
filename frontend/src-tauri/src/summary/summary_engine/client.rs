@@ -55,6 +55,9 @@ lazy_static::lazy_static! {
     static ref SIDECAR_MANAGER: Arc<Mutex<Option<Arc<SidecarManager>>>> = Arc::new(Mutex::new(None));
 }
 
+// The helper has one model and one request/response stream.
+static GENERATION_LOCK: Mutex<()> = Mutex::const_new(());
+
 // Model path cache to avoid repeated filesystem I/O and model lookups
 static MODEL_PATH_CACHE: Lazy<RwLock<HashMap<String, PathBuf>>> = Lazy::new(|| {
     RwLock::new(HashMap::new())
@@ -137,13 +140,30 @@ pub async fn generate_with_builtin(
     user_prompt: &str,
     cancellation_token: Option<&CancellationToken>,
 ) -> Result<String> {
-    // Check cancellation at start
-    if let Some(token) = cancellation_token {
-        if token.is_cancelled() {
-            return Err(anyhow!("Generation cancelled before starting"));
-        }
-    }
+    generate_with_builtin_budget(
+        app_data_dir, model_name, system_prompt, user_prompt, models::DEFAULT_MAX_TOKENS,
+        Duration::from_secs(models::GENERATION_TIMEOUT_SECS), cancellation_token,
+    ).await
+}
 
+/// Run a short interactive request without using the report's output budget.
+pub(crate) async fn generate_with_builtin_budget(
+    app_data_dir: &PathBuf,
+    model_name: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: i32,
+    timeout: Duration,
+    cancellation_token: Option<&CancellationToken>,
+) -> Result<String> {
+    let _generation = match cancellation_token {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(anyhow!("Generation cancelled before starting")),
+            guard = GENERATION_LOCK.lock() => guard,
+        },
+        None => GENERATION_LOCK.lock().await,
+    };
     log::info!("Built-in AI generation request");
     log::info!("Model: {}", model_name);
 
@@ -182,7 +202,7 @@ pub async fn generate_with_builtin(
     let sampling = model_def.sampling.sanitize_for_llama_helper();
     let request = Request::Generate {
         prompt: formatted_prompt,
-        max_tokens: Some(models::DEFAULT_MAX_TOKENS),
+        max_tokens: Some(max_tokens),
         context_size: Some(model_def.context_size),
         model_path: Some(model_path.to_string_lossy().to_string()),
         temperature: Some(sampling.temperature),
@@ -196,9 +216,6 @@ pub async fn generate_with_builtin(
     };
 
     let request_json = serde_json::to_string(&request)?;
-
-    // Send request with timeout
-    let timeout = Duration::from_secs(models::GENERATION_TIMEOUT_SECS);
 
     log::info!("Sending generation request to sidecar");
 

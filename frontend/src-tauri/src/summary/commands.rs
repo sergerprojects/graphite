@@ -1,5 +1,5 @@
 use crate::database::repositories::{
-    meeting::MeetingsRepository,
+    meeting::MeetingsRepository, setting::SettingsRepository,
     summary::SummaryProcessesRepository, transcript_chunk::TranscriptChunksRepository,
 };
 use crate::state::AppState;
@@ -483,6 +483,16 @@ pub async fn api_process_transcript<R: Runtime>(
     );
 
     let pool = state.db_manager.pool().clone();
+    let configured = SettingsRepository::get_model_config(&pool)
+        .await
+        .map_err(|_| "Could not read the AI setting. Try again.")?
+        .ok_or("Choose an AI provider in Settings → AI Setup.")?;
+    // The request's provider is consent for this action. A stale window must
+    // never send a saved transcript to an account the user just switched away from.
+    if configured.provider != model || configured.model != model_name {
+        return Err("Your AI setting changed. Check AI Setup and retry the summary.".into());
+    }
+
     let final_prompt = custom_prompt.unwrap_or_else(|| "".to_string());
     let final_template_id = template_id.unwrap_or_else(|| "daily_standup".to_string());
 

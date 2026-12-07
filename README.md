@@ -29,7 +29,9 @@ irm https://raw.githubusercontent.com/sergerprojects/graphite/main/scripts/insta
 
 It records, transcribes, takes notes, summarizes and chats like the Mac version. Speaker names from the call app and screen snapshots are Mac-only for now. Windows may show a SmartScreen warning because the installer is not signed: choose More info, then Run anyway. Remove it with `scripts\uninstall.ps1`. The installer is also on the [windows-beta release](https://github.com/sergerprojects/graphite/releases/tag/windows-beta).
 
-**Cloud chat and summaries** use your own Claude Code or ChatGPT account. Choose the provider in Graphite and connect it under **Settings, General, Health and updates**, using [Claude Code](https://claude.com/claude-code) or Codex for ChatGPT. For the Claude calendar connector, run `/mcp` in Claude Code, authorize the Google Calendar connector once, then choose **Claude connector** in Graphite's **Settings, Calendar**. No iCal link or Google Cloud project is needed (an iCal link is only an alternative, and some Google Workspace admins turn it off). **Connect my calendar** checks everything for you and says what is missing. Setting it up with an AI assistant? Point it at [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
+**Connect your work Google Calendar** during setup or in **Settings → Calendar**. Choose ChatGPT or Claude and authorize Google Calendar in that account if prompted. ChatGPT reads calendar events without model calls. Claude uses Haiku. On Mac, you can also choose a calendar already synced through System Settings, or skip calendar setup and record manually.
+
+**Meeting AI** defaults to on-device. In **Settings → AI Setup**, you can choose your signed-in ChatGPT or Claude account for summaries and chat. For setup help, see [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
 
 Prefer to download it yourself? Get `Graphite-macos-arm64.zip` from the [latest release](https://github.com/sergerprojects/graphite/releases/latest), unzip it into Applications, then run `xattr -cr /Applications/Graphite.app` before opening it.
 

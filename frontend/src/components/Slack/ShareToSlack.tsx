@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { composeSlack, findSlackTargets, matchRecentTargets, postToSlack, rememberSlackTarget, SlackKind, SlackTarget, SLACK_KINDS } from '@/lib/slack';
 import { openExternal } from '@/lib/chat';
+import { useConfig } from '@/contexts/ConfigContext';
+import { meetingAiLabel, meetingAiProvider } from '@/lib/ai-provider';
 
 interface Props {
   title: string;
@@ -21,10 +23,13 @@ interface Props {
 }
 
 /**
- * Share a meeting to Slack: pick a channel or person, look over the message, then save it as a
- * Slack draft (the default) or send it. Goes through the Slack connector in your own Claude Code.
+ * Prepare a message locally or with the selected AI, then copy it or share it through Slack.
  */
 export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short', 'full', 'followup'], label = 'Slack', trigger }: Props) {
+  const { modelConfig, isModelConfigLoading: loading } = useConfig();
+  const provider = loading ? null : meetingAiProvider(modelConfig);
+  const aiLabel = meetingAiLabel(modelConfig);
+  const remoteAvailable = provider === 'claude' || provider === 'chatgpt';
   const [open, setOpen] = useState(false);
   const [kind, setKind] = useState<SlackKind>(kinds[0]);
   const [query, setQuery] = useState('');
@@ -44,7 +49,7 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
     setError(null);
     try {
       if (!bodyRef.current) bodyRef.current = await getBody();
-      const text = await composeSlack({ kind: k, title, attendees, body: bodyRef.current });
+      const text = await composeSlack({ kind: k, title, attendees, body: bodyRef.current, provider: provider ?? undefined });
       if (mine === seq.current) setMessage(text);
     } catch (e) {
       if (mine === seq.current) setError(String(e));
@@ -53,20 +58,27 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
     }
   };
 
-  // Draft the message as soon as the dialog opens, and again when the kind changes.
+  // Opening a dialog never sends meeting text to an AI provider.
   useEffect(() => {
     if (!open) return;
+    seq.current++;
     bodyRef.current = '';
+    setMessage('');
+    setError(null);
+    setComposing(false);
     setTarget(null);
     setQuery('');
     setConfirmSend(false);
-    compose(kind);
+    if (kinds.includes('full')) {
+      setKind('full');
+      void compose('full');
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, provider]);
 
   const pickKind = (k: SlackKind) => {
     setKind(k);
-    compose(k);
+    if (k === 'full') void compose(k);
   };
 
   // Places you used before show up instantly. The full search through Slack takes several seconds, so it
@@ -74,10 +86,11 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
   const searchSeq = useRef(0);
   const [remote, setRemote] = useState<SlackTarget[]>([]);
   const runSearch = async (q: string) => {
+    if (!remoteAvailable || !provider) return;
     const mine = ++searchSeq.current;
     setSearching(true);
     try {
-      const found = await findSlackTargets(q);
+      const found = await findSlackTargets(q, provider);
       if (mine === searchSeq.current) {
         setRemote(found);
         setError(null);
@@ -93,11 +106,11 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
     searchSeq.current++;
     setRemote([]);
     setSearching(false);
-    if (!open || query.trim().length < 2 || target) return;
+    if (!open || !remoteAvailable || query.trim().length < 2 || target) return;
     const t = setTimeout(() => void runSearch(query), 800);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, open, target]);
+  }, [query, open, target, provider, remoteAvailable]);
 
   const recent = open && !target ? matchRecentTargets(query) : [];
   const shown = [...recent, ...remote.filter(r => !recent.some(x => x.id === r.id))];
@@ -108,11 +121,11 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
   };
 
   const post = async (send: boolean) => {
-    if (!target) return;
+    if (!target || !remoteAvailable || !provider) return;
     setPosting(true);
     setError(null);
     try {
-      const r = await postToSlack({ channelId: target.id, message, send });
+      const r = await postToSlack({ channelId: target.id, message, send, provider });
       toast.success(send ? `Sent to ${target.name}` : `Saved as a draft for ${target.name}`, {
         action: r.link ? { label: 'Open in Slack', onClick: () => openExternal(r.link!) } : undefined,
       });
@@ -143,7 +156,7 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
           </DialogHeader>
 
           <div className="space-y-3">
-            {target ? (
+            {remoteAvailable && (target ? (
               <div className="flex items-center justify-between rounded-md border border-gray-200 px-3 py-2 text-sm">
                 <span>
                   <span className="font-medium">{target.name}</span>
@@ -190,9 +203,9 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
                   </p>
                 )}
               </div>
-            )}
+            ))}
 
-            <div className="flex gap-1">
+            <div className="flex flex-wrap gap-1">
               {SLACK_KINDS.filter(k => kinds.includes(k.value)).map(k => (
                 <button
                   key={k.value}
@@ -203,6 +216,12 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
                 </button>
               ))}
             </div>
+
+            {kind !== 'full' && (
+              <Button size="sm" variant="outline" disabled={loading || composing || !provider} onClick={() => void compose(kind)}>
+                Write draft with {aiLabel}
+              </Button>
+            )}
 
             <div className="relative">
               <textarea
@@ -217,10 +236,18 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
 
             {error && <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
 
-            <div className="flex items-center justify-between">
-              <p className="text-xs text-gray-500">Goes through the Slack connector in your Claude Code.</p>
-              <div className="flex gap-2">
-                {confirmSend ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-gray-500">
+                {remoteAvailable ? 'Delivery uses the Slack connection for your selected AI account.' : 'Copy your draft to share it in Slack.'}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" size="sm" disabled={!message.trim() || composing} onClick={() => {
+                  void navigator.clipboard.writeText(message).then(
+                    () => toast.success('Draft copied'),
+                    () => toast.error('Could not copy the draft'),
+                  );
+                }}>Copy message</Button>
+                {remoteAvailable && (confirmSend ? (
                   <>
                     <Button variant="outline" size="sm" onClick={() => setConfirmSend(false)} disabled={posting}>Cancel</Button>
                     <Button size="sm" className="bg-red-600 text-white hover:bg-red-700" onClick={() => post(true)} disabled={posting}>
@@ -237,7 +264,7 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
                       {posting ? <Loader2 className="animate-spin" /> : <FileText />} Save as Slack draft
                     </Button>
                   </>
-                )}
+                ))}
               </div>
             </div>
           </div>

@@ -1,111 +1,105 @@
 import { expect, mock, test } from 'bun:test';
-import { useState, type ReactNode } from 'react';
+import { createContext, useContext, useState, type ReactNode } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import type { ModelConfig } from '../../src/components/ModelSettingsModal';
+import type { ModelConfig } from '../../src/services/configService';
 
-const originalModel = { ...await import('../../src/components/ModelSettingsModal') };
 const originalConfig = { ...await import('../../src/contexts/ConfigContext') };
-const originalDialog = { ...await import('../../src/components/ui/dialog') };
+const originalChat = { ...await import('../../src/lib/chat') };
+const initial: ModelConfig = { provider: 'ollama', model: 'existing-legacy-model', whisperModel: 'base' };
+const testConfig = createContext({
+  modelConfig: initial,
+  setModelConfig: (_config: ModelConfig) => {},
+  isModelConfigLoading: false,
+  isAutoSummary: false,
+  toggleIsAutoSummary: (_enabled: boolean) => {},
+});
 
-const startingModel: ModelConfig = { provider: 'claude-code', model: 'sonnet', whisperModel: 'base' };
-const chatgptModel: ModelConfig = { ...startingModel, provider: 'chatgpt', model: 'default' };
+function FixtureProvider({ children }: { children: ReactNode }) {
+  const [modelConfig, setModelConfig] = useState(initial);
+  const [isAutoSummary, toggleIsAutoSummary] = useState(false);
+  return <testConfig.Provider value={{ modelConfig, setModelConfig, isAutoSummary, toggleIsAutoSummary, isModelConfigLoading: false }}>
+    {children}
+  </testConfig.Provider>;
+}
 
-test('AI Setup shows the active calendar and saves only an explicit summary-model choice', async () => {
+test('AI Setup uses the existing model config until explicitly saved and downloads only by opt-in', async () => {
   const openCalendar = mock(() => {});
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   let failSave = true;
   const invoke = mock(async (command: string, _args?: Record<string, unknown>) => {
     if (command === 'calendar_status') return { enabled: true, source: 'chatgpt', reason: null };
     if (command === 'chat_provider_status') return 'ready';
-    if (command === 'api_save_model_config' && failSave) throw new Error('Fictional store is read-only');
+    if (command === 'builtin_ai_list_models') return [
+      { name: 'qwen3.5:2b', display_name: 'Alternate model', status: { type: 'not_downloaded' } },
+      { name: 'qwen3.5:4b', display_name: 'Qwen 3.5 4B', status: { type: 'not_downloaded' } },
+    ];
+    if (command === 'api_save_model_config' && failSave) throw new Error('Fictional database failure');
     return;
   });
-  let changeOpen: ((open: boolean) => void) | undefined;
-  function Dialog({ open, onOpenChange, children }: Readonly<{
-    open?: boolean; onOpenChange?: (open: boolean) => void; children: ReactNode;
-  }>) {
-    if (onOpenChange) changeOpen = onOpenChange;
-    return open ? <>{children}</> : null;
-  }
-  const FragmentComponent = ({ children }: { children: ReactNode }) => <>{children}</>;
-  const ModelFixture = ({ modelConfig, onSave, setModelConfig }: Readonly<{
-    modelConfig: ModelConfig;
-    onSave: (config: ModelConfig) => Promise<void>;
-    setModelConfig: (config: ModelConfig) => void;
-  }>) => (
-    <>
-      <button onClick={() => setModelConfig(chatgptModel)}>Choose ChatGPT</button>
-      <button onClick={() => onSave(modelConfig).catch(() => {})}>Save fixture model</button>
-    </>
-  );
-  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
-  const preferences = new Map<string, string>();
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: {
-      __TAURI_INTERNALS__: { invoke },
-      localStorage: {
-        getItem: (key: string) => preferences.get(key) ?? null,
-        setItem: (key: string, value: string) => preferences.set(key, value),
-      },
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1 },
+      __TAURI_OS_PLUGIN_INTERNALS__: { platform: 'macos' },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     },
   });
-  mock.module('../../src/components/ui/dialog', () => ({
-    Dialog, DialogContent: FragmentComponent, DialogDescription: FragmentComponent,
-    DialogHeader: FragmentComponent, DialogTitle: FragmentComponent, DialogTrigger: FragmentComponent,
-  }));
-  mock.module('../../src/components/ModelSettingsModal', () => ({ ...originalModel, ModelSettingsModal: ModelFixture }));
-  mock.module('../../src/contexts/ConfigContext', () => ({
-    ...originalConfig,
-    useConfig: () => {
-      const [modelConfig, setModelConfig] = useState(startingModel);
-      return { modelConfig, setModelConfig, isModelConfigLoading: false };
-    },
-  }));
+  mock.module('../../src/contexts/ConfigContext', () => ({ ...originalConfig, useConfig: () => useContext(testConfig) }));
+  mock.module('../../src/lib/chat', () => ({ ...originalChat, chatProviderStatus: async () => 'ready' }));
 
   let renderer: ReactTestRenderer | undefined;
   try {
     const { AISetupTab } = await import('../../src/components/Settings/AISetupTab');
-    await act(async () => { renderer = create(<AISetupTab onOpenCalendar={openCalendar} />); });
-    const tree = () => JSON.stringify(renderer!.toJSON());
+    await act(async () => { renderer = create(<FixtureProvider><AISetupTab onOpenCalendar={openCalendar} /></FixtureProvider>); });
+    const tree = () => renderer!.root
+      .findAll(node => typeof node.type === 'string')
+      .map(node => node.children.filter(typeofChild => typeof typeofChild === 'string').join(''))
+      .join(' ');
+    const select = async (provider: string) => {
+      await act(async () => renderer!.root.findByType('select').props.onChange({ target: { value: provider } }));
+    };
     const click = async (label: string) => {
       const button = renderer!.root.findAllByType('button').find(node => node.children.includes(label));
       expect(button).toBeDefined();
-      await act(async () => { await button!.props.onClick(); });
+      await act(async () => { await button!.props.onClick({ stopPropagation() {} }); });
     };
+    const commands = () => invoke.mock.calls.map(([name]) => name);
+
+    expect(tree()).toContain('Ollama');
     expect(tree()).toContain('ChatGPT Google Calendar');
-    await act(async () => {
-      renderer!.root.findByType('select').props.onChange({ target: { value: 'chatgpt' } });
-    });
-    expect(preferences.get('graphite.meetingChatProvider')).toBe('chatgpt');
-    expect(invoke.mock.calls.some(([name]) => name === 'api_save_model_config')).toBe(false);
     await click('Open Calendar settings');
     expect(openCalendar).toHaveBeenCalledTimes(1);
 
-    await act(async () => changeOpen?.(true));
-    await click('Choose ChatGPT');
-    expect(tree()).toContain('Claude account');
-    await act(async () => changeOpen?.(false));
-    expect(invoke.mock.calls.some(([name]) => name === 'api_save_model_config')).toBe(false);
-
-    await act(async () => changeOpen?.(true));
-    const editor = renderer!.root.findByType(ModelFixture);
-    expect(editor.props.modelConfig.provider).toBe('claude-code');
-    await click('Choose ChatGPT');
-    await click('Save fixture model');
-    expect(tree()).toContain('Claude account');
-    expect(renderer!.root.findByType(ModelFixture).props.modelConfig.provider).toBe('chatgpt');
+    await select('chatgpt');
+    expect(tree()).toContain('Currently using Ollama.');
+    expect(commands()).not.toContain('api_save_model_config');
+    expect(commands()).not.toContain('meeting_chat');
+    await click('Use for Graphite AI');
+    expect(tree()).toContain('Couldn’t save the AI provider.');
+    expect(tree()).toContain('Currently using Ollama.');
 
     failSave = false;
-    await click('Save fixture model');
-    expect(invoke.mock.calls).toContainEqual(['api_save_model_config', { ...chatgptModel, apiKey: null, ollamaEndpoint: null }]);
-    expect(tree()).toContain('ChatGPT account');
-    expect(renderer!.root.findAllByType(ModelFixture)).toHaveLength(0);
+    await click('Use for Graphite AI');
+    expect(invoke.mock.calls).toContainEqual(['api_save_model_config', {
+      provider: 'chatgpt', model: 'default', whisperModel: 'base', apiKey: null, ollamaEndpoint: null,
+    }]);
+    expect(tree()).not.toContain('Currently using Ollama.');
+
+    await select('local');
+    expect(tree()).toContain('Qwen 3.5 4B');
+    expect(commands()).not.toContain('builtin_ai_list_models');
+    expect(commands()).not.toContain('builtin_ai_download_model');
+    await click('Manage local model');
+    expect(commands()).toContain('builtin_ai_list_models');
+    expect(tree()).not.toContain('Alternate model');
+    expect(commands()).not.toContain('builtin_ai_download_model');
+    await click('Download');
+    expect(invoke.mock.calls).toContainEqual(['builtin_ai_download_model', { modelName: 'qwen3.5:4b' }]);
   } finally {
     await act(async () => renderer?.unmount());
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
     else Reflect.deleteProperty(globalThis, 'window');
-    mock.module('../../src/components/ui/dialog', () => originalDialog);
-    mock.module('../../src/components/ModelSettingsModal', () => originalModel);
     mock.module('../../src/contexts/ConfigContext', () => originalConfig);
+    mock.module('../../src/lib/chat', () => originalChat);
   }
 });

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.49
+- Meeting chat, summaries, and Slack drafts use the same selection in AI Setup. On-device AI is the default for new setups, and you can choose Claude or ChatGPT. If the selected provider is unavailable, Graphite keeps the request with that provider.
+- On macOS, Graphite can read the calendar you select from Apple Calendar. Calendar setup is optional, and availability depends on your Mac’s account and permission settings.
+- Live transcript and snapshot handling is more reliable, and long local summaries can break work into smaller requests.
+
 ## 0.9.48
 - Connect Google Calendar through ChatGPT during setup or in Calendar settings. Graphite checks that the connected account can read the calendar before switching to it.
 - AI Setup brings account connections, chat and summary choices, and meeting chat practice into one place. The practice uses your chosen chat provider.

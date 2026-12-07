@@ -1,12 +1,15 @@
 "use client";
 
-import { ModelConfig, ModelSettingsModal } from '@/components/ModelSettingsModal';
+import type { ModelConfig } from '@/components/ModelSettingsModal';
+import { AIProviderSettings } from '@/components/AI/AIProviderSettings';
+import { meetingAiLabel } from '@/lib/ai-provider';
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
+  DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { VisuallyHidden } from "@/components/ui/visually-hidden"
 import { Button } from '@/components/ui/button';
 import { ButtonGroup } from '@/components/ui/button-group';
 import {
@@ -26,7 +29,6 @@ import { useCallback, useState, useEffect } from 'react';
 
 interface SummaryGeneratorButtonGroupProps {
   modelConfig: ModelConfig;
-  onSaveModelConfig: (config?: ModelConfig) => Promise<void>;
   onGenerateSummary: (customPrompt: string) => Promise<void>;
   onStopGeneration: () => void;
   customPrompt: string;
@@ -54,7 +56,6 @@ interface SummaryGeneratorButtonGroupProps {
  */
 export function SummaryGeneratorButtonGroup({
   modelConfig,
-  onSaveModelConfig,
   onGenerateSummary,
   onStopGeneration,
   customPrompt,
@@ -72,11 +73,7 @@ export function SummaryGeneratorButtonGroup({
   flushEdits,
 }: SummaryGeneratorButtonGroupProps) {
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
-  const [draftModelConfig, setDraftModelConfig] = useState(modelConfig);
-  const openModelSettings = useCallback(() => {
-    setDraftModelConfig(modelConfig);
-    setSettingsDialogOpen(true);
-  }, [modelConfig]);
+  const openModelSettings = useCallback(() => setSettingsDialogOpen(true), []);
 
   // Let the page open the model settings (for example when no model is set up yet).
   useEffect(() => {
@@ -194,32 +191,20 @@ export function SummaryGeneratorButtonGroup({
               <span className="truncate text-xs text-gray-500">{languageLabel}</span>
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={openModelSettings} className="justify-between gap-3">
-              <span>AI model</span>
-              <span className="truncate text-xs text-gray-500">{modelConfig.provider === 'chatgpt' ? 'ChatGPT account' : modelConfig.model ?? 'Not set'}</span>
+              <span>Graphite AI provider</span>
+              <span className="truncate text-xs text-gray-500">{meetingAiLabel(modelConfig)}</span>
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </ButtonGroup>
 
-      <Dialog open={settingsDialogOpen} onOpenChange={open => open ? openModelSettings() : setSettingsDialogOpen(false)}>
-        <DialogContent aria-describedby={undefined}>
-          <VisuallyHidden>
-            <DialogTitle>Model Settings</DialogTitle>
-          </VisuallyHidden>
-          <ModelSettingsModal
-            onSave={async (config) => {
-              try {
-                await onSaveModelConfig(config);
-                setSettingsDialogOpen(false);
-              } catch {
-                // The save handler reports the error. Keep the current choice available for retry.
-              }
-            }}
-            modelConfig={draftModelConfig}
-            setModelConfig={setDraftModelConfig}
-            skipInitialFetch={true}
-            layout="dialog"
-          />
+      <Dialog open={settingsDialogOpen} onOpenChange={setSettingsDialogOpen}>
+        <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Graphite AI provider</DialogTitle>
+            <DialogDescription>Changes apply across Graphite.</DialogDescription>
+          </DialogHeader>
+          <AIProviderSettings />
         </DialogContent>
       </Dialog>
     </>

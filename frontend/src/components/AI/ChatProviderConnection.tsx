@@ -1,38 +1,38 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { usePlatform } from '@/hooks/usePlatform';
-import { chatProviderStatus, openExternal, signInChatProvider, type ChatProvider, type ChatProviderStatus } from '@/lib/chat';
+import { chatProviderStatus, openExternal, signInChatProvider, type ChatProvider, type MeetingAiProvider, type ChatProviderStatus } from '@/lib/chat';
 
 const PROVIDERS = {
   claude: { name: 'Claude', app: 'the Claude desktop app', install: 'Get Claude', url: 'https://claude.com/download' },
   chatgpt: { name: 'ChatGPT', app: 'the ChatGPT desktop app', install: 'Get ChatGPT', url: 'https://chatgpt.com/download' },
 };
 
-export function useChatProviderConnection(provider: ChatProvider | null) {
+export function useChatProviderConnection(provider: MeetingAiProvider | null, model?: string) {
   const [check, setCheck] = useState(0);
-  const [result, setResult] = useState<{ provider: ChatProvider; check: number; status: ChatProviderStatus }>();
+  const [result, setResult] = useState<{ provider: MeetingAiProvider; model?: string; check: number; status: ChatProviderStatus }>();
   const [signingIn, setSigningIn] = useState(false);
   const [signInError, setSignInError] = useState<ChatProvider | null>(null);
-  const status = result?.provider === provider && result.check === check ? result.status : 'checking';
+  const status = result?.provider === provider && result.model === model && result.check === check ? result.status : 'checking';
 
   useEffect(() => {
     if (!provider) return;
     let active = true;
     const record = (status: ChatProviderStatus) => {
-      if (active) setResult({ provider, check, status });
+      if (active) setResult({ provider, model, check, status });
     };
     chatProviderStatus(provider).then(record, () => record('unavailable'));
     return () => { active = false; };
-  }, [provider, check]);
+  }, [provider, model, check]);
 
-  function recheck() {
+  const recheck = useCallback(() => {
     setSignInError(null);
     setCheck(previous => previous + 1);
-  }
+  }, []);
 
   async function signIn() {
-    if (!provider || signingIn) return;
+    if (!provider || provider === 'local' || signingIn) return;
     setSigningIn(true);
     setSignInError(null);
     try {

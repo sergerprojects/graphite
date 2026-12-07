@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { ChatProvider, MeetingAiProvider } from '@/lib/chat';
 
 export interface SlackTarget {
   id: string;
@@ -15,16 +16,9 @@ export const SLACK_KINDS: { value: SlackKind; label: string }[] = [
   { value: 'followup', label: 'Follow-up' },
 ];
 
-const searchCache = new Map<string, SlackTarget[]>();
-
-/** Channels and people matching what was typed (through your Slack connector in Claude Code). Repeats are instant. */
-export async function findSlackTargets(query: string): Promise<SlackTarget[]> {
-  const key = query.trim().toLowerCase();
-  const hit = searchCache.get(key);
-  if (hit) return hit;
-  const found = await invoke<SlackTarget[]>('slack_find', { query });
-  if (found.length > 0) searchCache.set(key, found);
-  return found;
+/** Search through the connected app for the selected provider. */
+export function findSlackTargets(query: string, provider: ChatProvider): Promise<SlackTarget[]> {
+  return invoke<SlackTarget[]>('slack_find', { query, provider });
 }
 
 const RECENT_KEY = 'graphite.slack.recent';
@@ -60,11 +54,11 @@ export function matchRecentTargets(query: string): SlackTarget[] {
 }
 
 /** Draft the message text for Slack. */
-export function composeSlack(args: { kind: SlackKind; title: string; attendees: string[]; body: string }): Promise<string> {
+export function composeSlack(args: { kind: SlackKind; title: string; attendees: string[]; body: string; provider?: MeetingAiProvider }): Promise<string> {
   return invoke<string>('slack_compose', args);
 }
 
 /** Save the message as a Slack draft (send = false) or post it now (send = true). */
-export function postToSlack(args: { channelId: string; message: string; send: boolean }): Promise<{ link: string | null; sent: boolean }> {
+export function postToSlack(args: { channelId: string; message: string; send: boolean; provider: ChatProvider }): Promise<{ link: string | null; sent: boolean }> {
   return invoke('slack_post', args);
 }

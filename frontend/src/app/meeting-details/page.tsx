@@ -26,9 +26,10 @@ function MeetingDetailsContent() {
   const meetingId = searchParams.get('id');
   const source = searchParams.get('source'); // Check if navigated from recording
   const { setCurrentMeeting, refetchMeetings } = useSidebar();
-  // Summaries write themselves (through Claude Code) when a recording stops.
-  const isAutoSummary = true;
-  useConfig();
+  const config = useConfig();
+  const isAutoSummary = config.isAutoSummary;
+  const modelConfig = config.modelConfig;
+  const isModelConfigLoading = config.isModelConfigLoading;
   const router = useRouter();
   const [meetingDetails, setMeetingDetails] = useState<MeetingDetailsResponse | null>(null);
   const [summaryResponse, setSummaryResponse] = useState<SummaryProcessResponse | null>(null);
@@ -52,32 +53,6 @@ function MeetingDetailsContent() {
     refetch,
     error: transcriptError,
   } = usePaginatedTranscripts({ meetingId: meetingId || '' });
-
-  // Set up auto-generation - respects DB as source of truth
-  const setupAutoGeneration = useCallback(async () => {
-    if (hasCheckedAutoGen) return; // Only check once
-
-    // Only auto-generate if navigated from recording
-    if (source !== 'recording') {
-      console.log('Not from recording navigation, skipping auto-generation');
-      setHasCheckedAutoGen(true);
-      return;
-    }
-
-    // A folder picked while the meeting recorded: file the saved meeting in it.
-    if (meetingId) void applyPendingFolder(meetingId);
-
-    // Respect user's auto-summary toggle preference
-    if (!isAutoSummary) {
-      console.log('Auto-summary is disabled in settings');
-      setHasCheckedAutoGen(true);
-      return;
-    }
-
-    // The summary provider comes from the database (Claude Code by default).
-    setShouldAutoGenerate(true);
-    setHasCheckedAutoGen(true);
-  }, [hasCheckedAutoGen, source, isAutoSummary, meetingId]);
 
   // Sync meeting metadata from pagination hook to meeting details state
   useEffect(() => {
@@ -183,30 +158,36 @@ function MeetingDetailsContent() {
     return () => { cancelled = true; };
   }, [meetingId]);
 
-  // Auto-generation check: runs when meeting is loaded with no summary
   useEffect(() => {
-    const checkAutoGen = async () => {
-      // Only auto-generate if:
-      // 1. We have meeting details
-      // 2. No summary exists
-      // 3. Meeting has transcripts
-      // 4. Haven't checked yet
-      if (
-        meetingDetails &&
-        !isLoading &&
-        summaryResponse?.status === 'idle' &&
-        meetingSummary === null &&
-        meetingDetails.transcripts &&
-        meetingDetails.transcripts.length > 0 &&
-        !hasCheckedAutoGen
-      ) {
-        console.log('No summary found, checking for auto-generation...');
-        await setupAutoGeneration();
+    if (hasCheckedAutoGen || isLoading || !meetingDetails || meetingDetails.id !== meetingId
+      || summaryResponse?.status !== 'idle' || meetingSummary !== null || !meetingDetails.transcripts.length) return;
+
+    if (source !== 'recording') {
+      setHasCheckedAutoGen(true);
+      return;
+    }
+
+    if (meetingId) void applyPendingFolder(meetingId);
+    if (!isAutoSummary) {
+      setHasCheckedAutoGen(true);
+      return;
+    }
+    if (isModelConfigLoading || !modelConfig) return;
+
+    let active = true;
+    const check = async () => {
+      const ready = modelConfig.provider !== 'builtin-ai'
+        || await invoke<boolean>('builtin_ai_is_model_ready', { modelName: modelConfig.model, refresh: true })
+          .catch(() => false);
+      if (active) {
+        setShouldAutoGenerate(ready);
+        setHasCheckedAutoGen(true);
       }
     };
-
-    checkAutoGen();
-  }, [meetingDetails, meetingSummary, summaryResponse, isLoading, hasCheckedAutoGen, setupAutoGeneration]);
+    void check();
+    return () => { active = false; };
+  }, [hasCheckedAutoGen, isLoading, meetingDetails, meetingId, summaryResponse, meetingSummary,
+    source, isAutoSummary, isModelConfigLoading, modelConfig]);
 
   if (error) {
     return (

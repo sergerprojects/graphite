@@ -18,7 +18,7 @@ import {
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
     segments: TranscriptDisplaySegment[];
-    /** Live transcript: show contiguous same-speaker lines as a single paragraph. */
+    /** Join nearby live fragments into readable paragraphs. */
     groupSpeakerRows?: boolean;
     /** Whether recording is in progress */
     isRecording?: boolean;
@@ -92,17 +92,20 @@ function SegmentTooltip({
     timestamp,
     confidence,
     showConfidence,
+    speaker,
 }: {
     children: ReactElement;
     timestamp: number;
     confidence?: number;
     showConfidence: boolean;
+    speaker?: string;
 }) {
     return (
         <Tooltip>
             <TooltipTrigger asChild>{children}</TooltipTrigger>
             <TooltipContent>
                 {formatRecordingTime(timestamp)}
+                {speaker && <span> · {speaker}</span>}
                 {confidence !== undefined && showConfidence && (
                     <ConfidenceIndicator confidence={confidence} showIndicator={showConfidence} />
                 )}
@@ -122,6 +125,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     speaker,
     rawSpeaker,
     paragraph,
+    mixedAttribution,
     streamingFragment,
     onDelete,
     onRename,
@@ -135,6 +139,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     speaker?: string; // "You" / "Others"; omitted when same as previous segment
     rawSpeaker?: string; // this line's real speaker (for renaming)
     paragraph?: TranscriptDisplaySegment[];
+    mixedAttribution?: boolean;
     streamingFragment?: { id: string; text: string };
     onDelete?: (id: string) => void;
     onRename?: (from: string, to: string) => void;
@@ -198,6 +203,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
                                 timestamp={segment.timestamp}
                                 confidence={segment.confidence}
                                 showConfidence={showConfidence}
+                                speaker={mixedAttribution ? segment.speaker ?? 'Unknown speaker' : undefined}
                             >
                                 <span id={`segment-${segment.id}`}>{index > 0 && ' '}{paragraphText?.[index]}</span>
                             </SegmentTooltip>
@@ -254,8 +260,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     onRenameSpeaker,
 }) => {
     const blocks = useMemo(
-        () => transcriptDisplayBlocks(segments, groupSpeakerRows && isRecording),
-        [segments, groupSpeakerRows, isRecording],
+        () => transcriptDisplayBlocks(segments, groupSpeakerRows),
+        [segments, groupSpeakerRows],
     );
     const useVirtualization = blocks.length >= VIRTUALIZATION_THRESHOLD;
 
@@ -302,7 +308,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
 
     const renderBlock = (block: TranscriptDisplayBlock, index: number) => {
         const segment = block.segments[0];
-        const previousSpeaker = blocks[index - 1]?.segments[0].speaker;
+        const previousSpeaker = blocks[index - 1]?.speaker;
         const paragraph = block.segments.length > 1 ? block.segments : undefined;
         const streaming = paragraph?.find(row => row.id === streamingSegmentId);
         const streamingText = streaming && getDisplayText(streaming);
@@ -318,9 +324,10 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                 confidence={segment.confidence}
                 isStreaming={paragraph ? !!streamingFragment : streamingSegmentId === segment.id}
                 showConfidence={showConfidence}
-                speaker={segment.speaker !== previousSpeaker ? segment.speaker : undefined}
-                rawSpeaker={segment.speaker}
+                speaker={block.speaker !== previousSpeaker ? block.speaker : undefined}
+                rawSpeaker={block.speaker}
                 paragraph={paragraph}
+                mixedAttribution={block.mixedAttribution}
                 streamingFragment={streamingFragment}
                 onDelete={onDeleteSegment}
                 onRename={onRenameSpeaker}

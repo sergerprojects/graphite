@@ -42,7 +42,6 @@ interface SummaryPanelProps {
   summaryStatus: 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
   transcripts: Transcript[];
   modelConfig: ModelConfig;
-  onSaveModelConfig: (config?: ModelConfig) => Promise<void>;
   onGenerateSummary: (customPrompt: string, isRegeneration?: boolean) => Promise<void>;
   onStopGeneration: () => void;
   customPrompt: string;
@@ -71,7 +70,6 @@ export function SummaryPanel({
   summaryStatus,
   transcripts,
   modelConfig,
-  onSaveModelConfig,
   onGenerateSummary,
   onStopGeneration,
   customPrompt,
@@ -230,7 +228,6 @@ export function SummaryPanel({
         <div className="flex items-center w-full min-w-0 gap-2 flex-wrap">
           <SummaryGeneratorButtonGroup
             modelConfig={modelConfig}
-            onSaveModelConfig={onSaveModelConfig}
             onGenerateSummary={onGenerateSummary}
             onStopGeneration={onStopGeneration}
             customPrompt={customPrompt}

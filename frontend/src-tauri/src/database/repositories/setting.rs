@@ -22,6 +22,9 @@ pub struct SaveTranscriptConfigRequest {
     pub api_key: Option<String>,
 }
 
+pub const DEFAULT_AI_PROVIDER: &str = "builtin-ai";
+pub const DEFAULT_AI_MODEL: &str = "qwen3.5:4b";
+
 pub struct SettingsRepository;
 
 // Transcript providers: localWhisper, deepgram, elevenLabs, groq, openai
@@ -41,9 +44,11 @@ impl SettingsRepository {
     pub async fn ensure_default_summary_config(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO settings (id, provider, model, whisperModel)
-             VALUES ('1', 'claude-code', 'sonnet', 'large-v3')
+             VALUES ('1', ?, ?, 'large-v3')
              ON CONFLICT(id) DO NOTHING",
         )
+        .bind(DEFAULT_AI_PROVIDER)
+        .bind(DEFAULT_AI_MODEL)
         .execute(pool)
         .await?;
         Ok(())
@@ -363,13 +368,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn fresh_summary_config_defaults_to_claude_and_preserves_a_local_choice() {
+    async fn fresh_ai_config_is_local_and_keeps_explicit_choices() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
 
         SettingsRepository::ensure_default_summary_config(&pool).await.unwrap();
         let config = SettingsRepository::get_model_config(&pool).await.unwrap().unwrap();
-        assert_eq!((config.provider.as_str(), config.model.as_str()), ("claude-code", "sonnet"));
+        assert_eq!((config.provider.as_str(), config.model.as_str()), ("builtin-ai", "qwen3.5:4b"));
 
         SettingsRepository::save_model_config(&pool, "builtin-ai", "qwen3.5:2b", "large-v3", None)
             .await
@@ -377,6 +382,13 @@ mod tests {
         SettingsRepository::ensure_default_summary_config(&pool).await.unwrap();
         let config = SettingsRepository::get_model_config(&pool).await.unwrap().unwrap();
         assert_eq!((config.provider.as_str(), config.model.as_str()), ("builtin-ai", "qwen3.5:2b"));
+
+        SettingsRepository::save_model_config(&pool, "claude-code", "haiku", "large-v3", None)
+            .await
+            .unwrap();
+        SettingsRepository::ensure_default_summary_config(&pool).await.unwrap();
+        let config = SettingsRepository::get_model_config(&pool).await.unwrap().unwrap();
+        assert_eq!((config.provider.as_str(), config.model.as_str()), ("claude-code", "haiku"));
     }
 
     #[tokio::test]

@@ -512,10 +512,11 @@ pub async fn api_get_model_config<R: Runtime>(
             }
         }
         Ok(None) => {
-            // Fresh install: summaries default to the user's Claude Code.
+            // A fresh database can be read before its default row has been saved.
+            use crate::database::repositories::setting::{DEFAULT_AI_MODEL, DEFAULT_AI_PROVIDER};
             Ok(Some(ModelConfig {
-                provider: "claude-code".to_string(),
-                model: "sonnet".to_string(),
+                provider: DEFAULT_AI_PROVIDER.into(),
+                model: DEFAULT_AI_MODEL.into(),
                 whisper_model: "large-v3".to_string(),
                 api_key: None,
                 ollama_endpoint: None,

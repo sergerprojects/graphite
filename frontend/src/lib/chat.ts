@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 
-export type ChatModel = 'haiku' | 'sonnet' | 'opus';
 export type ChatProvider = 'claude' | 'chatgpt';
+export type MeetingAiProvider = 'local' | ChatProvider;
 export type ChatProviderStatus = 'ready' | 'signed_out' | 'missing' | 'unavailable';
 export interface ChatTurn {
   role: 'user' | 'assistant';
@@ -16,15 +16,15 @@ export async function askMeeting(args: {
   title: string;
   attendees: string[];
   history: ChatTurn[];
-  model: ChatModel;
-  provider: ChatProvider;
+  /** Guard: native rejects a request if the saved provider changed before sending. */
+  provider: MeetingAiProvider;
   /** True once the meeting is over: answers look back at the whole call. */
   finished?: boolean;
 }): Promise<string> {
   return invoke<string>('meeting_chat', args);
 }
 
-export function chatProviderStatus(provider: ChatProvider): Promise<ChatProviderStatus> {
+export function chatProviderStatus(provider: MeetingAiProvider): Promise<ChatProviderStatus> {
   return invoke<ChatProviderStatus>('chat_provider_status', { provider });
 }
 

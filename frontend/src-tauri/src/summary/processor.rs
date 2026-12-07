@@ -3,7 +3,7 @@ use crate::summary::templates::Template;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
-use std::path::PathBuf;
+use std::{collections::VecDeque, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -67,6 +67,39 @@ pub fn require_visible_markdown(stage: &str, cleaned: &CleanedLlmMarkdown) -> Re
 }
 
 const MAX_CHUNK_ATTEMPTS: usize = 2;
+
+/// Leave space for formatting and output. A timestamped transcript often uses
+/// more tokens than its English prose would suggest.
+pub(crate) fn local_input_threshold(context_size: usize) -> usize {
+    use crate::summary::summary_engine::models::DEFAULT_MAX_TOKENS;
+    let available = context_size.saturating_sub(DEFAULT_MAX_TOKENS as usize + 2048);
+    (available.saturating_mul(2) / 3).max(1024)
+}
+
+/// Preserve every byte. Prefer a row boundary near the middle when there is one.
+fn split_context_overflow(chunk: &str) -> Option<(&str, &str)> {
+    let characters = chunk.chars().count();
+    if characters < 1024 {
+        return None;
+    }
+    let (middle, _) = chunk.char_indices().nth(characters / 2)?;
+    let slack = chunk.len() / 8;
+    let offset = chunk[..middle]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .filter(|index| middle - index <= slack)
+        .or_else(|| chunk[middle..].find('\n')
+            .map(|index| index + 1)
+            .filter(|distance| *distance <= slack)
+            .map(|distance| middle + distance))
+        .unwrap_or(middle);
+    Some(chunk.split_at(offset))
+}
+
+fn is_local_context_overflow(provider: &LLMProvider, error: &str) -> bool {
+    provider == &LLMProvider::BuiltInAI
+        && (error.contains("prompt_too_long:") || error.contains("Failed to add token to batch"))
+}
 
 fn should_retry_chunk_failure(
     attempt: usize,
@@ -406,14 +439,16 @@ pub(crate) async fn generate_meeting_summary(
             if (provider == &LLMProvider::Ollama || provider == &LLMProvider::BuiltInAI)
                 && total_tokens >= token_threshold
             {
-                let chunks = chunk_text(text, token_threshold - 300, 100);
-                let num_chunks = chunks.len();
-                let mut chunk_summaries = Vec::with_capacity(num_chunks);
-                for (index, chunk) in chunks.iter().enumerate() {
+                let chunk_size = token_threshold.saturating_sub(300).max(1);
+                let mut pending: VecDeque<_> = chunk_text(text, chunk_size, 100).into();
+                let mut chunk_summaries = Vec::with_capacity(pending.len());
+                while let Some(chunk) = pending.pop_front() {
+                    let index = chunk_summaries.len();
+                    let num_chunks = index + 1 + pending.len();
                     if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
                         return Err("Summary generation was cancelled".to_string());
                     }
-                    let prompt = build_chunk_summary_user_prompt(chunk);
+                    let prompt = build_chunk_summary_user_prompt(&chunk);
                     for attempt in 1..=MAX_CHUNK_ATTEMPTS {
                         let result = match generate_summary(
                             client, provider, model_name, api_key, "You are an expert meeting summarizer.",
@@ -440,6 +475,15 @@ pub(crate) async fn generate_meeting_summary(
                                 if cancellation_token.is_some_and(CancellationToken::is_cancelled) =>
                             {
                                 return Err("Summary generation was cancelled".to_string());
+                            }
+                            Err(error) if is_local_context_overflow(provider, &error) => {
+                                let Some((first, second)) = split_context_overflow(&chunk) else {
+                                    return Err("The local summary model could not fit a short transcript section in its context.".into());
+                                };
+                                info!("Splitting oversized local summary section {} into smaller requests", index + 1);
+                                pending.push_front(second.to_string());
+                                pending.push_front(first.to_string());
+                                break;
                             }
                             Err(error) if should_retry_chunk_failure(attempt, cancellation_token) => {
                                 warn!(
@@ -475,22 +519,45 @@ pub(crate) async fn generate_meeting_summary(
                     return Err("Multi-level summarization failed: No chunks were processed successfully.".to_string());
                 }
                 successful_chunk_count = chunk_summaries.len() as i64;
+                let combine = |summaries: &[String]| {
+                    let prompt = build_combine_summary_user_prompt(&summaries.join("\n---\n"));
+                    async move {
+                        let completion = generate_summary(
+                            client, provider, model_name, api_key,
+                            "You are an expert at synthesizing meeting summaries.", &prompt,
+                            ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
+                            app_data_dir, cancellation_token,
+                        ).await?;
+                        let cleaned = clean_llm_markdown_detailed(&completion.content);
+                        let stripped = completion.reasoning_stripped || cleaned.reasoning_stripped;
+                        require_visible_markdown("Combined summary", &cleaned)?;
+                        Ok::<_, String>((cleaned.markdown, stripped))
+                    }
+                };
+                // Reduce long local summaries in small groups. Each input summary has
+                // a bounded output, but all of them together may still exceed context.
+                if provider == &LLMProvider::BuiltInAI {
+                    const SUMMARIES_PER_COMBINE: usize = 4;
+                    while chunk_summaries.len() > SUMMARIES_PER_COMBINE {
+                        let mut reduced = Vec::new();
+                        for batch in chunk_summaries.chunks(SUMMARIES_PER_COMBINE) {
+                            if batch.len() == 1 {
+                                reduced.push(batch[0].clone());
+                            } else {
+                                let (markdown, stripped) = combine(batch).await?;
+                                stage_reasoning_stripped |= stripped;
+                                reduced.push(markdown);
+                            }
+                        }
+                        chunk_summaries = reduced;
+                    }
+                }
                 content_to_summarize = if chunk_summaries.len() == 1 {
                     chunk_summaries.remove(0)
                 } else {
-                    let prompt = build_combine_summary_user_prompt(&chunk_summaries.join("\n---\n"));
-                    let completion = generate_summary(
-                        client, provider, model_name, api_key,
-                        "You are an expert at synthesizing meeting summaries.", &prompt,
-                        ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
-                        app_data_dir, cancellation_token,
-                    )
-                    .await?;
-                    let cleaned = clean_llm_markdown_detailed(&completion.content);
-                    stage_reasoning_stripped |=
-                        completion.reasoning_stripped || cleaned.reasoning_stripped;
-                    require_visible_markdown("Combined summary", &cleaned)?;
-                    cleaned.markdown
+                    let (markdown, stripped) = combine(&chunk_summaries).await?;
+                    stage_reasoning_stripped |= stripped;
+                    markdown
                 };
             } else {
                 successful_chunk_count = 1;
@@ -672,6 +739,39 @@ mod tests {
     #[test]
     fn chunk_text_progresses_when_overlap_matches_window() {
         assert_eq!(chunk_text("abcd", 1, 1), vec!["abc", "bcd"]);
+    }
+
+    #[test]
+    fn dense_local_meeting_uses_smaller_initial_sections() {
+        let input = (0..3700).map(|index| {
+            format!("[04:{:02}:{:02}] Speaker 2: fixture\n", (index / 60) % 60, index % 60)
+        }).collect::<String>();
+        let budget = local_input_threshold(32768);
+        assert!(budget < 32768 - 4096);
+        let old = chunk_text(&input, 32768 - 600, 100);
+        let new = chunk_text(&input, budget - 300, 100);
+        assert!(new.len() > old.len());
+        assert!(new.iter().all(|chunk| rough_token_count(chunk) <= budget));
+    }
+
+    #[test]
+    fn splitting_on_context_overflow_keeps_every_unicode_row() {
+        let input = format!("{}{}", "00:01 Speaker 2: 会議\n".repeat(42), "00:02 Speaker 3: élève\n".repeat(42));
+        let (head, tail) = split_context_overflow(&input).unwrap();
+        assert!(head.ends_with('\n'));
+        assert!(!tail.is_empty());
+        assert_eq!(format!("{head}{tail}"), input);
+        assert!(split_context_overflow("too short to split again").is_none());
+    }
+
+    #[test]
+    fn only_local_context_errors_trigger_smaller_requests() {
+        let legacy = "Generation failed: Failed to add token to batch";
+        let precise = "Generation failed: prompt_too_long: 33000 tokens";
+        assert!(is_local_context_overflow(&LLMProvider::BuiltInAI, legacy));
+        assert!(is_local_context_overflow(&LLMProvider::BuiltInAI, precise));
+        assert!(!is_local_context_overflow(&LLMProvider::BuiltInAI, "Generation cancelled"));
+        assert!(!is_local_context_overflow(&LLMProvider::Ollama, precise));
     }
 
     #[test]

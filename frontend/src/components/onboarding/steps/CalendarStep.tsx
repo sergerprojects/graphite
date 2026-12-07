@@ -9,9 +9,10 @@ export function CalendarStep({ onBack, onComplete }: { onBack: () => void; onCom
   const { completeOnboarding } = useOnboarding();
   const [finishing, setFinishing] = useState(false);
   const [finishFailed, setFinishFailed] = useState(false);
+  const [calendar, setCalendar] = useState({ connected: false, busy: false });
 
   async function finish() {
-    if (finishing) return;
+    if (finishing || calendar.busy) return;
     setFinishing(true);
     setFinishFailed(false);
     try {
@@ -26,23 +27,25 @@ export function CalendarStep({ onBack, onComplete }: { onBack: () => void; onCom
   return (
     <OnboardingContainer
       title="Connect your calendar"
-      description="Optional. Graphite reads your calendar to name meetings and see who was invited."
+      description="Optional. Connect a calendar for meeting titles, attendees, and reminders."
       hideProgress
       footer={(
         <div className="mx-auto max-w-lg space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <Button onClick={onBack} disabled={finishing} variant="ghost"><ChevronLeft /> Back to practice</Button>
-            <Button onClick={finish} disabled={finishing}>{finishing ? 'Finishing setup…' : 'Finish setup'}</Button>
+            <Button onClick={onBack} disabled={finishing || calendar.busy} variant="ghost"><ChevronLeft /> Back to practice</Button>
+            <Button onClick={finish} disabled={finishing || calendar.busy}>
+              {finishing ? 'Finishing setup…' : calendar.connected ? 'Finish setup' : 'Skip for now'}
+            </Button>
           </div>
           {finishFailed && <p role="alert" className="text-sm text-red-700">Couldn’t finish setup. Try again.</p>}
           <p className="text-xs text-gray-600">
-            You can finish without connecting. Find calendar connections in Settings → Calendar and chat accounts in Settings → AI Setup.
+            You can connect later in Settings → Calendar. Your meeting AI is set separately in Settings → AI Setup.
           </p>
         </div>
       )}
     >
       <div className="mx-auto max-w-lg">
-        <CalendarSettings section="calendar" />
+        <CalendarSettings section="calendar" onConnectionChange={setCalendar} />
       </div>
     </OnboardingContainer>
   );

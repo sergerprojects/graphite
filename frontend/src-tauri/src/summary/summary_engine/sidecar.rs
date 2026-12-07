@@ -41,6 +41,9 @@ pub struct SidecarManager {
     /// Shutdown flag
     should_shutdown: Arc<AtomicBool>,
 
+    /// Keep each request and its response together, including health checks.
+    request_lock: Arc<Mutex<()>>,
+
     /// Active request count (for graceful shutdown)
     active_request_count: Arc<AtomicUsize>,
 
@@ -97,6 +100,7 @@ impl SidecarManager {
             last_activity: Arc::new(RwLock::new(Instant::now())),
             is_healthy: Arc::new(AtomicBool::new(false)),
             should_shutdown: Arc::new(AtomicBool::new(false)),
+            request_lock: Arc::new(Mutex::new(())),
             active_request_count: Arc::new(AtomicUsize::new(0)),
             helper_binary_path,
             current_model_path: Arc::new(RwLock::new(None)),
@@ -352,6 +356,7 @@ impl SidecarManager {
     pub async fn send_request(&self, request_json: String, timeout: Duration) -> Result<String> {
         // Track active request
         let _guard = RequestGuard::new(self.active_request_count.clone());
+        let _request = self.request_lock.lock().await;
 
         // Write request to stdin
         {
@@ -411,6 +416,7 @@ impl SidecarManager {
 
     /// Send ping to keep sidecar alive
     async fn send_ping(&self) -> Result<()> {
+        let Ok(_request) = self.request_lock.try_lock() else { return Ok(()) };
         let request = serde_json::json!({"type": "ping"}).to_string();
         let timeout = Duration::from_secs(5);
 
@@ -562,6 +568,7 @@ impl SidecarManager {
             last_activity: self.last_activity.clone(),
             is_healthy: self.is_healthy.clone(),
             should_shutdown: self.should_shutdown.clone(),
+            request_lock: self.request_lock.clone(),
             active_request_count: self.active_request_count.clone(),
             helper_binary_path: self.helper_binary_path.clone(),
             current_model_path: self.current_model_path.clone(),
@@ -610,6 +617,7 @@ impl SidecarManager {
             last_activity: self.last_activity.clone(),
             is_healthy: self.is_healthy.clone(),
             should_shutdown: self.should_shutdown.clone(),
+            request_lock: self.request_lock.clone(),
             active_request_count: self.active_request_count.clone(),
             helper_binary_path: self.helper_binary_path.clone(),
             current_model_path: self.current_model_path.clone(),
