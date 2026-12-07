@@ -32,6 +32,20 @@ impl AudioChunk {
     pub(crate) fn source_for_interval(&self, start: f64, end: f64) -> Option<DeviceType> {
         source_for_interval(&self.source_windows, start, end)
     }
+
+    pub(crate) fn interval_source(&self, start: f64, end: f64) -> IntervalSource {
+        interval_source(&self.source_windows, start, end)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntervalSource {
+    Microphone,
+    System,
+    /// Some clean system audio and otherwise quiet. A current call marker
+    /// may confirm who's speaking, but audio alone cannot name the source.
+    WeakSystem,
+    Unclear,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,15 +61,24 @@ pub(super) fn source_for_interval(
     start: f64,
     end: f64,
 ) -> Option<DeviceType> {
+    match interval_source(windows, start, end) {
+        IntervalSource::Microphone => Some(DeviceType::Microphone),
+        IntervalSource::System => Some(DeviceType::System),
+        IntervalSource::WeakSystem | IntervalSource::Unclear => None,
+    }
+}
+
+fn interval_source(windows: &[AudioSourceWindow], start: f64, end: f64) -> IntervalSource {
     const SIGNAL_FLOOR: f64 = 1e-8;
     const SOURCE_RATIO: f64 = 2.5;
 
     let duration = end - start;
     if !duration.is_finite() || duration <= 0.0 {
-        return None;
+        return IntervalSource::Unclear;
     }
     let mut mic = 0.0;
     let mut system = 0.0;
+    let mut mixed = 0.0;
     let first = windows.partition_point(|window| window.end <= start);
     for window in windows[first..].iter().take_while(|window| window.start < end) {
         let overlap = end.min(window.end) - start.max(window.start);
@@ -65,14 +88,18 @@ pub(super) fn source_for_interval(
             && window.system_energy > SOURCE_RATIO * window.mic_energy
         {
             system += overlap;
+        } else if window.mic_energy >= SIGNAL_FLOOR {
+            mixed += overlap;
         }
     }
     if mic >= duration * 0.55 && system < duration * 0.20 {
-        Some(DeviceType::Microphone)
+        IntervalSource::Microphone
     } else if system >= duration * 0.55 && mic < duration * 0.20 {
-        Some(DeviceType::System)
+        IntervalSource::System
+    } else if system >= duration * 0.25 && mic + mixed < duration * 0.10 {
+        IntervalSource::WeakSystem
     } else {
-        None
+        IntervalSource::Unclear
     }
 }
 

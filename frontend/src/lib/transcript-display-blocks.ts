@@ -58,14 +58,8 @@ function canJoin(block: TranscriptDisplayBlock, row: TranscriptDisplaySegment): 
 
     const currentKey = speakerKey(row);
     const previousKey = speakerKey(previous);
-    if (currentKey && currentKey === previousKey && !block.mixedAttribution) return true;
-    if (currentKey === 'you' || previousKey === 'you') return false;
-
-    // An unknown span must not bridge two distinct attributed speakers.
-    if (currentKey && block.segments.some(fragment => {
-        const key = speakerKey(fragment);
-        return key !== undefined && key !== currentKey;
-    })) return false;
+    // A known turn keeps its own label even when an unidentified fragment is adjacent.
+    if (currentKey || previousKey) return currentKey === previousKey && !block.mixedAttribution;
 
     return gap <= MAX_CONTINUATION_GAP_SECONDS && continuesSentence(previous.text, row.text);
 }

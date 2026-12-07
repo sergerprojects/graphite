@@ -29,19 +29,16 @@ describe('live transcript display blocks', () => {
         expect(transcriptDisplayBlocks(rows, false).every(block => block.segments.length === 1)).toBe(true);
     });
 
-    test('joins an unfinished phrase through a brief speaker-label change without reassigning any row', () => {
+    test('keeps a named turn visible between unidentified fragments without reassigning any row', () => {
         const rows = [
             row('a', 20, 20.32, 'Unknown speaker', 'that might'),
             row('b', 20.35, 20.54, 'Ada Park', 'be'),
             row('c', 20.6, 21.4, 'Unknown speaker', 'worth a look.'),
         ];
         const blocks = transcriptDisplayBlocks(rows, true);
-        expect(blocks).toHaveLength(1);
-        expect(blocks[0].speaker).toBe('Speaker uncertain');
-        expect(blocks[0].mixedAttribution).toBe(true);
-        expect(blocks[0].segments.map(segment => segment.text).join(' ')).toBe('that might be worth a look.');
-        expect(blocks[0].segments.map(segment => segment.speaker)).toEqual(['Unknown speaker', 'Ada Park', 'Unknown speaker']);
-        expect(blocks[0].segments[1]).toBe(rows[1]);
+        expect(blocks.map(block => block.speaker)).toEqual(['Unknown speaker', 'Ada Park', 'Unknown speaker']);
+        expect(blocks.map(block => block.segments)).toEqual([[rows[0]], [rows[1]], [rows[2]]]);
+        expect(blocks[1].segments[0]).toBe(rows[1]);
         expect(ids(rows, false)).toEqual([['a'], ['b'], ['c']]);
     });
 
@@ -73,7 +70,7 @@ describe('live transcript display blocks', () => {
             row('g', 2.35, 2.7, 'Unknown speaker', 'we can.'),
             row('h', 2.75, 3, 'Unknown speaker', 'try another.'),
         ];
-        expect(ids(rows)).toEqual([['a', 'b'], ['c'], ['d'], ['e'], ['f'], ['g'], ['h']]);
+        expect(ids(rows)).toEqual([['a'], ['b'], ['c'], ['d'], ['e'], ['f'], ['g'], ['h']]);
         expect(ids([row('a', 0, 1, 'Others', 'could'), row('b', 2, 3, 'Others', 'work')]))
             .toEqual([['a'], ['b']]);
     });
@@ -95,7 +92,7 @@ describe('live transcript display blocks', () => {
     });
 });
 
-test('the live transcript renders uncertain fragments inside one bubble', async () => {
+test('the live transcript shows a known speaker next to unidentified turns', async () => {
     const { createElement } = await import('react');
     const { renderToStaticMarkup } = await import('react-dom/server');
     const { TooltipProvider } = await import('@/components/ui/tooltip');
@@ -112,10 +109,7 @@ test('the live transcript renders uncertain fragments inside one bubble', async 
         createElement(VirtualizedTranscriptView, { segments, groupSpeakerRows: true }),
     ));
     const paragraphs = [...html.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/g)].map(match => match[1]);
-    const joined = paragraphs.filter(paragraph => paragraph.includes('id="segment-a"'));
-    expect(joined).toHaveLength(1);
-    expect(joined[0]).toContain('id="segment-b"');
-    expect(joined[0]).toContain('id="segment-c"');
-    expect(html).toContain('Speaker uncertain');
-    expect(paragraphs.some(paragraph => paragraph === 'Agreed.')).toBe(true);
+    expect(html).toContain('>Ada<');
+    expect(html).not.toContain('Speaker uncertain');
+    expect(paragraphs).toEqual(['that might', 'be', 'worth a look.', 'Agreed.']);
 });

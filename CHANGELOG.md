@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.50
+- On Mac, Graphite can finish detecting that a Google Meet call ended when Chrome stops exposing the page after a confirmed exit. An active or reconnecting call cancels that stop.
+- Live transcripts keep a speaker’s label when an unidentified fragment follows. Graphite uses the current call’s speaker marker to name short remote turns when the audio evidence alone is weak.
+
 ## 0.9.49
 - Meeting chat, summaries, and Slack drafts use the same selection in AI Setup. On-device AI is the default for new setups, and you can choose Claude or ChatGPT. If the selected provider is unavailable, Graphite keeps the request with that provider.
 - On macOS, Graphite can read the calendar you select from Apple Calendar. Calendar setup is optional, and availability depends on your Mac’s account and permission settings.

@@ -5,7 +5,7 @@
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
 use super::turns::{split_turns, Speaker, Turn};
-use crate::audio::{AudioChunk, RecordingDeviceType};
+use crate::audio::{recording_state::IntervalSource, AudioChunk, RecordingDeviceType};
 use crate::capture::names::{self, TurnMarker};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -44,31 +44,30 @@ impl Recognition {
     }
 }
 
-fn speaker_for_interval(chunk: &AudioChunk, start: f64, end: f64) -> Speaker {
-    match chunk.source_for_interval(start, end) {
-        Some(RecordingDeviceType::Microphone) => Speaker::You,
-        Some(RecordingDeviceType::System) => match names::live_turn_marker(start, end) {
+fn speaker_for_interval(
+    source: IntervalSource,
+    marker: impl FnOnce() -> TurnMarker,
+) -> Speaker {
+    match source {
+        IntervalSource::Microphone => Speaker::You,
+        IntervalSource::Unclear => Speaker::Unknown,
+        IntervalSource::System | IntervalSource::WeakSystem => match marker() {
             TurnMarker::Name(name) => Speaker::Remote(Some(name)),
-            TurnMarker::Unobserved => Speaker::Remote(None),
-            TurnMarker::Ambiguous => Speaker::Unknown,
+            TurnMarker::Unobserved if source == IntervalSource::System => Speaker::Remote(None),
+            TurnMarker::Unobserved | TurnMarker::Ambiguous => Speaker::Unknown,
         },
-        None => Speaker::Unknown,
     }
 }
 
 enum TurnAttribution<'a> {
     Final(&'a str),
-    IdentifyRemote {
-        observed: Option<&'a str>,
-        fallback: &'a str,
-    },
+    IdentifyRemote { observed: Option<&'a str> },
 }
 
 fn turn_attribution<'a>(
     chunk: &AudioChunk,
     turn: &'a Turn<'_>,
     joined_chunk: bool,
-    one_on_one: bool,
 ) -> TurnAttribution<'a> {
     let observed = match &turn.speaker {
         Speaker::You => return TurnAttribution::Final("You"),
@@ -76,21 +75,17 @@ fn turn_attribution<'a>(
         Speaker::Remote(name) => name.as_deref(),
     };
 
-    if joined_chunk {
-        if let Some(name) = observed {
-            return TurnAttribution::Final(name);
-        }
-        // The word groups that formed the turn may have gaps. Require strong remote
-        // evidence across the complete clip before handing it to voice identification.
-        if chunk.source_for_interval(turn.start, turn.end) != Some(RecordingDeviceType::System) {
-            return TurnAttribution::Final("Unknown speaker");
-        }
+    if let Some(name) = observed.filter(|_| joined_chunk) {
+        return TurnAttribution::Final(name);
+    }
+    // Word groups can have gaps. Only clean remote audio can be fingerprinted,
+    // even when a visible call marker can name the words within that interval.
+    if chunk.source_for_interval(turn.start, turn.end) != Some(RecordingDeviceType::System) {
+        let fallback = if joined_chunk { "Unknown speaker" } else { "Others" };
+        return TurnAttribution::Final(observed.unwrap_or(fallback));
     }
 
-    TurnAttribution::IdentifyRemote {
-        observed,
-        fallback: if one_on_one { "Others" } else { observed.unwrap_or("Others") },
-    }
+    TurnAttribution::IdentifyRemote { observed }
 }
 
 fn remote_clip<'a>(samples: &'a [f32], chunk: &AudioChunk, turn: &Turn<'_>) -> Option<&'a [f32]> {
@@ -108,9 +103,9 @@ async fn label_turn<R: Runtime>(
     turn: &Turn<'_>,
     joined_chunk: bool,
 ) -> String {
-    let (observed, fallback) = match turn_attribution(chunk, turn, joined_chunk, names::is_calendar_one_on_one()) {
+    let observed = match turn_attribution(chunk, turn, joined_chunk) {
         TurnAttribution::Final(label) => return label.into(),
-        TurnAttribution::IdentifyRemote { observed, fallback } => (observed, fallback),
+        TurnAttribution::IdentifyRemote { observed } => observed,
     };
 
     let samples = voice_samples.and_then(|samples| {
@@ -123,12 +118,14 @@ async fn label_turn<R: Runtime>(
             {
                 names::note_voice_name(app, &label, &name);
             }
-            return label;
+            // A current call marker carries direct evidence for this turn.
+            // Keep learning the voice without replacing that name with a cluster label.
+            return observed.unwrap_or(&label).into();
         }
     }
 
     // Confirmed remote audio without a name still qualifies for later speaker matching.
-    fallback.into()
+    observed.unwrap_or("Others").into()
 }
 
 fn trace_asr(chunk: &AudioChunk, outcome: &str) {
@@ -296,7 +293,10 @@ pub fn start_transcription_task<R: Runtime>(
 
                                         let timing = token_timing.as_ref().map(|(tokens, times)| (tokens.as_slice(), times.as_slice()));
                                         let turns = split_turns(&transcript, timing, chunk_timestamp, chunk_duration,
-                                            |start, end| speaker_for_interval(&chunk, start, end));
+                                            |start, end| speaker_for_interval(
+                                                chunk.interval_source(start, end),
+                                                || names::live_turn_marker(start, end),
+                                            ));
                                         let joined_chunk = turns.len() > 1;
                                         crate::calendar::silence::note_speech();
                                         for turn in turns {
@@ -723,8 +723,8 @@ mod speaker_attribution_tests {
         let chunk = fictional_chunk();
         let reply = Turn { text: "I'll review the fixture.", start: 0.25, end: 1.0, speaker: Speaker::Remote(None) };
         assert!(matches!(
-            turn_attribution(&chunk, &reply, true, false),
-            TurnAttribution::IdentifyRemote { observed: None, fallback: "Others" },
+            turn_attribution(&chunk, &reply, true),
+            TurnAttribution::IdentifyRemote { observed: None },
         ));
         let samples: Vec<_> = (0..100).map(|n| n as f32).collect();
         assert_eq!(remote_clip(&samples, &chunk, &reply), Some(&samples[25..100]));
@@ -734,17 +734,57 @@ mod speaker_attribution_tests {
     fn mixed_clip_and_contradictory_markers_cannot_gain_a_name() {
         let chunk = fictional_chunk();
         let mixed = Turn { text: "Yes, I'll check.", start: 0.0, end: 1.0, speaker: Speaker::Remote(None) };
-        for one_on_one in [false, true] {
-            assert!(matches!(turn_attribution(&chunk, &mixed, true, one_on_one), TurnAttribution::Final("Unknown speaker")));
-            let conflicting = Turn { speaker: Speaker::Unknown, start: 0.25, ..mixed };
-            assert!(matches!(turn_attribution(&chunk, &conflicting, true, one_on_one), TurnAttribution::Final("Unknown speaker")));
-        }
+        assert!(matches!(turn_attribution(&chunk, &mixed, true), TurnAttribution::Final("Unknown speaker")));
+        let conflicting = Turn { speaker: Speaker::Unknown, start: 0.25, ..mixed };
+        assert!(matches!(turn_attribution(&chunk, &conflicting, true), TurnAttribution::Final("Unknown speaker")));
+    }
+
+    #[test]
+    fn weak_remote_word_needs_its_own_current_call_marker() {
+        let chunk = AudioChunk {
+            source_windows: vec![
+                source_window(0.0, 0.42, 0.0, 0.1),
+                source_window(0.42, 1.0, 0.0, 0.0),
+            ],
+            ..fictional_chunk()
+        };
+        let source = chunk.interval_source(0.0, 1.0);
+        assert_eq!(chunk.source_for_interval(0.0, 1.0), None);
+        assert_eq!(source, IntervalSource::WeakSystem);
+        assert_eq!(
+            speaker_for_interval(source, || TurnMarker::Name("Fixture guest".into())),
+            Speaker::Remote(Some("Fixture guest".into())),
+        );
+        let turn = Turn { text: "A fictional example.", start: 0.0, end: 1.0,
+            speaker: Speaker::Remote(Some("Fixture guest".into())) };
+        assert!(matches!(turn_attribution(&chunk, &turn, false), TurnAttribution::Final("Fixture guest")));
+        assert_eq!(speaker_for_interval(source, || TurnMarker::Unobserved), Speaker::Unknown);
+        assert_eq!(speaker_for_interval(source, || TurnMarker::Ambiguous), Speaker::Unknown);
+    }
+
+    #[test]
+    fn weak_remote_fallback_cannot_claim_local_or_mixed_words() {
+        let chunk = AudioChunk {
+            source_windows: vec![
+                source_window(0.0, 0.40, 0.0, 0.1),
+                source_window(0.40, 0.55, 0.1, 0.1),
+                source_window(0.55, 1.0, 0.0, 0.0),
+            ],
+            ..fictional_chunk()
+        };
+        let marker = || panic!("A call marker must not override local or mixed audio");
+        assert_eq!(speaker_for_interval(chunk.interval_source(0.0, 1.0), marker), Speaker::Unknown);
+        assert_eq!(speaker_for_interval(fictional_chunk().interval_source(0.0, 0.25), marker), Speaker::You);
     }
 
     #[test]
     fn a_confirmed_name_on_its_own_turn_still_wins() {
         let chunk = fictional_chunk();
         let reply = Turn { text: "I'll review the fixture.", start: 0.25, end: 1.0, speaker: Speaker::Remote(Some("Ana".into())) };
-        assert!(matches!(turn_attribution(&chunk, &reply, true, false), TurnAttribution::Final("Ana")));
+        assert!(matches!(turn_attribution(&chunk, &reply, true), TurnAttribution::Final("Ana")));
+        assert!(matches!(
+            turn_attribution(&chunk, &reply, false),
+            TurnAttribution::IdentifyRemote { observed: Some("Ana") },
+        ));
     }
 }

@@ -93,11 +93,6 @@ fn remote_name(live: &Live, label: &str) -> Option<String> {
     }
 }
 
-pub fn is_calendar_one_on_one() -> bool {
-    with_live(|l| l.attendees.iter().any(|a| a.is_self)
-        && l.attendees.iter().filter(|a| !a.is_self).count() == 1)
-}
-
 fn live_publish(t: f64, speaking: &[String], self_labels: &[String]) -> Vec<String> {
     with_live(|l| {
         l.self_labels.extend(self_labels.iter().map(|name| identity_key(name)));

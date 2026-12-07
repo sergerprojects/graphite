@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Wry};
 
 const LEFT_AFTER: Duration = Duration::from_millis(900);
+const LEFT_WITHOUT_PAGE_AFTER: Duration = Duration::from_millis(1800);
+const ROOM_END_CONFIRM_WINDOW: Duration = Duration::from_secs(4);
 const POLL: Duration = Duration::from_millis(900);
 const FRESH_CALL: Duration = Duration::from_secs(10);
 
@@ -102,6 +104,7 @@ fn split_tab_title(title: &str) -> (&str, bool) {
 struct ChromeEvidence {
     live: Vec<LiveMeet>,
     ended: Vec<LiveMeet>,
+    reconnecting: Vec<LiveMeet>,
     terminal_tabs: Vec<TerminalTab>,
 }
 
@@ -146,6 +149,7 @@ fn is_selected(value: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PageState {
     Live,
+    Reconnecting,
     Ended,
     Home,
     Unknown,
@@ -153,6 +157,7 @@ enum PageState {
 
 fn classify_page(page: &Node, home: bool) -> PageState {
     let mut controls = false;
+    let mut reconnecting = false;
     let mut end_heading = false;
     let mut end_text = false;
     let mut exit_action = false;
@@ -164,8 +169,19 @@ fn classify_page(page: &Node, home: bool) -> PageState {
             && labels.iter().any(|label| label.as_str() == "Call controls"))
             || (node.role == "AXButton"
                 && labels.iter().any(|label| label.as_str() == "Leave call"));
-        end_heading |= matches!(node.role.as_str(), "AXHeading" | "AXAlert")
-            && labels.iter().any(|label| is_left_text(label));
+        let heading = matches!(node.role.as_str(), "AXHeading" | "AXAlert");
+        reconnecting |= heading
+            && labels.iter().any(|label| {
+                matches!(
+                    label
+                        .trim()
+                        .trim_end_matches(['.', '…'])
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "trying to reconnect" | "reconnecting" | "reconnecting to the meeting"
+                )
+            });
+        end_heading |= heading && labels.iter().any(|label| is_left_text(label));
         end_text |= node.role == "AXStaticText" && labels.iter().any(|label| is_left_text(label));
         exit_action |= matches!(node.role.as_str(), "AXButton" | "AXLink")
             && labels.iter().any(|label| {
@@ -185,6 +201,8 @@ fn classify_page(page: &Node, home: bool) -> PageState {
     });
     if controls {
         PageState::Live
+    } else if reconnecting {
+        PageState::Reconnecting
     } else if end_heading || (end_text && exit_action) {
         PageState::Ended
     } else if home && start_meeting && meeting_code {
@@ -253,6 +271,9 @@ fn inspect_windows(windows: &[Node]) -> ChromeEvidence {
                 };
                 match classify_page(page, home) {
                     PageState::Live if call.room.is_some() => evidence.live.push(call),
+                    PageState::Reconnecting if call.room.is_some() => {
+                        evidence.reconnecting.push(call)
+                    }
                     PageState::Ended if call.room.is_some() => {
                         evidence.ended.push(call);
                         terminal_selected_tab = true;
@@ -324,6 +345,7 @@ fn same_call(a: &LiveMeet, b: &LiveMeet) -> bool {
 enum TabPresence {
     Unknown,
     Present,
+    PresentSelected,
     Closed,
     EndedPage,
 }
@@ -376,7 +398,11 @@ impl TrackedTab {
             }) {
                 return TabPresence::EndedPage;
             }
-            return TabPresence::Present;
+            return if tab.is_selected() {
+                TabPresence::PresentSelected
+            } else {
+                TabPresence::Present
+            };
         }
         // A tab can get a fresh accessibility identity when it moves between windows.
         // Keep recording if its title is still present, or another Meet is live.
@@ -409,10 +435,18 @@ fn unique_call(evidence: &ChromeEvidence) -> Option<&LiveMeet> {
         .then_some(call)
 }
 
+#[derive(Debug)]
+struct EndCandidate {
+    reason: StopTrigger,
+    since: Instant,
+    verified_room: bool,
+    selected_checks: u8,
+}
+
 #[derive(Debug, Default)]
 struct Watch {
     seen: Option<LiveMeet>,
-    candidate: Option<(StopTrigger, Instant)>,
+    candidate: Option<EndCandidate>,
 }
 
 impl Watch {
@@ -428,31 +462,82 @@ impl Watch {
             self.candidate = None;
             return None;
         }
-        let reason = self.seen.as_ref().and_then(|call| {
-            if tab == TabPresence::EndedPage
-                || evidence
-                    .ended
-                    .iter()
-                    .any(|ended| confirmed_same_room(call, ended))
-            {
-                Some(StopTrigger::MeetEnded)
-            } else if tab == TabPresence::Closed {
-                Some(StopTrigger::MeetTabClosed)
-            } else {
-                None
+        let call = self.seen.as_ref()?;
+        if evidence
+            .reconnecting
+            .iter()
+            .any(|recovery| confirmed_same_room(call, recovery))
+        {
+            self.candidate = None;
+            return None;
+        }
+
+        let room_ended = evidence
+            .ended
+            .iter()
+            .any(|ended| confirmed_same_room(call, ended));
+        let reason = if room_ended || tab == TabPresence::EndedPage {
+            Some(StopTrigger::MeetEnded)
+        } else if tab == TabPresence::Closed {
+            Some(StopTrigger::MeetTabClosed)
+        } else {
+            None
+        };
+
+        if self.candidate.as_ref().is_some_and(|candidate| {
+            candidate.verified_room && now.duration_since(candidate.since) > ROOM_END_CONFIRM_WINDOW
+        }) {
+            self.candidate = None;
+        }
+
+        if let Some(reason) = reason {
+            if let Some(candidate) = &mut self.candidate {
+                // A same-room end page and native destruction of its tracked tab
+                // corroborate each other, even if the last page can no longer load.
+                let confirmed_close =
+                    candidate.verified_room && reason == StopTrigger::MeetTabClosed;
+                if candidate.reason == reason || confirmed_close {
+                    candidate.verified_room |= room_ended;
+                    candidate.selected_checks = 0;
+                    return (now.duration_since(candidate.since) >= LEFT_AFTER).then_some(reason);
+                }
             }
-        });
-        let Some(reason) = reason else {
+            self.candidate = Some(EndCandidate {
+                reason,
+                since: now,
+                verified_room: room_ended,
+                selected_checks: 0,
+            });
+            return None;
+        }
+
+        let Some(candidate) = self
+            .candidate
+            .as_mut()
+            .filter(|candidate| candidate.verified_room)
+        else {
             self.candidate = None;
             return None;
         };
-        if let Some((previous, since)) = self.candidate {
-            if previous == reason {
-                return (now.duration_since(since) >= LEFT_AFTER).then_some(reason);
+        // A weak scan cannot start or confirm an exit. After explicit same-room
+        // end evidence only, two native checks of the same selected tab can
+        // finish debounce while Chrome briefly drops the page accessibility tree.
+        match tab {
+            TabPresence::PresentSelected => {
+                candidate.selected_checks = candidate.selected_checks.saturating_add(1);
+                (candidate.selected_checks >= 2
+                    && now.duration_since(candidate.since) >= LEFT_WITHOUT_PAGE_AFTER)
+                    .then_some(candidate.reason)
+            }
+            TabPresence::Unknown => {
+                candidate.selected_checks = 0;
+                None
+            }
+            _ => {
+                self.candidate = None;
+                None
             }
         }
-        self.candidate = Some((reason, now));
-        None
     }
 }
 
@@ -464,6 +549,7 @@ pub fn start(app: AppHandle<Wry>) {
 
 async fn run(app: AppHandle<Wry>) {
     let mut watch = Watch::default();
+    let mut recording_session = None;
     let mut tracked_tab: Option<TrackedTab> = None;
     let mut page_was_missing = true;
     let mut awakened_chrome = None;
@@ -472,10 +558,15 @@ async fn run(app: AppHandle<Wry>) {
     loop {
         ticker.tick().await;
         let recording = crate::audio::recording_commands::is_recording().await;
-        if !recording {
+        let session = recording.then(super::clock::session_start).flatten();
+        if !recording || recording_session != session {
+            // Calendar switches and quick manual restarts need no idle poll.
+            recording_session = session;
             watch = Watch::default();
             tracked_tab = None;
             page_was_missing = true;
+        }
+        if !recording {
             if !crate::calendar::autorecord::watches_for_reconnect() {
                 if let Ok(mut latest) = LIVE.lock() {
                     *latest = None;
@@ -558,7 +649,7 @@ async fn run(app: AppHandle<Wry>) {
                 obs.unique_call = None;
             }
         }
-        let trigger = if recording {
+        let trigger = if session.is_some() {
             watch.observe(&evidence, tab, now)
         } else {
             None
@@ -586,7 +677,7 @@ async fn run(app: AppHandle<Wry>) {
                 "terminal_not_correlated"
             } else if tabs.is_none() {
                 "tab_inventory_unavailable"
-            } else if tab == TabPresence::Present {
+            } else if matches!(tab, TabPresence::Present | TabPresence::PresentSelected) {
                 "tab_present_no_terminal_page"
             } else {
                 "exit_unconfirmed"
@@ -594,6 +685,9 @@ async fn run(app: AppHandle<Wry>) {
             trace::note("meet-watch", state);
         }
         if let Some(trigger) = trigger {
+            if super::clock::session_start() != session {
+                continue;
+            }
             if let Ok(mut latest) = LIVE.lock() {
                 *latest = None;
             }
@@ -822,6 +916,159 @@ mod tests {
             ),
             Some(StopTrigger::MeetEnded)
         );
+    }
+
+    #[test]
+    fn same_room_end_can_survive_a_disappearing_page_on_the_same_selected_tab() {
+        let mut watch = Watch::default();
+        let t = Instant::now();
+        let no_page = ChromeEvidence::default();
+        let ended = inspect_windows(&[end(ROOM)]);
+        watch.observe(&inspect_windows(&[live()]), TabPresence::PresentSelected, t);
+        assert_eq!(
+            watch.observe(&ended, TabPresence::Unknown, t + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            watch.observe(
+                &no_page,
+                TabPresence::PresentSelected,
+                t + Duration::from_millis(1900)
+            ),
+            None
+        );
+        assert_eq!(
+            watch.observe(
+                &no_page,
+                TabPresence::PresentSelected,
+                t + Duration::from_millis(2800)
+            ),
+            Some(StopTrigger::MeetEnded)
+        );
+    }
+
+    #[test]
+    fn the_native_tab_really_closing_confirms_a_recent_same_room_end() {
+        let mut watch = Watch::default();
+        let t = Instant::now();
+        watch.observe(&inspect_windows(&[live()]), TabPresence::PresentSelected, t);
+        watch.observe(
+            &inspect_windows(&[end(ROOM)]),
+            TabPresence::Unknown,
+            t + Duration::from_secs(1),
+        );
+        assert_eq!(
+            watch.observe(
+                &ChromeEvidence::default(),
+                TabPresence::Closed,
+                t + Duration::from_secs(2)
+            ),
+            Some(StopTrigger::MeetTabClosed)
+        );
+    }
+
+    #[test]
+    fn missing_ax_and_unselected_or_unrelated_tabs_cannot_confirm_a_pending_end() {
+        let mut watch = Watch::default();
+        let t = Instant::now();
+        let no_page = ChromeEvidence::default();
+        let ended = inspect_windows(&[end(ROOM)]);
+        watch.observe(&inspect_windows(&[live()]), TabPresence::PresentSelected, t);
+        watch.observe(&ended, TabPresence::Unknown, t + Duration::from_secs(1));
+        for seconds in [2, 3, 6] {
+            assert_eq!(
+                watch.observe(
+                    &no_page,
+                    TabPresence::Unknown,
+                    t + Duration::from_secs(seconds)
+                ),
+                None
+            );
+        }
+
+        watch.observe(&ended, TabPresence::Unknown, t + Duration::from_secs(7));
+        assert_eq!(
+            watch.observe(&no_page, TabPresence::Present, t + Duration::from_secs(8)),
+            None
+        );
+        assert_eq!(
+            watch.observe(
+                &no_page,
+                TabPresence::PresentSelected,
+                t + Duration::from_secs(9)
+            ),
+            None
+        );
+        watch.observe(
+            &inspect_windows(&[end(OTHER_ROOM)]),
+            TabPresence::Unknown,
+            t + Duration::from_secs(10),
+        );
+        assert_eq!(
+            watch.observe(
+                &no_page,
+                TabPresence::PresentSelected,
+                t + Duration::from_secs(11)
+            ),
+            None
+        );
+        assert_eq!(
+            watch.observe(
+                &no_page,
+                TabPresence::PresentSelected,
+                t + Duration::from_secs(12)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_live_or_reconnecting_room_cancels_the_pending_end() {
+        let live_here = inspect_windows(&[live()]);
+        let live_elsewhere = inspect_windows(&[window(
+            OTHER_ROOM,
+            "Another meeting",
+            vec![node("AXButton", "Leave call", vec![])],
+        )]);
+        let reconnecting = inspect_windows(&[window(
+            ROOM,
+            "Planning",
+            vec![
+                node("AXHeading", "You left the meeting", vec![]),
+                node("AXHeading", "Trying to reconnect…", vec![]),
+            ],
+        )]);
+        assert_eq!(reconnecting.reconnecting.len(), 1);
+        assert!(reconnecting.ended.is_empty());
+        let no_page = ChromeEvidence::default();
+        let ended = inspect_windows(&[end(ROOM)]);
+        for resume in [&live_here, &live_elsewhere, &reconnecting] {
+            let mut watch = Watch::default();
+            let t = Instant::now();
+            watch.observe(&live_here, TabPresence::PresentSelected, t);
+            watch.observe(&ended, TabPresence::Unknown, t + Duration::from_secs(1));
+            watch.observe(
+                &no_page,
+                TabPresence::PresentSelected,
+                t + Duration::from_millis(1900),
+            );
+            assert_eq!(
+                watch.observe(
+                    resume,
+                    TabPresence::PresentSelected,
+                    t + Duration::from_millis(2800)
+                ),
+                None
+            );
+            assert_eq!(
+                watch.observe(
+                    &no_page,
+                    TabPresence::PresentSelected,
+                    t + Duration::from_millis(3700)
+                ),
+                None
+            );
+        }
     }
 
     #[test]
