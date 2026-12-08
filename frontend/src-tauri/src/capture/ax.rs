@@ -126,14 +126,14 @@ impl CallApp {
 #[cfg(target_os = "macos")]
 pub use mac::{find_pid, snapshot_app, snapshot_windows, Limits};
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{chrome_tabs, ChromeTab};
+pub(crate) use mac::{chrome_tabs, find_pids, ChromeTab};
 
 /// No accessibility reader off macOS yet: the readers find no call app and the capture
 /// loops idle. (A Windows UI Automation reader would replace this.)
 #[cfg(not(target_os = "macos"))]
 pub use other::{find_pid, snapshot_app, snapshot_windows, Limits};
 #[cfg(not(target_os = "macos"))]
-pub(crate) use other::{chrome_tabs, ChromeTab};
+pub(crate) use other::{chrome_tabs, find_pids, ChromeTab};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
@@ -157,6 +157,10 @@ mod other {
 
     pub fn find_pid(_app: CallApp) -> Option<i32> {
         None
+    }
+
+    pub(crate) fn find_pids(_app: CallApp) -> Vec<i32> {
+        Vec::new()
     }
 
     pub fn snapshot_app(_pid: i32, _wake_browser: bool, _lim: &Limits) -> Option<Node> {
@@ -431,30 +435,40 @@ mod mac {
         node
     }
 
-    /// Process id of the app's main process, if it is running.
+    /// Process id of the app's first matching main process, if it is running.
     pub fn find_pid(app: CallApp) -> Option<i32> {
+        matching_pids(app, 1).into_iter().next()
+    }
+
+    /// All matching main processes. Chrome can run several independent profiles.
+    pub(crate) fn find_pids(app: CallApp) -> Vec<i32> {
+        matching_pids(app, usize::MAX)
+    }
+
+    fn matching_pids(app: CallApp, limit: usize) -> Vec<i32> {
         // SAFETY: buffers are sized from the kernel's own answers.
         unsafe {
             let n = proc_listallpids(std::ptr::null_mut(), 0);
             if n <= 0 {
-                return None;
+                return Vec::new();
             }
             let mut pids = vec![0i32; n as usize + 64];
             let got = proc_listallpids(pids.as_mut_ptr() as *mut c_void, (pids.len() * 4) as i32);
             if got <= 0 {
-                return None;
+                return Vec::new();
             }
+            let mut matches = Vec::new();
+            let mut buf = [0u8; 4096];
             for pid in pids.into_iter().take(got as usize).filter(|p| *p > 0) {
-                let mut buf = vec![0u8; 4096];
                 let len = proc_pidpath(pid, buf.as_mut_ptr() as *mut c_void, buf.len() as u32);
-                if len > 0 {
-                    let path = String::from_utf8_lossy(&buf[..len as usize]).into_owned();
-                    if app.matches_exe(&path) {
-                        return Some(pid);
+                if len > 0 && app.matches_exe(&String::from_utf8_lossy(&buf[..len as usize])) {
+                    matches.push(pid);
+                    if matches.len() == limit {
+                        break;
                     }
                 }
             }
-            None
+            matches
         }
     }
 

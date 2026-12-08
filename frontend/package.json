@@ -1,6 +1,6 @@
 {
     "name": "graphite",
-    "version": "0.9.50",
+    "version": "0.9.51",
     "private": true,
     "main": "electron/main.js",
     "scripts": {

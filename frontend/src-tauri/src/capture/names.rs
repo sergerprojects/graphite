@@ -218,7 +218,7 @@ async fn run(app: AppHandle<Wry>) {
     let mut session = None;
     let mut attendee_refresh = None;
     let mut delay = IDLE;
-    let mut tracker = active::MarkerTracker::default();
+    let mut observer = SpeakerObserver::default();
     let mut roster: Vec<String> = Vec::new();
     loop {
         tokio::time::sleep(delay).await;
@@ -247,7 +247,7 @@ async fn run(app: AppHandle<Wry>) {
             session = current_session;
             attendee_refresh = None;
             samples.clear();
-            tracker = active::MarkerTracker::default();
+            observer = SpeakerObserver::default();
             roster.clear();
             folder = None;
             dirty = false;
@@ -276,7 +276,7 @@ async fn run(app: AppHandle<Wry>) {
             with_live(|l| l.attendees = attendees);
             attendee_refresh = Some(Instant::now());
         }
-        let Some(observed) = read_speaker_observation(&mut tracker) else {
+        let Some(observed) = read_speaker_observation(&mut observer) else {
             super::trace::note("names", "no supported call found on screen");
             continue;
         };
@@ -307,8 +307,8 @@ async fn run(app: AppHandle<Wry>) {
 
 /// Who the running call app marks as speaking, or None when no supported call is on screen.
 /// (names marked as speaking, everyone listed on the call when the app shows a roster)
-pub fn read_speaking(tracker: &mut active::MarkerTracker) -> Option<(Vec<String>, Vec<String>)> {
-    let observation = read_speaker_observation(tracker)?;
+pub(crate) fn read_speaking(observer: &mut SpeakerObserver) -> Option<(Vec<String>, Vec<String>)> {
+    let observation = read_speaker_observation(observer)?;
     Some((observation.speaking, observation.roster))
 }
 
@@ -319,23 +319,59 @@ struct Observation {
     self_labels: Vec<String>,
 }
 
-fn read_speaker_observation(tracker: &mut active::MarkerTracker) -> Option<Observation> {
-    // Google Meet in Chrome
-    if let Some(pid) = ax::find_pid(CallApp::Chrome) {
-        let windows = ax::snapshot_windows(pid, true, &Limits::poll());
-        if let Some((w, page)) = windows.iter().find_map(|w| meet::meet_page(w).map(|p| (w, p))) {
-            crate::calendar::set_call_title(&page.title);
-            let tiles = active::meet_tiles(page);
-            let mut who = tracker.observe(&tiles);
-            if who.is_empty() {
-                who = meet::speaking(w); // label-style marker, if Meet ever adds one
-            }
-            return Some(Observation {
-                speaking: who,
-                self_labels: tiles.iter().filter(|t| t.is_self).map(|t| t.name.clone()).collect(),
-                roster: tiles.into_iter().map(|t| t.name).collect(),
-            });
+/// Keep working call discovery independent from Chrome's process order.
+#[derive(Default)]
+pub(crate) struct SpeakerObserver {
+    chrome_pid: Option<i32>,
+    tracker: active::MarkerTracker,
+}
+
+const MAX_CHROME_INSTANCES: usize = 4;
+
+impl SpeakerObserver {
+    fn find_meet_window(
+        &mut self,
+        mut pids: Vec<i32>,
+        mut snapshot: impl FnMut(i32) -> Vec<ax::Node>,
+    ) -> Option<ax::Node> {
+        if let Some(index) = pids.iter().position(|pid| Some(*pid) == self.chrome_pid) {
+            pids.swap(0, index);
         }
+        for pid in pids.into_iter().take(MAX_CHROME_INSTANCES) {
+            let window = snapshot(pid)
+                .into_iter()
+                .find(|window| meet::meet_page(window).is_some());
+            if let Some(window) = window {
+                if self.chrome_pid != Some(pid) {
+                    // Marker learning belongs to the Chrome process that supplied it.
+                    self.tracker = active::MarkerTracker::default();
+                }
+                self.chrome_pid = Some(pid);
+                return Some(window);
+            }
+        }
+        None
+    }
+}
+
+fn read_speaker_observation(observer: &mut SpeakerObserver) -> Option<Observation> {
+    // Independent Chrome processes can have no window or unrelated visible tabs.
+    // Put a previously confirmed process first to keep normal polling fast.
+    if let Some(window) = observer.find_meet_window(ax::find_pids(CallApp::Chrome), |pid| {
+        ax::snapshot_windows(pid, true, &Limits::poll())
+    }) {
+        let page = meet::meet_page(&window)?;
+        crate::calendar::set_call_title(&page.title);
+        let tiles = active::meet_tiles(page);
+        let mut who = observer.tracker.observe(&tiles);
+        if who.is_empty() {
+            who = meet::speaking(&window); // label-style marker, if Meet ever adds one
+        }
+        return Some(Observation {
+            speaking: who,
+            self_labels: tiles.iter().filter(|tile| tile.is_self).map(|tile| tile.name.clone()).collect(),
+            roster: tiles.into_iter().map(|tile| tile.name).collect(),
+        });
     }
     // Zoom
     if let Some(pid) = ax::find_pid(CallApp::Zoom) {
@@ -571,6 +607,46 @@ mod live_tests {
     // The live state is one shared global: tests that touch it run one at a time.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+    fn chrome_window(title: &str) -> ax::Node {
+        ax::Node {
+            role: "AXWindow".into(),
+            children: vec![ax::Node {
+                role: "AXWebArea".into(),
+                title: title.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn speaker_discovery_skips_a_windowless_chrome_and_reuses_the_meet_instance() {
+        let mut observer = SpeakerObserver::default();
+        let mut queried = Vec::new();
+        let mut snapshot = |pid| {
+            queried.push(pid);
+            if pid == 202 { vec![chrome_window("Meet - Fixture")] } else { vec![] }
+        };
+        assert!(observer.find_meet_window(vec![101, 202], &mut snapshot).is_some());
+        assert!(observer.find_meet_window(vec![101, 202], snapshot).is_some());
+        assert_eq!(queried, vec![101, 202, 202]);
+    }
+
+    #[test]
+    fn speaker_discovery_recovers_when_the_cached_chrome_leaves_meet() {
+        let mut observer = SpeakerObserver::default();
+        observer.chrome_pid = Some(202);
+        let mut queried = Vec::new();
+        let window = observer.find_meet_window(vec![101, 202], |pid| {
+            queried.push(pid);
+            if pid == 101 { vec![chrome_window("Meet - Fixture")] }
+            else { vec![chrome_window("Fixture dashboard")] }
+        });
+        assert!(window.is_some());
+        assert_eq!(observer.chrome_pid, Some(101));
+        assert_eq!(queried, vec![202, 101]);
+    }
+
     #[test]
     fn queued_audio_uses_its_own_speaker_and_does_not_fill_the_handoff() {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -715,9 +791,9 @@ mod live_probe {
                 }
             }
         }
-        let mut tracker = active::MarkerTracker::default();
+        let mut observer = SpeakerObserver::default();
         for round in 0..6 {
-            if let Some((who, listed)) = read_speaking(&mut tracker) {
+            if let Some((who, listed)) = read_speaking(&mut observer) {
                 println!("round {round}: speaking={who:?} roster={}", listed.len());
             } else {
                 println!("round {round}: no call found");

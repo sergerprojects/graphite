@@ -142,11 +142,11 @@ pub async fn capture_speakers_test() -> Result<String, String> {
         return Err("Accessibility is not allowed yet (Settings, Capture).".into());
     }
     tauri::async_runtime::spawn_blocking(|| {
-        let mut tracker = active::MarkerTracker::default();
+        let mut observer = names::SpeakerObserver::default();
         let mut heard: Vec<String> = Vec::new();
         let mut seen_call = false;
         for _ in 0..8 {
-            if let Some((who, _)) = names::read_speaking(&mut tracker) {
+            if let Some((who, _)) = names::read_speaking(&mut observer) {
                 seen_call = true;
                 for n in who {
                     if !heard.contains(&n) {

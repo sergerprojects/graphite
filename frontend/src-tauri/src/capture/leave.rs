@@ -6,8 +6,8 @@ use super::{
     perms,
     trace::{self, StopTrigger},
 };
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use std::{collections::HashSet, sync::Mutex};
 use tauri::{AppHandle, Wry};
 
 const LEFT_AFTER: Duration = Duration::from_millis(900);
@@ -108,7 +108,7 @@ struct ChromeEvidence {
     terminal_tabs: Vec<TerminalTab>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct TerminalTab {
     title: String,
     room: Option<String>,
@@ -350,14 +350,29 @@ enum TabPresence {
     EndedPage,
 }
 
-struct TrackedTab {
-    pid: i32,
-    call: LiveMeet,
-    tab: ChromeTab,
+trait NativeTab: Clone + PartialEq {
+    fn is_selected(&self) -> bool;
+    fn is_destroyed(&self) -> bool;
 }
 
-impl TrackedTab {
-    fn match_live(pid: i32, call: &LiveMeet, tabs: &[(String, ChromeTab)]) -> Option<Self> {
+impl NativeTab for ChromeTab {
+    fn is_selected(&self) -> bool {
+        ChromeTab::is_selected(self)
+    }
+
+    fn is_destroyed(&self) -> bool {
+        ChromeTab::is_destroyed(self)
+    }
+}
+
+struct TrackedTab<T> {
+    pid: i32,
+    call: LiveMeet,
+    tab: T,
+}
+
+impl<T: NativeTab> TrackedTab<T> {
+    fn match_live(pid: i32, call: &LiveMeet, tabs: &[(String, T)]) -> Option<Self> {
         let mut matches = tabs.iter().filter(|(title, _)| {
             split_tab_title(title).0.strip_prefix("Meet - ") == Some(&call.title)
         });
@@ -372,12 +387,7 @@ impl TrackedTab {
         })
     }
 
-    fn presence(
-        &self,
-        pid: i32,
-        tabs: &[(String, ChromeTab)],
-        evidence: &ChromeEvidence,
-    ) -> TabPresence {
+    fn presence(&self, pid: i32, tabs: &[(String, T)], evidence: &ChromeEvidence) -> TabPresence {
         if self.pid != pid {
             return TabPresence::Unknown;
         }
@@ -435,6 +445,125 @@ fn unique_call(evidence: &ChromeEvidence) -> Option<&LiveMeet> {
         .then_some(call)
 }
 
+struct BrowserScan<T> {
+    pid: i32,
+    evidence: ChromeEvidence,
+    /// None is a failed or skipped inventory. An empty successful scan is different.
+    tabs: Option<Vec<(String, T)>>,
+}
+
+struct ChromeTracking<T> {
+    owner: Option<i32>,
+    tracked_tab: Option<TrackedTab<T>>,
+}
+
+impl<T: NativeTab> ChromeTracking<T> {
+    fn new() -> Self {
+        Self {
+            owner: None,
+            tracked_tab: None,
+        }
+    }
+
+    fn needs_inventory(&self, pid: i32, evidence: &ChromeEvidence) -> bool {
+        // Other browser instances still need their badges checked, even when the
+        // owner is steady and can skip its more expensive inventory.
+        self.tracked_tab.as_ref().is_none_or(|tracked| {
+            tracked.pid != pid || evidence.live.is_empty() || tracked.tab.is_destroyed()
+        })
+    }
+
+    fn observe(&mut self, scans: &[BrowserScan<T>]) -> (ChromeEvidence, TabPresence, bool) {
+        let mut evidence = ChromeEvidence {
+            live: scans
+                .iter()
+                .flat_map(|scan| scan.evidence.live.iter().cloned())
+                .collect(),
+            reconnecting: scans
+                .iter()
+                .flat_map(|scan| scan.evidence.reconnecting.iter().cloned())
+                .collect(),
+            ..Default::default()
+        };
+        if !evidence.live.is_empty() {
+            // More than one Chrome process can be in the same Meet. Its URL may
+            // be unique, but the native tab owner must be unique as well.
+            let mut browsers = scans.iter().filter(|scan| !scan.evidence.live.is_empty());
+            let owner = browsers.next().filter(|_| browsers.next().is_none());
+            let live = unique_call(&evidence);
+            let owner = owner.filter(|_| live.is_some());
+            let pid = owner.map(|scan| scan.pid);
+            if self.tracked_tab.as_ref().is_some_and(|tracked| {
+                pid != Some(tracked.pid) || !live.is_some_and(|call| same_call(call, &tracked.call))
+            }) {
+                self.tracked_tab = None;
+            }
+            self.owner = pid;
+            if let Some((owner, call)) = owner.zip(live) {
+                if let Some(matched) = owner
+                    .tabs
+                    .as_deref()
+                    .and_then(|tabs| TrackedTab::match_live(owner.pid, call, tabs))
+                {
+                    self.tracked_tab = Some(matched);
+                }
+            }
+            evidence.ended = scans
+                .iter()
+                .flat_map(|scan| scan.evidence.ended.iter().cloned())
+                .collect();
+            return (
+                evidence,
+                TabPresence::Unknown,
+                owner.is_some_and(|scan| scan.tabs.is_some()),
+            );
+        }
+
+        let Some(owner) = scans.iter().find(|scan| Some(scan.pid) == self.owner) else {
+            // A missing process or AX scan is not proof that the recorded tab closed.
+            return (evidence, TabPresence::Unknown, false);
+        };
+        evidence.ended.clone_from(&owner.evidence.ended);
+        evidence
+            .terminal_tabs
+            .clone_from(&owner.evidence.terminal_tabs);
+        let tab = self
+            .tracked_tab
+            .as_ref()
+            .zip(owner.tabs.as_deref())
+            .map_or(TabPresence::Unknown, |(tracked, tabs)| {
+                tracked.presence(owner.pid, tabs, &owner.evidence)
+            });
+        (evidence, tab, owner.tabs.is_some())
+    }
+}
+
+fn add_native_badges<T: NativeTab>(evidence: &mut ChromeEvidence, tabs: &[(String, T)]) {
+    // The bounded page scan may not reach every tab strip. A positive badge
+    // protects a live call, but a stale badge for a terminal page does not.
+    for (title, tab) in tabs {
+        let (browser_title, in_use) = split_tab_title(title);
+        if let Some(title) = browser_title.strip_prefix("Meet - ").filter(|_| in_use) {
+            if terminal_for_selected_tab(
+                browser_title,
+                || tab.is_selected(),
+                tabs.iter().map(|(title, _)| title.as_str()),
+                &evidence.terminal_tabs,
+            )
+            .is_some()
+            {
+                continue;
+            }
+            if !evidence.live.iter().any(|call| call.title == title) {
+                evidence.live.push(LiveMeet {
+                    title: title.to_owned(),
+                    room: None,
+                });
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct EndCandidate {
     reason: StopTrigger,
@@ -463,11 +592,7 @@ impl Watch {
             return None;
         }
         let call = self.seen.as_ref()?;
-        if evidence
-            .reconnecting
-            .iter()
-            .any(|recovery| confirmed_same_room(call, recovery))
-        {
+        if !evidence.reconnecting.is_empty() {
             self.candidate = None;
             return None;
         }
@@ -550,9 +675,8 @@ pub fn start(app: AppHandle<Wry>) {
 async fn run(app: AppHandle<Wry>) {
     let mut watch = Watch::default();
     let mut recording_session = None;
-    let mut tracked_tab: Option<TrackedTab> = None;
-    let mut page_was_missing = true;
-    let mut awakened_chrome = None;
+    let mut chrome = ChromeTracking::<ChromeTab>::new();
+    let mut awakened_chrome = HashSet::new();
     let mut ticker = tokio::time::interval(POLL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -563,8 +687,7 @@ async fn run(app: AppHandle<Wry>) {
             // Calendar switches and quick manual restarts need no idle poll.
             recording_session = session;
             watch = Watch::default();
-            tracked_tab = None;
-            page_was_missing = true;
+            chrome = ChromeTracking::new();
         }
         if !recording {
             if !crate::calendar::autorecord::watches_for_reconnect() {
@@ -576,66 +699,34 @@ async fn run(app: AppHandle<Wry>) {
             }
         }
         let accessible = perms::accessibility_granted();
-        let pid = accessible.then(|| ax::find_pid(CallApp::Chrome)).flatten();
-        // Copy the small native inventory before the deeper page scan, but only
-        // when acquiring a tab or verifying a change. A steady live tab needs a
-        // single native identity check rather than scanning every Chrome window.
-        let tabs = pid
-            .filter(|_| {
-                tracked_tab
-                    .as_ref()
-                    .is_none_or(|tracked| page_was_missing || tracked.tab.is_destroyed())
-            })
-            .and_then(ax::chrome_tabs);
-        let wake_browser = pid != awakened_chrome;
-        awakened_chrome = pid;
-        let mut evidence = pid
-            .map(|pid| inspect_windows(&ax::snapshot_windows(pid, wake_browser, &Limits::poll())))
-            .unwrap_or_default();
-        if let Some(tabs) = &tabs {
-            // The bounded page scan may not reach every tab strip. A positive
-            // native recording badge still protects the next live call.
-            for (title, tab) in tabs {
-                let (browser_title, in_use) = split_tab_title(title);
-                if let Some(title) = browser_title.strip_prefix("Meet - ").filter(|_| in_use) {
-                    if terminal_for_selected_tab(
-                        browser_title,
-                        || tab.is_selected(),
-                        tabs.iter().map(|(title, _)| title.as_str()),
-                        &evidence.terminal_tabs,
-                    )
-                    .is_some()
-                    {
-                        continue; // Don't re-add the ended tab's stale badge from the inventory.
-                    }
-                    if !evidence.live.iter().any(|call| call.title == title) {
-                        evidence.live.push(LiveMeet {
-                            title: title.to_owned(),
-                            room: None,
-                        });
-                    }
+        let pids = if accessible {
+            ax::find_pids(CallApp::Chrome)
+        } else {
+            Vec::new()
+        };
+        awakened_chrome.retain(|pid| pids.contains(pid));
+        let scans: Vec<_> = pids
+            .iter()
+            .map(|&pid| {
+                let wake = awakened_chrome.insert(pid);
+                let mut evidence =
+                    inspect_windows(&ax::snapshot_windows(pid, wake, &Limits::poll()));
+                let tabs = chrome
+                    .needs_inventory(pid, &evidence)
+                    .then(|| ax::chrome_tabs(pid))
+                    .flatten();
+                if let Some(tabs) = &tabs {
+                    add_native_badges(&mut evidence, tabs);
                 }
-            }
-        }
-        page_was_missing = evidence.live.is_empty();
+                BrowserScan {
+                    pid,
+                    evidence,
+                    tabs,
+                }
+            })
+            .collect();
+        let (evidence, tab, has_inventory) = chrome.observe(&scans);
         let live = unique_call(&evidence);
-        if !evidence.live.is_empty()
-            && tracked_tab.as_ref().is_some_and(|tracked| {
-                pid != Some(tracked.pid) || !live.is_some_and(|call| same_call(call, &tracked.call))
-            })
-        {
-            tracked_tab = None;
-        }
-        let mut tab = TabPresence::Unknown;
-        if let (Some(pid), Some(tabs)) = (pid, tabs.as_deref()) {
-            if let Some(call) = live {
-                if let Some(matched) = TrackedTab::match_live(pid, call, tabs) {
-                    tracked_tab = Some(matched);
-                }
-            } else if let Some(tracked) = &tracked_tab {
-                tab = tracked.presence(pid, tabs, &evidence);
-            }
-        }
         let now = Instant::now();
         if !evidence.live.is_empty() {
             if let Ok(mut latest) = LIVE.lock() {
@@ -661,7 +752,7 @@ async fn run(app: AppHandle<Wry>) {
                 "terminal_pending_confirmation"
             } else if !accessible {
                 "accessibility_unavailable"
-            } else if pid.is_none() {
+            } else if pids.is_empty() {
                 "chrome_unavailable"
             } else if !evidence.ended.is_empty() && !evidence.live.is_empty() {
                 "terminal_with_live_call"
@@ -675,7 +766,7 @@ async fn run(app: AppHandle<Wry>) {
                 "no_tracked_live_call"
             } else if !evidence.terminal_tabs.is_empty() {
                 "terminal_not_correlated"
-            } else if tabs.is_none() {
+            } else if !has_inventory {
                 "tab_inventory_unavailable"
             } else if matches!(tab, TabPresence::Present | TabPresence::PresentSelected) {
                 "tab_present_no_terminal_page"
@@ -695,7 +786,7 @@ async fn run(app: AppHandle<Wry>) {
                 log::warn!("Meet call ended but stopping failed: {e}");
             }
             watch = Watch::default();
-            tracked_tab = None;
+            chrome = ChromeTracking::new();
         }
     }
 }
@@ -750,6 +841,144 @@ mod tests {
             "Planning",
             vec![node("AXHeading", "You left the meeting", vec![])],
         )
+    }
+
+    #[derive(Clone)]
+    struct FixtureTab {
+        id: u8,
+        destroyed: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl PartialEq for FixtureTab {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+
+    impl NativeTab for FixtureTab {
+        fn is_selected(&self) -> bool {
+            true
+        }
+        fn is_destroyed(&self) -> bool {
+            self.destroyed.get()
+        }
+    }
+
+    fn scan(
+        pid: i32,
+        windows: &[Node],
+        tabs: Option<Vec<(&str, FixtureTab)>>,
+    ) -> BrowserScan<FixtureTab> {
+        let mut evidence = inspect_windows(windows);
+        let tabs = tabs.map(|tabs| {
+            tabs.into_iter()
+                .map(|(title, tab)| (title.to_string(), tab))
+                .collect::<Vec<_>>()
+        });
+        if let Some(tabs) = &tabs {
+            add_native_badges(&mut evidence, tabs);
+        }
+        BrowserScan {
+            pid,
+            evidence,
+            tabs,
+        }
+    }
+
+    #[test]
+    fn acquires_the_second_chromes_meet_and_confirms_only_its_destroyed_tab() {
+        let tab = FixtureTab {
+            id: 1,
+            destroyed: Default::default(),
+        };
+        let mut chrome = ChromeTracking::new();
+        let mut watch = Watch::default();
+        let now = Instant::now();
+        let (live, presence, found) = chrome.observe(&[
+            scan(101, &[], Some(vec![])),
+            scan(202, &[live()], Some(vec![("Meet - Planning", tab.clone())])),
+        ]);
+        assert!(found);
+        assert_eq!(chrome.owner, Some(202));
+        assert_eq!(
+            chrome.tracked_tab.as_ref().map(|tracked| tracked.pid),
+            Some(202)
+        );
+        assert_eq!(watch.observe(&live, presence, now), None);
+
+        tab.destroyed.set(true);
+        // Same-room terminal on the unrelated process cannot substitute for
+        // a failed inventory from the process holding the recorded tab.
+        let failed = [scan(101, &[end(ROOM)], Some(vec![])), scan(202, &[], None)];
+        let (evidence, presence, found) = chrome.observe(&failed);
+        assert!(!found);
+        assert_eq!(presence, TabPresence::Unknown);
+        assert!(evidence.ended.is_empty());
+        assert_eq!(
+            watch.observe(&evidence, presence, now + Duration::from_secs(1)),
+            None
+        );
+
+        // The owner still exists after its final tab closes. Its empty native
+        // inventory plus the invalid old handle is affirmative closure evidence.
+        assert!(chrome.needs_inventory(202, &ChromeEvidence::default()));
+        let closed = [scan(101, &[], Some(vec![])), scan(202, &[], Some(vec![]))];
+        let (evidence, presence, found) = chrome.observe(&closed);
+        assert!(found);
+        assert_eq!(presence, TabPresence::Closed);
+        assert_eq!(
+            watch.observe(&evidence, presence, now + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            watch.observe(&evidence, presence, now + Duration::from_secs(3)),
+            Some(StopTrigger::MeetTabClosed)
+        );
+    }
+
+    #[test]
+    fn a_live_native_badge_in_another_chrome_vetoes_the_tracked_tab_close() {
+        let recorded = FixtureTab {
+            id: 1,
+            destroyed: Default::default(),
+        };
+        let other = FixtureTab {
+            id: 2,
+            destroyed: Default::default(),
+        };
+        let mut chrome = ChromeTracking::new();
+        let mut watch = Watch::default();
+        let now = Instant::now();
+        let (evidence, presence, _) = chrome.observe(&[
+            scan(101, &[], Some(vec![])),
+            scan(
+                202,
+                &[live()],
+                Some(vec![("Meet - Planning", recorded.clone())]),
+            ),
+        ]);
+        watch.observe(&evidence, presence, now);
+        recorded.destroyed.set(true);
+        let (evidence, presence, _) =
+            chrome.observe(&[scan(101, &[], Some(vec![])), scan(202, &[], Some(vec![]))]);
+        assert_eq!(presence, TabPresence::Closed);
+        watch.observe(&evidence, presence, now + Duration::from_secs(1));
+        let (evidence, presence, _) = chrome.observe(&[
+            scan(
+                101,
+                &[],
+                Some(vec![(
+                    "Meet - Another meeting - Microphone recording",
+                    other,
+                )]),
+            ),
+            scan(202, &[], Some(vec![])),
+        ]);
+        assert_eq!(
+            watch.observe(&evidence, presence, now + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(chrome.owner, Some(101));
     }
 
     #[test]

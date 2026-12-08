@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.51
+- On Mac with multiple Chrome instances, Graphite looks across instances for the active Google Meet call and tracks its tab for auto-stop.
+- Live speaker names can come from the Chrome instance showing the meeting, even when another Chrome instance is running.
+
 ## 0.9.50
 - On Mac, Graphite can finish detecting that a Google Meet call ended when Chrome stops exposing the page after a confirmed exit. An active or reconnecting call cancels that stop.
 - Live transcripts keep a speaker’s label when an unidentified fragment follows. Graphite uses the current call’s speaker marker to name short remote turns when the audio evidence alone is weak.
