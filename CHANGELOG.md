@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.53
+- On Mac, use Graphite → Check for Updates… to check for a new release. Update checks are also available in the tray and Settings.
+- An Update badge stays visible in the expanded or collapsed sidebar when a new version is available.
+- The sidebar, Home, tray, and Settings share the same update status. Update and restart actions wait until the current meeting has finished saving.
+
 ## 0.9.52
 - A newly saved recording can start its summary and action items immediately. A ready on-device model runs automatically by default. Connected AI providers require opt-in.
 - Action items preserve supporting quotes and timestamps. Tentative ideas stay in the discussion, and unidentified speakers remain unassigned.

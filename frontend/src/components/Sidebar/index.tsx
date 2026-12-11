@@ -7,6 +7,7 @@ import { ChevronDown, ChevronRight, File, Settings, PanelLeftClose, PanelLeftOpe
 import { useRouter, usePathname } from 'next/navigation';
 import { useSidebar } from './SidebarProvider';
 import { SidebarMeetingSearch } from './SidebarMeetingSearch';
+import { SidebarUpdateBadge } from '@/components/UpdateNotice';
 import type { CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
 import { ConfirmationModal } from '../ConfirmationModel/confirmation-modal';
 import { ModelConfig } from '@/components/ModelSettingsModal';
@@ -621,7 +622,7 @@ const Sidebar: React.FC = () => {
         className={`h-screen bg-white border-r shadow-sm flex flex-col transition-all duration-300 ${isCollapsed ? 'w-16' : 'w-64'
           }`}
       >
-        <div role="group" aria-label="Sidebar controls" className="flex h-11 shrink-0 items-center gap-0.5 border-b border-stone-100 px-0.5">
+        <div role="group" aria-label="Sidebar controls" className={`flex min-h-11 shrink-0 items-center gap-0.5 border-b border-stone-100 px-0.5 py-1.5 ${isCollapsed ? 'flex-wrap' : ''}`}>
           <button
             type="button"
             onClick={toggleCollapse}
@@ -634,6 +635,7 @@ const Sidebar: React.FC = () => {
             {isCollapsed ? <PanelLeftOpen className="h-4 w-4" aria-hidden /> : <PanelLeftClose className="h-4 w-4" aria-hidden />}
           </button>
           <SidebarMeetingSearch onSelect={openMeeting} />
+          <SidebarUpdateBadge collapsed={isCollapsed} />
         </div>
 
         {/* Main content - scrollable area */}

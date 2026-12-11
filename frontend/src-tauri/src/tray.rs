@@ -13,6 +13,23 @@ use crate::calendar::CalendarEvent;
 
 const CAL_EVENT_PREFIX: &str = "cal_event:";
 const TITLE_MAX_CHARS: usize = 45;
+#[cfg(target_os = "macos")]
+pub(crate) const APP_CHECK_UPDATES: &str = "app-check-for-updates";
+const CHECK_UPDATES_LABEL: &str = "Check for Updates…";
+
+#[cfg(target_os = "macos")]
+pub(crate) fn build_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{Menu, MenuItemKind};
+
+    let menu = Menu::default(app)?;
+    // Tauri's macOS defaults put the Graphite application submenu first.
+    // Keep native About, Services, Hide, and Quit in their existing order.
+    if let Some(MenuItemKind::Submenu(graphite)) = menu.items()?.first() {
+        let check = MenuItemBuilder::with_id(APP_CHECK_UPDATES, CHECK_UPDATES_LABEL).build(app)?;
+        graphite.insert(&check, 1)?;
+    }
+    Ok(menu)
+}
 
 /// One calendar line in the tray menu.
 #[derive(Debug, Clone, PartialEq)]
@@ -241,7 +258,7 @@ fn record_calendar_event_handler<R: Runtime>(app: &AppHandle<R>, event_id: Strin
     });
 }
 
-fn check_updates_handler<R: Runtime>(app: &AppHandle<R>) {
+pub(crate) fn check_updates_handler<R: Runtime>(app: &AppHandle<R>) {
     focus_main_window(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.eval(
@@ -602,6 +619,7 @@ fn build_menu<R: Runtime>(
     builder
         .item(&MenuItemBuilder::with_id("open_window", "Open Graphite").build(app)?)
         .item(&MenuItemBuilder::with_id("settings", "Settings").build(app)?)
+        .item(&MenuItemBuilder::with_id("check_updates", CHECK_UPDATES_LABEL).build(app)?)
         .item(&PredefinedMenuItem::separator(app)?)
         .item(&MenuItemBuilder::with_id("quit", "Quit").build(app)?)
         .build()

@@ -10,13 +10,19 @@ const modules = {
   context: { ...await import('../../src/contexts/RecordingStateContext') },
 };
 
-test('Home keeps the Windows update visible and waits for saving before installing', async () => {
-  let isSaving = true;
+test('the sidebar and Home share signed updates and wait until recording saves', async () => {
+  let isSaving = false;
   let nativeRecording = false;
-  const platform: Platform = 'windows';
+  let platform: Platform = 'macos';
   const download = mock(async () => {});
   const install = mock(async () => {});
-  const release = { version: '9.9.9', download, install };
+  const release = { version: '9.9.9', download, install, close: mock(async () => {}) };
+  let latest = release;
+  let offline = false;
+  const findUpdate = mock(async () => {
+    if (offline) throw new Error('Offline');
+    return latest;
+  });
   const restart = mock(async () => {});
   const setWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const originalTimeout = globalThis.setTimeout;
@@ -32,7 +38,7 @@ test('Home keeps the Windows update visible and waits for saving before installi
   }) as typeof setTimeout;
 
   mock.module('../../src/hooks/usePlatform', () => ({ ...modules.platform, usePlatform: () => platform }));
-  mock.module('../../src/lib/updater', () => ({ ...modules.updater, findUpdate: async () => release, restartGraphite: restart }));
+  mock.module('../../src/lib/updater', () => ({ ...modules.updater, findUpdate, restartGraphite: restart }));
   mock.module('../../src/services/recordingService', () => ({
     ...modules.recording, recordingService: { getRecordingState: async () => ({ is_recording: nativeRecording }) },
   }));
@@ -42,13 +48,24 @@ test('Home keeps the Windows update visible and waits for saving before installi
 
   let renderer: ReactTestRenderer | undefined;
   try {
-    const { UpdateNotice, UpdateBanner } = await import('../../src/components/UpdateNotice');
-    const render = () => <UpdateNotice><UpdateBanner /></UpdateNotice>;
+    const { UpdateNotice, UpdateBanner, SidebarUpdateBadge } = await import('../../src/components/UpdateNotice');
+    const render = (collapsed = true) => <UpdateNotice><SidebarUpdateBadge collapsed={collapsed} /><UpdateBanner /></UpdateNotice>;
+    const checkFromMenu = () => window.dispatchEvent(new Event('check-updates-from-tray'));
     await act(async () => { renderer = create(render()); });
     expect(renderer!.toJSON()).toBeNull();
-    await act(async () => { await start(); });
+    await act(async () => { checkFromMenu(); checkFromMenu(); });
+    expect(findUpdate).toHaveBeenCalledTimes(1);
+    expect(download).not.toHaveBeenCalled();
+    expect(install).not.toHaveBeenCalled();
+    const badge = (version: string) => renderer!.root.findAllByType('button')
+      .find(node => node.props['aria-label']?.startsWith(`Graphite ${version} `));
+    expect(badge('9.9.9')).toBeDefined();
 
-    const action = () => renderer!.root.findByType('button');
+    platform = 'windows';
+    isSaving = true;
+    await act(async () => { renderer!.update(render(false)); });
+    await act(async () => { await start(); });
+    const action = () => renderer!.root.findAllByType('button').find(node => !node.props['aria-label'])!;
     expect(action().props.disabled).toBe(true);
     expect(JSON.stringify(renderer!.toJSON())).toContain('is available');
     expect(install).not.toHaveBeenCalled();
@@ -62,11 +79,35 @@ test('Home keeps the Windows update visible and waits for saving before installi
     expect(download).toHaveBeenCalledTimes(1);
     expect(install).not.toHaveBeenCalled();
 
+    const repeated = { ...release, close: mock(async () => {}), download: mock(async () => {}) };
+    latest = repeated;
+    await act(async () => { checkFromMenu(); });
+    expect(repeated.close).toHaveBeenCalledTimes(1);
+    expect(release.close).not.toHaveBeenCalled();
+
     nativeRecording = false;
     await act(async () => { action().props.onClick(); });
     expect(download).toHaveBeenCalledTimes(1);
     expect(install).toHaveBeenCalledTimes(1);
+    expect(repeated.download).not.toHaveBeenCalled();
     expect(restart).not.toHaveBeenCalled();
+
+    latest = { ...release, version: '9.9.10' };
+    await act(async () => { checkFromMenu(); });
+    expect(badge('9.9.9')).toBeUndefined();
+    expect(badge('9.9.10')).toBeDefined();
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(release.close).toHaveBeenCalledTimes(1);
+
+    offline = true;
+    await act(async () => { checkFromMenu(); });
+    expect(badge('9.9.10')).toBeDefined();
+
+    offline = false;
+    latest = { ...release, version: '9.9.11' };
+    await act(async () => { await start(); });
+    expect(badge('9.9.10')).toBeUndefined();
+    expect(badge('9.9.11')).toBeDefined();
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.setTimeout = originalTimeout;

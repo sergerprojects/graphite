@@ -463,6 +463,15 @@ pub fn run() {
 
     let mut builder = tauri::Builder::default();
 
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.menu(tray::build_app_menu).on_menu_event(|app, event| {
+            if event.id().as_ref() == tray::APP_CHECK_UPDATES {
+                tray::check_updates_handler(app);
+            }
+        });
+    }
+
     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {

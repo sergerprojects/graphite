@@ -7,18 +7,14 @@ import { Switch } from '@/components/ui/switch';
 import { openExternal } from '@/lib/chat';
 import {
   FEEDBACK_URL,
-  UpdateInfo,
   appDiagnostics,
-  checkForUpdate,
   getRememberVoices,
   installVoiceModels,
   openGraphiteFolder,
   setRememberVoices,
   voiceModelsStatus,
 } from '@/lib/beta';
-import { findUpdate, installUpdate, restartGraphite } from '@/lib/updater';
-import { useRecordingState } from '@/contexts/RecordingStateContext';
-import type { Update } from '@tauri-apps/plugin-updater';
+import { UpdateAction, useUpdateNotice } from '@/components/UpdateNotice';
 
 const row = 'flex items-center justify-between gap-4 rounded-lg border p-4';
 
@@ -33,49 +29,14 @@ function copy(text: string, done: string) {
 export function HealthSettings() {
   const [voice, setVoice] = useState<{ python_env: boolean; model: boolean } | null>(null);
   const [installing, setInstalling] = useState(false);
-  const [update, setUpdate] = useState<UpdateInfo | null>(null);
-  const [updateMsg, setUpdateMsg] = useState('');
-  const [checking, setChecking] = useState(false);
   const [remember, setRemember] = useState<boolean | null>(null);
-  const { isRecording } = useRecordingState();
-  const [signed, setSigned] = useState<Update | null>(null);
-  const [updating, setUpdating] = useState(false);
+  const update = useUpdateNotice();
 
   const refresh = useCallback(() => {
     voiceModelsStatus().then(setVoice).catch(() => setVoice(null));
     getRememberVoices().then(setRemember).catch(() => setRemember(null));
   }, []);
   useEffect(refresh, [refresh]);
-
-  const check = async () => {
-    setChecking(true);
-    setUpdateMsg('');
-    try {
-      const u = await checkForUpdate();
-      setUpdate(u);
-      setSigned(await findUpdate().catch(() => null));
-      setUpdateMsg(u.newer ? `Version ${u.latest} is available.` : `You have the latest version (${u.current}).`);
-    } catch (e) {
-      setUpdate(null);
-      setUpdateMsg(String(e));
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  const updateNow = async () => {
-    if (!signed) return;
-    setUpdating(true);
-    try {
-      await installUpdate(signed);
-      toast.success(`Graphite ${signed.version} is installed. Restarting…`);
-      await restartGraphite();
-    } catch (e) {
-      toast.error(`Could not update: ${String(e)}`, { duration: 12000 });
-    } finally {
-      setUpdating(false);
-    }
-  };
 
   const install = async () => {
     setInstalling(true);
@@ -98,26 +59,20 @@ export function HealthSettings() {
       <div className={row}>
         <div className="flex-1">
           <div className="font-medium">Updates</div>
-          <div className="text-sm text-gray-600">
-            {updateMsg || 'Graphite checks for updates and shows them on Home. You can also check now.'}
+          <div role="status" className="text-sm text-gray-600">
+            {update?.release
+              ? `Graphite ${update.release.version} ${update.release.installed ? 'is ready' : 'is available'}`
+              : update?.checkMessage ?? 'Graphite checks for updates automatically.'}
+            {update?.release && update.checkMessage && <p>{update.checkMessage}</p>}
+            {update?.release && update.meetingBusy && <p>Update after your meeting is saved.</p>}
+            {update?.error && <p className="text-red-700">{update.error}</p>}
           </div>
-          {update?.newer && !signed && (
-            <pre className="mt-2 overflow-x-auto rounded bg-gray-100 p-2 text-xs">{update.command}</pre>
-          )}
         </div>
         <div className="flex shrink-0 gap-2">
-          {signed && (
-            <Button size="sm" onClick={updateNow} disabled={updating || isRecording} title={isRecording ? 'Finish the meeting first' : undefined}>
-              {updating ? 'Updating…' : 'Update and restart'}
-            </Button>
-          )}
-          {update?.newer && !signed && (
-            <>
-              <Button size="sm" onClick={() => copy(update.command, 'Copied. Paste it in Terminal.')}>Copy command</Button>
-              {update.url && <Button size="sm" variant="outline" onClick={() => openExternal(update.url)}>What&apos;s new</Button>}
-            </>
-          )}
-          <Button size="sm" variant="outline" onClick={check} disabled={checking}>{checking ? 'Checking…' : 'Check now'}</Button>
+          <UpdateAction />
+          <Button size="sm" variant="outline" onClick={update?.checkNow} disabled={!update || update.checking || update.updating}>
+            {update?.checking ? 'Checking…' : 'Check now'}
+          </Button>
         </div>
       </div>
 

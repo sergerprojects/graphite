@@ -27,7 +27,6 @@ import { CalendarMeetingPrompt } from '@/components/Calendar/CalendarMeetingProm
 import { CalendarAlertLayer } from '@/components/Calendar/CalendarAlertLayer'
 import { RecordingChip } from '@/components/RecordingChip'
 import { UpdateNotice } from '@/components/UpdateNotice'
-import { UpdateCheckProvider } from '@/components/UpdateCheckProvider'
 import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcessingProvider'
 import { ImportAudioDialog, ImportDropOverlay } from '@/components/ImportAudio'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
@@ -265,7 +264,7 @@ function AppShell({
               <ConfigProvider>
                 <OllamaDownloadProvider>
                   <OnboardingProvider>
-                    <UpdateCheckProvider>
+                    <UpdateNotice>
                       <SidebarProvider>
                         <TooltipProvider>
                           <RecordingPostProcessingProvider>
@@ -281,13 +280,11 @@ function AppShell({
                               {showOnboarding ? (
                                 <OnboardingFlow onComplete={handleOnboardingComplete} />
                               ) : (
-                                <UpdateNotice>
-                                  <div className="flex">
-                                    <AppShortcuts />
-                                    <Sidebar />
-                                    <MainContent>{children}</MainContent>
-                                  </div>
-                                </UpdateNotice>
+                                <div className="flex">
+                                  <AppShortcuts />
+                                  <Sidebar />
+                                  <MainContent>{children}</MainContent>
+                                </div>
                               )}
                               {/* Import audio overlay and dialog */}
                               <ImportDropOverlay visible={showDropOverlay} />
@@ -300,7 +297,7 @@ function AppShell({
                           </RecordingPostProcessingProvider>
                         </TooltipProvider>
                       </SidebarProvider>
-                    </UpdateCheckProvider>
+                    </UpdateNotice>
                   </OnboardingProvider>
 
                 </OllamaDownloadProvider>
