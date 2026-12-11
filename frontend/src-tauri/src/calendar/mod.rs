@@ -837,7 +837,7 @@ pub async fn attach_to_saved_meeting(
     if let Some(f) = folder_path.map(Path::new) {
         // Names the call app showed while people spoke (runs before manual choices are lost: it
         // only touches lines still labelled Others / Speaker N).
-        let n = crate::capture::names::apply(pool, meeting_id, f).await;
+        let n = crate::capture::names::apply(pool, meeting_id, f, &manual_speaker_names).await;
         if n > 0 {
             log::info!("Speaker names: {} line(s) named from the call app", n);
         }

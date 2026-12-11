@@ -9,8 +9,7 @@ export type ModalType =
   | 'deviceSettings'
   | 'languageSettings'
   | 'modelSelector'
-  | 'errorAlert'
-  | 'chunkDropWarning';
+  | 'errorAlert';
 
 interface ModalState {
   modelSettings: boolean;
@@ -18,12 +17,10 @@ interface ModalState {
   languageSettings: boolean;
   modelSelector: boolean;
   errorAlert: boolean;
-  chunkDropWarning: boolean;
 }
 
 interface ModalMessages {
   errorAlert: string;
-  chunkDropWarning: string;
   modelSelector: string;
 }
 
@@ -52,13 +49,11 @@ export function useModalState(transcriptModelConfig?: TranscriptModelProps): Use
     languageSettings: false,
     modelSelector: false,
     errorAlert: false,
-    chunkDropWarning: false,
   });
 
   // Modal messages
   const [messages, setMessages] = useState<ModalMessages>({
     errorAlert: '',
-    chunkDropWarning: '',
     modelSelector: '',
   });
 
@@ -67,7 +62,7 @@ export function useModalState(transcriptModelConfig?: TranscriptModelProps): Use
     setModals(prev => ({ ...prev, [name]: true }));
 
     // Set message if provided
-    if (message && (name === 'errorAlert' || name === 'chunkDropWarning' || name === 'modelSelector')) {
+    if (message && (name === 'errorAlert' || name === 'modelSelector')) {
       setMessages(prev => ({ ...prev, [name]: message }));
     }
   }, []);
@@ -77,7 +72,7 @@ export function useModalState(transcriptModelConfig?: TranscriptModelProps): Use
     setModals(prev => ({ ...prev, [name]: false }));
 
     // Clear message when closing
-    if (name === 'errorAlert' || name === 'chunkDropWarning' || name === 'modelSelector') {
+    if (name === 'errorAlert' || name === 'modelSelector') {
       setMessages(prev => ({ ...prev, [name]: '' }));
     }
   }, []);
@@ -90,11 +85,9 @@ export function useModalState(transcriptModelConfig?: TranscriptModelProps): Use
       languageSettings: false,
       modelSelector: false,
       errorAlert: false,
-      chunkDropWarning: false,
     });
     setMessages({
       errorAlert: '',
-      chunkDropWarning: '',
       modelSelector: '',
     });
   }, []);
@@ -108,7 +101,12 @@ export function useModalState(transcriptModelConfig?: TranscriptModelProps): Use
         console.log('Setting up chunk-drop-warning listener...');
         unlistenFn = await listen<string>('chunk-drop-warning', (event) => {
           console.log('Chunk drop warning received:', event.payload);
-          showModal('chunkDropWarning', event.payload);
+          toast.warning('Transcription performance warning', {
+            description: event.payload,
+            position: 'top-center',
+            closeButton: true,
+            id: 'transcription-performance-warning',
+          });
         });
         console.log('Chunk drop warning listener setup complete');
       } catch (error) {
@@ -124,7 +122,7 @@ export function useModalState(transcriptModelConfig?: TranscriptModelProps): Use
         unlistenFn();
       }
     };
-  }, [showModal]);
+  }, []);
 
   // Set up transcription error listener for model loading failures
   useEffect(() => {

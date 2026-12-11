@@ -95,6 +95,49 @@ fn label_segment_speaker(energies: &[(f64, f64)], window_ms: f64, start_ms: f64,
     }
 }
 
+/// A short mixed VAD segment can straddle a speaker change. Recover only a
+/// continuous, strongly microphone-dominant portion. The recognizer must not
+/// receive the preceding remote words under the local speaker label.
+fn short_mic_slice(
+    windows: &[AudioSourceWindow],
+    voiced: std::ops::Range<f64>,
+) -> Option<std::ops::Range<f64>> {
+    const MIN_LOCAL_SECONDS: f64 = 0.10;
+    const MIN_MIC_DOMINANCE: f64 = 4.0;
+    const MIN_VOICED_SHARE: f64 = 0.55;
+
+    let mut current: Option<std::ops::Range<f64>> = None;
+    let mut best: Option<std::ops::Range<f64>> = None;
+    for window in windows.iter().filter(|w| w.end > voiced.start && w.start < voiced.end) {
+        if window.mic_energy < CAPTURE_SIGNAL_FLOOR
+            || window.mic_energy <= MIN_MIC_DOMINANCE * window.system_energy
+        {
+            current = None;
+            continue;
+        }
+        let start = window.start.max(voiced.start);
+        let end = window.end.min(voiced.end);
+        let span = match &mut current {
+            Some(span) if start - span.end < 1e-6 => {
+                span.end = end;
+                span.clone()
+            }
+            _ => {
+                let span = start..end;
+                current = Some(span.clone());
+                span
+            }
+        };
+        if best.as_ref().map_or(true, |previous| {
+            span.end - span.start > previous.end - previous.start
+        }) {
+            best = Some(span);
+        }
+    }
+    let minimum = MIN_LOCAL_SECONDS.max(MIN_VOICED_SHARE * (voiced.end - voiced.start));
+    best.filter(|span| span.end - span.start >= minimum)
+}
+
 /// Ring buffer for synchronized audio mixing
 /// Accumulates samples from mic and system streams until we have aligned windows
 struct AudioMixerRingBuffer {
@@ -1022,23 +1065,41 @@ impl AudioPipeline {
         if segment.samples.len() < 800 {
             return;
         }
-        let start_sec = segment.start_timestamp_ms / 1000.0;
+        const ASR_SAMPLE_RATE: u32 = 16000;
+        let mut start_sec = segment.start_timestamp_ms / 1000.0;
         let end_sec = segment.end_timestamp_ms / 1000.0;
+        let mut samples = segment.samples;
         let start_index = self.source_windows.partition_point(|window| window.end <= start_sec);
         let end_index = self.source_windows.partition_point(|window| window.start < end_sec);
         let source_windows = &self.source_windows[start_index..end_index];
         let speaker = if is_short {
-            let local = source_for_interval(
-                source_windows, detected.voiced_ms.start / 1000.0, detected.voiced_ms.end / 1000.0,
-            ) == Some(DeviceType::Microphone);
-            let outcome = if local { "short_local_queued" } else { "short_not_clear_local" };
+            let voiced = detected.voiced_ms.start / 1000.0..detected.voiced_ms.end / 1000.0;
+            let mut outcome = "short_local_queued";
+            if source_for_interval(source_windows, voiced.start, voiced.end)
+                != Some(DeviceType::Microphone)
+            {
+                let Some(span) = short_mic_slice(source_windows, voiced) else {
+                    note_transcription_diagnostic("transcript-vad", &format!(
+                        "start_ms={:.0} end_ms={:.0} outcome=short_not_clear_local",
+                        detected.voiced_ms.start, detected.voiced_ms.end,
+                    ));
+                    return;
+                };
+                let first = ((span.start - start_sec) * f64::from(ASR_SAMPLE_RATE)).round() as usize;
+                let last = (((span.end - start_sec) * f64::from(ASR_SAMPLE_RATE)).round() as usize)
+                    .min(samples.len());
+                if last.saturating_sub(first) < 800 {
+                    return;
+                }
+                samples.truncate(last);
+                samples.drain(..first);
+                start_sec += first as f64 / f64::from(ASR_SAMPLE_RATE);
+                outcome = "short_local_trimmed";
+            }
             note_transcription_diagnostic("transcript-vad", &format!(
                 "start_ms={:.0} end_ms={:.0} outcome={outcome}",
                 detected.voiced_ms.start, detected.voiced_ms.end,
             ));
-            if !local {
-                return;
-            }
             DeviceType::Microphone
         } else {
             self.label_speaker(segment.start_timestamp_ms, segment.end_timestamp_ms)
@@ -1046,8 +1107,8 @@ impl AudioPipeline {
 
         crate::calendar::silence::note_speech();
         let chunk = AudioChunk {
-            data: segment.samples,
-            sample_rate: 16000,
+            data: samples,
+            sample_rate: ASR_SAMPLE_RATE,
             timestamp: start_sec,
             chunk_id: self.chunk_id_counter,
             device_type: speaker,
@@ -1291,6 +1352,54 @@ mod tests {
         pipeline.source_windows = windows(1e-6, 1e-5);
         pipeline.queue_segment(speech());
         assert!(transcription_rx.try_recv().is_err(), "remote candidate retains the prior gate");
+    }
+
+    #[tokio::test]
+    async fn short_local_tail_survives_an_adjacent_remote_turn_without_sending_remote_audio() {
+        use super::super::{device_detection::InputDeviceKind, vad::SpeechSegment};
+
+        let (_capture_tx, capture_rx) = mpsc::unbounded_channel();
+        let (transcription_tx, mut transcription_rx) = mpsc::unbounded_channel();
+        let mut pipeline = AudioPipeline::new(
+            capture_rx, transcription_tx, RecordingState::new(), 0, 16000,
+            "Fixture mic".into(), InputDeviceKind::Wired,
+            "Fixture system".into(), InputDeviceKind::Wired,
+        ).unwrap();
+        pipeline.source_windows = (30..34).map(|i| AudioSourceWindow {
+            start: i as f64 * 0.04,
+            end: (i + 1) as f64 * 0.04,
+            mic_energy: if i == 30 { 0.00001 } else { 0.0001 },
+            system_energy: if i == 30 { 0.01 } else { 0.00001 },
+        }).collect();
+        assert_eq!(source_for_interval(&pipeline.source_windows, 1.2, 1.35), None);
+        let mut audio = vec![0.01; 16000];
+        audio[..5440].fill(-0.5); // Remote speech before 1.24s.
+        pipeline.queue_segment(DetectedSpeech {
+            voiced_ms: 1200.0..1350.0,
+            segment: SpeechSegment {
+                samples: audio,
+                start_timestamp_ms: 900.0,
+                end_timestamp_ms: 1900.0,
+                confidence: 0.9,
+            },
+        });
+        let recovered = transcription_rx.try_recv().expect("clear local tail must reach ASR");
+        assert_eq!(recovered.device_type, DeviceType::Microphone);
+        assert!((recovered.timestamp - 1.24).abs() < 1e-6);
+        assert_eq!(recovered.data, vec![0.01; 1760]);
+        assert_eq!(recovered.source_for_interval(1.24, 1.35), Some(DeviceType::Microphone));
+        assert!(transcription_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn short_mic_fallback_rejects_echo_like_mix_and_separated_spikes() {
+        let windows: Vec<_> = (0..6).map(|i| AudioSourceWindow {
+            start: i as f64 * 0.04,
+            end: (i + 1) as f64 * 0.04,
+            mic_energy: if i % 2 == 0 { 1e-4 } else { 2e-5 },
+            system_energy: 1e-5,
+        }).collect();
+        assert!(short_mic_slice(&windows, 0.0..0.24).is_none());
     }
 
     #[test]

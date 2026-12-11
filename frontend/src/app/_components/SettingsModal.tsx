@@ -8,7 +8,7 @@ import { toast } from "sonner";
 import { useConfig } from "@/contexts/ConfigContext";
 import { useRecordingState } from "@/contexts/RecordingStateContext";
 
-type modalType = "modelSettings" | "deviceSettings" | "languageSettings" | "modelSelector" | "errorAlert" | "chunkDropWarning";
+type modalType = "modelSettings" | "deviceSettings" | "languageSettings" | "modelSelector" | "errorAlert";
 
 /**
  * SettingsModals Component
@@ -24,11 +24,9 @@ interface SettingsModalsProps {
     languageSettings: boolean;
     modelSelector: boolean;
     errorAlert: boolean;
-    chunkDropWarning: boolean;
   };
   messages: {
     errorAlert: string;
-    chunkDropWarning: string;
     modelSelector: string;
   };
   onClose: (name: modalType) => void;
@@ -309,24 +307,6 @@ export function SettingsModals({
             <button
               onClick={() => onClose('errorAlert')}
               className="ml-2 text-red-600 hover:text-red-800 underline"
-            >
-              Dismiss
-            </button>
-          </AlertDescription>
-        </Alert>
-      </div>
-    )}
-
-    {/* Chunk Drop Warning Modal */}
-    {modals.chunkDropWarning && (
-      <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-        <Alert className="max-w-lg mx-4 border-yellow-200 bg-white shadow-xl">
-          <AlertTitle className="text-yellow-800">Transcription Performance Warning</AlertTitle>
-          <AlertDescription className="text-yellow-700">
-            {messages.chunkDropWarning}
-            <button
-              onClick={() => onClose('chunkDropWarning')}
-              className="ml-2 text-yellow-600 hover:text-yellow-800 underline"
             >
               Dismiss
             </button>

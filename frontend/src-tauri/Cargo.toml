@@ -1,6 +1,6 @@
 [package]
 name = "meetily"
-version = "0.9.51"
+version = "0.9.52"
 description = "A Tauri App for meeting minutes"
 authors = ["Sujith S"]
 license = "MIT"

@@ -4,7 +4,7 @@ import { PermissionWarning } from '@/components/PermissionWarning';
 import { UpcomingMeetings } from '@/components/Calendar/UpcomingMeetings';
 import { Button } from '@/components/ui/button';
 import { ButtonGroup } from '@/components/ui/button-group';
-import { AudioLines, ChevronUp, Copy, GlobeIcon, X } from 'lucide-react';
+import { AudioLines, ChevronUp, Copy, GlobeIcon, MessageSquare, X } from 'lucide-react';
 import { MeetingHeader } from '@/components/Live/MeetingHeader';
 import { CaptureNotice } from '@/components/Live/CaptureNotice';
 import { getLiveRoster } from '@/lib/capture';
@@ -36,15 +36,15 @@ interface TranscriptPanelProps {
   isProcessingStop: boolean;
   isStopping: boolean;
   showModal: (name: ModalType, message?: string) => void;
-  /** Recording controls (pause / stop); shown in the bottom dock while recording. */
-  dock?: ReactNode;
+  /** Pause and Stop for the live meeting dock. */
+  recordingControls?: ReactNode;
 }
 
 export function TranscriptPanel({
   isProcessingStop,
   isStopping,
   showModal,
-  dock
+  recordingControls,
 }: TranscriptPanelProps) {
   // Contexts
   const { transcripts, transcriptContainerRef, copyTranscript, meetingTitle, setMeetingTitle } = useTranscripts();
@@ -92,11 +92,16 @@ export function TranscriptPanel({
   const [notes, setNotes] = useState('');
   const [activePanel, setActivePanel] = useState<'transcript' | 'chat' | null>(null);
   const showTranscript = activePanel === 'transcript';
+  const showChat = activePanel === 'chat';
   const transcriptToggleRef = useRef<HTMLButtonElement>(null);
   const chatToggleRef = useRef<HTMLButtonElement>(null);
   const [speakerNames, setSpeakerNames] = useState<Record<string, string>>({});
   const [automaticSpeakerNames, setAutomaticSpeakerNames] = useState<Record<string, string>>({});
   const [wasRecording, setWasRecording] = useState(false);
+  const closeChat = () => {
+    setActivePanel(null);
+    chatToggleRef.current?.focus();
+  };
 
   // ⌘1 returns to notes, ⌘2 shows the transcript, and Escape closes the open panel.
   useEffect(() => {
@@ -365,10 +370,10 @@ export function TranscriptPanel({
 
       {/* One panel above the dock, outside the scrollable notes area. */}
       {isRecording && (
-        <div className="@container shrink-0 border-t border-stone-200 bg-[#f7f6f1] px-4 py-3">
-          <div className="mx-auto grid max-w-[750px] grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-2 sm:gap-x-3">
+        <div className="shrink-0 border-t border-stone-200 bg-[#f7f6f1] px-3 py-2 sm:px-4 sm:py-3">
+          <div className="mx-auto grid min-w-0 max-w-[750px] gap-2">
             {showTranscript && (
-              <section id="live-transcript-panel" aria-label="Live transcript" className="col-span-2 row-start-1 flex h-[min(42dvh,24rem)] flex-col overflow-hidden rounded-xl border border-stone-200 bg-white">
+              <section id="live-transcript-panel" aria-label="Live transcript" className="flex h-[min(42dvh,24rem)] flex-col overflow-hidden rounded-xl border border-stone-200 bg-white">
                 <div className="flex shrink-0 items-center justify-between border-b border-gray-100 px-4 py-1.5">
                   <span className="text-sm font-medium text-gray-700">Transcript</span>
                   <div className="flex items-center gap-1">
@@ -444,21 +449,6 @@ export function TranscriptPanel({
                 </div>
               </section>
             )}
-            <div className="col-span-2 row-start-3 flex w-fit items-center self-end rounded-xl @sm:col-span-1 @sm:col-start-1 @sm:row-start-2 border border-stone-200 bg-white">
-              <button
-                ref={transcriptToggleRef}
-                onClick={() => setActivePanel(showTranscript ? null : 'transcript')}
-                className={`ml-1 flex h-9 items-center gap-1 rounded-lg px-2 hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${showTranscript ? 'bg-stone-100 text-gray-900' : 'text-gray-600'}`}
-                aria-label={showTranscript ? 'Hide transcript' : 'Show transcript'}
-                aria-expanded={showTranscript}
-                aria-controls={showTranscript ? 'live-transcript-panel' : undefined}
-                title={showTranscript ? 'Hide transcript' : 'Show transcript'}
-              >
-                <AudioLines className="h-4 w-4" />
-                <ChevronUp className={`h-3 w-3 transition-transform ${showTranscript ? 'rotate-180' : ''}`} />
-              </button>
-              {dock}
-            </div>
             <LiveChat
               getTranscript={() =>
                 segments
@@ -474,9 +464,41 @@ export function TranscriptPanel({
               title={displayTitle}
               attendees={others.map(a => a.name)}
               dock={{
-                open: activePanel === 'chat',
-                onOpenChange: open => setActivePanel(open ? 'chat' : null),
-                toggleRef: chatToggleRef,
+                open: showChat,
+                onOpen: () => setActivePanel('chat'),
+                onClose: closeChat,
+                audioControls: (
+                  <div className="flex shrink-0 items-center rounded-xl border border-stone-200 bg-white px-1">
+                    <button
+                      ref={transcriptToggleRef}
+                      type="button"
+                      onClick={() => setActivePanel(showTranscript ? null : 'transcript')}
+                      className={`flex h-9 items-center gap-1 rounded-lg px-2 hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${showTranscript ? 'bg-stone-100 text-gray-900' : 'text-gray-600'}`}
+                      aria-label={showTranscript ? 'Hide transcript' : 'Show transcript'}
+                      aria-expanded={showTranscript}
+                      aria-controls={showTranscript ? 'live-transcript-panel' : undefined}
+                      title={showTranscript ? 'Hide transcript' : 'Show transcript'}
+                    >
+                      <AudioLines className="h-4 w-4" aria-hidden />
+                      <ChevronUp className={`h-3 w-3 transition-transform ${showTranscript ? 'rotate-180' : ''}`} aria-hidden />
+                    </button>
+                    {recordingControls}
+                  </div>
+                ),
+                askToggle: (
+                  <button
+                    ref={chatToggleRef}
+                    type="button"
+                    onClick={showChat ? closeChat : () => setActivePanel('chat')}
+                    className={`flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-2.5 text-sm font-medium text-gray-700 hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${showChat ? 'border-stone-300' : ''}`}
+                    aria-label={showChat ? 'Close Ask' : 'Open Ask'}
+                    aria-expanded={showChat}
+                    aria-controls={showChat ? 'live-chat-panel' : undefined}
+                  >
+                    {showChat ? <X className="h-4 w-4" aria-hidden /> : <MessageSquare className="h-4 w-4" aria-hidden />}
+                    {showChat ? 'Close Ask' : 'Ask'}
+                  </button>
+                ),
               }}
             />
           </div>

@@ -35,6 +35,7 @@ struct Live {
     per_voice: HashMap<String, HashMap<String, u32>>,
     /// Everyone the call app lists, as it last said.
     roster: Vec<String>,
+    observed_labels: HashSet<String>,
     self_labels: HashSet<String>,
     attendees: Vec<crate::calendar::CalendarAttendee>,
     announced: HashMap<String, String>,
@@ -74,6 +75,24 @@ pub(crate) fn matches_attendee(label: &str, attendee: &crate::calendar::Calendar
         || attendee.email.split_once('@').is_some_and(|(handle, _)| key == identity_key(handle)))
 }
 
+/// A structured handle can stand for a uniquely observed full display name.
+/// Require the entire name, never guess from initials, first names, or edit distance.
+fn roster_display_name<'a>(label: &str, roster: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let label = label.trim();
+    // A full address has its own identity. Only a calendar match can merge it.
+    if !label.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || !(label.contains('.') || label.contains('_'))
+    {
+        return None;
+    }
+    let key = identity_key(label);
+    let mut matches = roster.into_iter().filter(|name| {
+        name.split_whitespace().count() >= 2 && identity_key(name) == key
+    });
+    let display = matches.next()?;
+    matches.all(|other| other == display).then_some(display)
+}
+
 /// Match only unique calendar aliases. Explicit self markers and the calendar owner cannot
 /// supply a remote name, even before the mic has produced a single line.
 fn remote_name(live: &Live, label: &str) -> Option<String> {
@@ -89,13 +108,20 @@ fn remote_name(live: &Live, label: &str) -> Option<String> {
     match matches.next() {
         Some(a) if a.is_self || matches.next().is_some() => None,
         Some(a) if !a.name.trim().is_empty() => Some(a.name.trim().to_string()),
-        _ => Some(label.to_string()),
+        Some(_) => Some(label.to_string()),
+        None => {
+            let name = roster_display_name(label, live.observed_labels.iter().map(String::as_str)).unwrap_or(label);
+            (!live.self_labels.contains(&identity_key(name))
+                && !live.attendees.iter().any(|a| a.is_self && matches_attendee(name, a)))
+                .then(|| name.to_string())
+        }
     }
 }
 
-fn live_publish(t: f64, speaking: &[String], self_labels: &[String]) -> Vec<String> {
+fn live_publish(t: f64, speaking: &[String], self_labels: &[String], roster: &[String]) -> Vec<String> {
     with_live(|l| {
         l.self_labels.extend(self_labels.iter().map(|name| identity_key(name)));
+        l.observed_labels.extend(roster.iter().cloned());
         let mut names: Vec<String> = speaking.iter().filter_map(|name| {
             if l.self_labels.contains(&identity_key(name)) || l.attendees.iter().any(|a| a.is_self && matches_attendee(name, a)) {
                 Some("You".to_string())
@@ -121,13 +147,17 @@ pub(crate) enum TurnMarker {
 }
 
 const TURN_MARKER_REACH: f64 = 0.85;
+// The watcher samples at 500 ms. One empty observation may be a badge flicker,
+// but only within two normal polling ticks bracketed by the very same speaker.
+const MAX_FLICKER_SPAN: f64 = 1.15;
 
 fn turn_marker<'a>(samples: impl IntoIterator<Item = &'a Sample>, start: f64, end: f64) -> TurnMarker {
     let mut before = None;
     let mut after = None;
     let mut unique: Option<String> = None;
     let mut ambiguous = false;
-    let mut missing = false;
+    let mut blank_samples = 0;
+    let mut empty_boundary = false;
     for sample in samples.into_iter().filter(|sample| (start - TURN_MARKER_REACH..=end + TURN_MARKER_REACH).contains(&sample.t)) {
         if sample.t <= start {
             before = Some(sample);
@@ -138,22 +168,26 @@ fn turn_marker<'a>(samples: impl IntoIterator<Item = &'a Sample>, start: f64, en
             break;
         }
         match sample.speaking.as_slice() {
-            [] => missing = true,
+            [] => blank_samples += 1,
             [name] if unique.as_ref().map_or(true, |old| old == name) => unique = Some(name.clone()),
             _ => ambiguous = true,
         }
     }
     for sample in [before.as_ref(), after.as_ref()].into_iter().flatten() {
         match sample.speaking.as_slice() {
-            [] => missing = true,
+            [] => empty_boundary = true,
             [name] if unique.as_ref().map_or(true, |old| old == name) => unique = Some(name.clone()),
             _ => ambiguous = true,
         }
     }
     if ambiguous {
         TurnMarker::Ambiguous
-    } else if let (Some(_), Some(_), Some(name), false) = (before, after, unique, missing) {
-        TurnMarker::Name(name)
+    } else if let (Some(before), Some(after), Some(name), false) = (before, after, unique, empty_boundary) {
+        if blank_samples == 0 || (blank_samples == 1 && after.t - before.t <= MAX_FLICKER_SPAN) {
+            TurnMarker::Name(name)
+        } else {
+            TurnMarker::Unobserved
+        }
     } else {
         TurnMarker::Unobserved
     }
@@ -284,7 +318,7 @@ async fn run(app: AppHandle<Wry>) {
             continue;
         }
         let Some(t) = clock::stream_now() else { continue };
-        let speaking = live_publish(t, &observed.speaking, &observed.self_labels);
+        let speaking = live_publish(t, &observed.speaking, &observed.self_labels, &observed.roster);
         let listed: Vec<String> = with_live(|l| observed.roster.iter().filter_map(|n| remote_name(l, n)).collect());
         super::trace::note("names", &format!("watching a call: {} listed, {} speaking now", roster.len().max(listed.len()), speaking.len()));
         for n in listed {
@@ -526,12 +560,33 @@ fn profile_path() -> std::path::PathBuf {
     dirs::home_dir().unwrap_or_default().join(".graphite").join("voices.json")
 }
 
+fn canonicalize_spans(spans: &mut Vec<Span>, display: impl Fn(&str) -> Option<String>) {
+    spans.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
+    let mut last_by_name = HashMap::<String, usize>::new();
+    for mut span in spans.drain(..) {
+        if let Some(name) = display(&span.name) {
+            span.name = name;
+        }
+        if let Some(previous) = last_by_name.get(&span.name).map(|index| &mut merged[*index]) {
+            if span.start <= previous.end {
+                previous.end = previous.end.max(span.end);
+                continue;
+            }
+        }
+        last_by_name.insert(span.name.clone(), merged.len());
+        merged.push(span);
+    }
+    *spans = merged;
+}
+
 /// Put the call app's names on the saved transcript. Never overwrites "You" or a name
 /// a person already chose. Returns how many lines were renamed.
-pub async fn apply(pool: &SqlitePool, meeting_id: &str, folder: &Path) -> usize {
-    let spans = read_spans(folder);
+pub async fn apply(pool: &SqlitePool, meeting_id: &str, folder: &Path, manual_names: &HashSet<String>) -> usize {
+    let mut spans = read_spans(folder);
+    let roster = voices::read_roster(folder);
     let journal = voices::read_journal(folder).filter(|j| !j.entries.is_empty());
-    if spans.is_empty() && journal.is_none() {
+    if spans.is_empty() && journal.is_none() && roster.is_empty() {
         return 0;
     }
     let rows = match sqlx::query(
@@ -564,6 +619,25 @@ pub async fn apply(pool: &SqlitePool, meeting_id: &str, folder: &Path) -> usize 
     me.push("You".into());
     let mut lines = lines;
     let mut changed = 0;
+    let display = |label: &str| {
+        let name = roster_display_name(label, roster.iter().map(String::as_str))?;
+        (!me.iter().any(|own| identity_key(own) == identity_key(name)))
+            .then(|| name.to_string())
+    };
+    canonicalize_spans(&mut spans, display);
+    for line in lines.iter_mut().filter(|line| !manual_names.contains(&line.speaker)) {
+        let Some(name) = display(&line.speaker) else { continue };
+        match sqlx::query("UPDATE transcripts SET speaker = ? WHERE meeting_id = ? AND id = ? AND speaker = ?")
+            .bind(&name).bind(meeting_id).bind(&line.id).bind(&line.speaker).execute(pool).await
+        {
+            Ok(updated) if updated.rows_affected() > 0 => {
+                line.speaker = name;
+                changed += 1;
+            }
+            Err(error) => log::warn!("speaker aliases: {error}"),
+            _ => {}
+        }
+    }
 
     // The whole-meeting voice pass: re-cluster the journal, pair voices with names.
     if let Some(j) = &journal {
@@ -652,13 +726,38 @@ mod live_tests {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         live_reset();
         for (t, name) in [(1.0, "Ana Park"), (1.5, "Ana Park"), (2.0, "Ana Park"), (3.0, "Ben Cho"), (3.5, "Ben Cho"), (4.0, "Ben Cho")] {
-            live_publish(t, &[name.to_string()], &[]);
+            live_publish(t, &[name.to_string()], &[], &[]);
         }
         assert_eq!(live_turn_marker(1.1, 1.8), TurnMarker::Name("Ana Park".into()));
         assert_eq!(live_turn_marker(3.1, 3.8), TurnMarker::Name("Ben Cho".into()));
         assert_eq!(live_turn_marker(2.1, 2.5), TurnMarker::Ambiguous, "the prior marker cannot claim a quick reply");
         assert_eq!(live_turn_marker(3.6, 4.1), TurnMarker::Unobserved, "the final marker cannot be extrapolated");
         assert_eq!(live_turn_marker(20.0, 25.0), TurnMarker::Unobserved);
+    }
+
+    #[test]
+    fn an_isolated_empty_marker_is_only_bridged_between_the_same_speaker() {
+        let make = |t, labels: &[&str]| Sample { t, speaking: labels.iter().map(|name| name.to_string()).collect() };
+        let mut samples = vec![make(1.0, &["Ana Park"]), make(1.5, &[]), make(2.0, &["Ana Park"])];
+        assert_eq!(turn_marker(&samples, 1.1, 1.9), TurnMarker::Name("Ana Park".into()));
+        samples[2].speaking.push("Ben Cho".into());
+        assert_eq!(turn_marker(&samples, 1.1, 1.9), TurnMarker::Ambiguous);
+        samples[2] = make(2.4, &["Ana Park"]);
+        assert_eq!(turn_marker(&samples, 1.1, 1.9), TurnMarker::Unobserved);
+        samples[2] = make(2.0, &[]);
+        assert_eq!(turn_marker(&samples, 1.1, 1.9), TurnMarker::Unobserved);
+    }
+
+    #[test]
+    fn roster_aliases_require_a_full_unique_name_and_never_label_the_recorder() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        live_reset();
+        let roster = ["Ana Park".to_string(), "Alex Morgan".to_string()];
+        assert_eq!(live_publish(1.0, &["ana.park".into()], &["Alex Morgan".into()], &roster), vec!["Ana Park"]);
+        assert_eq!(live_publish(1.5, &["alex.morgan".into()], &[], &roster), vec!["You"]);
+        assert_eq!(roster_display_name("a.park", roster.iter().map(String::as_str)), None);
+        assert_eq!(roster_display_name("ana.park@other.example", roster.iter().map(String::as_str)), None);
+        assert_eq!(roster_display_name("ana.park", ["Ana Park", "An Apark"]), None);
     }
 
     #[test]
@@ -674,8 +773,8 @@ mod live_tests {
             attendee("Ben Cho", "ben.cho@example.com", false),
             attendee("Other guest", "ben.cho@example.org", false),
         ]);
-        assert_eq!(live_publish(1.0, &["alex.morgan".into(), "Device owner".into()], &["Device owner".into()]), vec!["You".to_string()]);
-        assert_eq!(live_publish(2.0, &["ana.park".into(), "Ana Park".into(), "ben.cho".into()], &[]), vec!["Ana Park".to_string()]);
+        assert_eq!(live_publish(1.0, &["alex.morgan".into(), "Device owner".into()], &["Device owner".into()], &[]), vec!["You".to_string()]);
+        assert_eq!(live_publish(2.0, &["ana.park".into(), "Ana Park".into(), "ben.cho".into()], &[], &[]), vec!["Ana Park".to_string()]);
         assert_eq!(known_remote_name("ANA.PARK@example.com").as_deref(), Some("Ana Park"));
         assert_eq!(known_remote_name("Alex Morgan"), None);
     }
@@ -692,6 +791,28 @@ mod voice_pass_tests {
         v[(i + 1) % 8] = j;
         let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         v.iter().map(|x| x / n).collect()
+    }
+
+    #[tokio::test]
+    async fn saved_aliases_and_overlapping_markers_use_the_roster_without_touching_manual_labels() {
+        let dir = std::env::temp_dir().join(format!("graphite-speaker-alias-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, audio_start_time REAL, audio_end_time REAL, speaker TEXT)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts VALUES ('a', 'm', 0.0, 1.0, 'ana.park'), ('b', 'm', 1.0, 2.0, 'Ana Park'), ('c', 'm', 2.0, 3.0, 'Others'), ('d', 'm', 3.0, 4.0, 'ben.cho'), ('e', 'm', 4.0, 5.0, 'Unknown speaker')")
+            .execute(&pool).await.unwrap();
+        std::fs::write(dir.join(voices::ROSTER_FILE), r#"{"names":["Ana Park","Ben Cho"]}"#).unwrap();
+        let spans = vec![
+            Span { start: 2.0, end: 2.7, name: "ana.park".into() },
+            Span { start: 2.2, end: 3.0, name: "Ana Park".into() },
+        ];
+        std::fs::write(dir.join(FILE), serde_json::to_vec(&spans).unwrap()).unwrap();
+        let changed = apply(&pool, "m", &dir, &HashSet::from(["ben.cho".into()])).await;
+        assert_eq!(changed, 2);
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT speaker FROM transcripts ORDER BY id").fetch_all(&pool).await.unwrap(),
+            ["Ana Park", "Ana Park", "Ana Park", "ben.cho", "Unknown speaker"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -740,7 +861,7 @@ mod voice_pass_tests {
 
         // keep the test from touching the real saved voices
         std::env::set_var("HOME", &dir);
-        let changed = apply(&pool, "m", &dir).await;
+        let changed = apply(&pool, "m", &dir, &HashSet::new()).await;
         assert!(changed > 0);
 
         let who: HashMap<String, String> = sqlx::query("SELECT id, speaker FROM transcripts")

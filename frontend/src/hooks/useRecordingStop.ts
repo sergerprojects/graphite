@@ -9,6 +9,8 @@ import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
 import { finishContinuedRecording } from '@/lib/continue-meeting';
+import { applyPendingFolder } from '@/lib/folders';
+import { queueSavedRecordingSummary } from '@/lib/saved-summary';
 import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
@@ -308,6 +310,20 @@ export function useRecordingStop(
           const joinedInto = await finishContinuedRecording(meetingId);
           const openId = joinedInto ?? meetingId;
 
+          // File the final meeting and queue its summary before navigation. The native
+          // job keeps running even when the details page never opens.
+          await applyPendingFolder(openId).catch(error => {
+            console.warn('Could not apply the pending meeting folder:', error);
+          });
+          try {
+            await queueSavedRecordingSummary(openId);
+          } catch (error) {
+            console.error('Could not start automatic summary:', error);
+            toast.error('Meeting saved. Could not start its summary.', {
+              description: error instanceof Error ? error.message : String(error),
+            });
+          }
+
           // Refetch meetings and set current meeting
           await refetchMeetings();
 
@@ -328,11 +344,9 @@ export function useRecordingStop(
           // Mark as completed
           setStatus(RecordingStatus.COMPLETED);
 
-          // No "saved" toast: we go straight to the meeting, where the summary starts by itself.
-
-          // Auto-navigate after a short delay with source parameter
+          // Auto-navigate after a short delay
           setTimeout(() => {
-            router.push(`/meeting-details?id=${openId}&source=recording`);
+            router.push(`/meeting-details?id=${openId}`);
             clearTranscripts()
             Analytics.trackPageView('meeting_details');
 

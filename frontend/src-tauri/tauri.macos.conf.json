@@ -1,0 +1,9 @@
+{
+    "bundle": {
+        "resources": {
+            "templates/*.json": "templates/",
+            "../../tools/graphite-local-mcp/graphite_mcp.py": "local-mcp/graphite_mcp.py",
+            "../../tools/graphite-local-mcp/make_fixture.py": "local-mcp/make_fixture.py"
+        }
+    }
+}

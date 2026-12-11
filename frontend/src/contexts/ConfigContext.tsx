@@ -1,5 +1,6 @@
 'use client';
 
+import { readAutomaticSummaryPreference, saveAutomaticSummaryPreference } from '@/lib/saved-summary';
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, ReactNode, useRef } from 'react';
 import { TranscriptModelProps } from '@/components/TranscriptSettings';
 import { SelectedDevices } from '@/components/DeviceSelection';
@@ -159,13 +160,9 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   });
 
   // Summary configs
-  const [isAutoSummary, setisAutoSummary] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('isAutoSummary');
-      return saved !== null ? saved === 'true' : false
-    }
-    return false;
-  });
+  const [autoSummaryPreference, setAutoSummaryPreference] = useState(readAutomaticSummaryPreference);
+  // An unset preference follows the on-device provider. The save path checks model readiness.
+  const isAutoSummary = autoSummaryPreference ?? (!isModelConfigLoading && modelConfig.provider === 'builtin-ai');
 
   // Beta features state (localStorage)
   const [betaFeatures, setBetaFeatures] = useState<BetaFeatures>(() => {
@@ -390,9 +387,9 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const toggleIsAutoSummary = useCallback((checked: boolean) => {
-    setisAutoSummary(checked);
+    setAutoSummaryPreference(checked);
     if (typeof window !== 'undefined') {
-      localStorage.setItem('isAutoSummary', checked.toString());
+      saveAutomaticSummaryPreference(checked);
     }
   }, [])
 

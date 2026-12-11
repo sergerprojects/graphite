@@ -38,6 +38,7 @@ pub(crate) use perf_trace;
 pub mod analytics;
 pub mod chat;
 mod chatgpt_account;
+mod graphite_mcp_setup;
 pub mod api;
 pub mod audio;
 pub mod beta;
@@ -900,6 +901,7 @@ pub fn run() {
             calendar::calendar_refresh,
             calendar::calendar_add_by_link,
             calendar::calendar_event_for_meeting,
+            graphite_mcp_setup::graphite_mcp_setup_prompt,
             chat::meeting_chat,
             chat::chat_provider_status,
             chat::chat_provider_sign_in,

@@ -19,9 +19,10 @@ afterAll(() => {
 });
 
 let selectedMeeting = 'meeting-a';
+let recordingSource = false;
 mock.module('next/navigation', () => ({
   usePathname: () => '/meeting-details', useRouter: () => ({}),
-  useSearchParams: () => new URLSearchParams({ id: selectedMeeting }),
+  useSearchParams: () => new URLSearchParams({ id: selectedMeeting, ...(recordingSource ? { source: 'recording' } : {}) }),
 }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({ useRecordingState: () => ({ isRecording: false }) }));
 mock.module('../../src/contexts/ConfigContext', () => ({ useConfig: () => ({ isAutoSummary: false }) }));
@@ -82,6 +83,7 @@ const realSetInterval = globalThis.setInterval;
 const realClearInterval = globalThis.clearInterval;
 beforeEach(() => {
   selectedMeeting = 'meeting-a';
+  recordingSource = false;
   readMetadata = async id => metadata(id);
   readTranscripts = async () => transcriptPage;
   savedSummary = { meeting_id: selectedMeeting, status: 'pending', start: 'attempt-a', end: null, data: null, error: null, meetingName: 'Meeting A' };
@@ -133,6 +135,14 @@ describe('meeting route transcript refresh', () => {
     expect(summaryState.summaryStatus).toBe('idle');
     expect(text()).not.toContain('Summary A');
     expect(mounts).toBe(2);
+  });
+
+  test('opening an idle recording link does not enqueue an unscheduled summary', async () => {
+    recordingSource = true;
+    savedSummary = { ...savedSummary, status: 'idle', start: null };
+    await show();
+    expect(summaryState.summaryStatus).toBe('idle');
+    expect(invoke.mock.calls.some(([command]) => command === 'api_process_transcript')).toBe(false);
   });
 
   test('completed regeneration survives refresh without reviving the original pending attempt', async () => {

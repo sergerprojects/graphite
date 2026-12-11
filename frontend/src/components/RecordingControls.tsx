@@ -334,7 +334,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   return (
     <TooltipProvider>
       <div className="flex flex-col space-y-2">
-        <div className="flex items-center space-x-2 bg-white rounded-full shadow-lg px-4 py-2">
+        <div className={isRecording
+          ? 'flex items-center gap-1.5 p-1'
+          : 'flex items-center space-x-2 rounded-full bg-white px-4 py-2 shadow-lg'}>
           {isProcessing && !isParentProcessing ? (
             <div className="flex items-center space-x-2">
               <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-gray-900"></div>
@@ -418,8 +420,10 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                                 handlePauseRecording();
                               }
                             }}
+                            type="button"
+                            aria-label={isPaused ? 'Resume recording' : 'Pause recording'}
                             disabled={isPausing || isResuming || isStopping}
-                            className={`w-10 h-10 flex items-center justify-center ${isPausing || isResuming || isStopping
+                            className={`w-9 h-9 flex items-center justify-center ${isPausing || isResuming || isStopping
                               ? 'bg-gray-200 border-2 border-gray-300 text-gray-400'
                               : 'bg-white border-2 border-gray-300 text-gray-600 hover:border-gray-400 hover:bg-gray-50'
                               } rounded-full transition-colors relative`}
@@ -444,11 +448,14 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                               Analytics.trackButtonClick('stop_recording', 'recording_controls');
                               handleStopRecording();
                             }}
+                            type="button"
+                            aria-label="Stop recording"
                             disabled={isStopping || isPausing || isResuming || isStartingRecording}
-                            className={`w-10 h-10 flex items-center justify-center ${isStopping || isPausing || isResuming || isStartingRecording ? 'bg-gray-400' : 'bg-red-500 hover:bg-red-600'
+                            className={`flex h-9 items-center justify-center gap-1.5 px-3 text-sm font-medium ${isStopping || isPausing || isResuming || isStartingRecording ? 'bg-gray-400' : 'bg-red-500 hover:bg-red-600'
                               } rounded-full text-white transition-colors relative`}
                           >
-                            <Square size={16} />
+                            <Square size={14} aria-hidden />
+                            Stop
                             {isStopping && (
                               <div className="absolute -top-8 text-gray-600 font-medium text-xs">
                                 Stopping...
@@ -463,7 +470,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                     </>
                   )}
 
-                  <div className="flex items-center space-x-1 mx-4">
+                  <div aria-hidden="true" className={isRecording ? 'hidden items-center gap-1 px-1 sm:flex' : 'mx-4 flex items-center gap-1'}>
                     {barHeights.map((height, index) => (
                       <div
                         key={index}

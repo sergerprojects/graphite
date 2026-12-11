@@ -18,6 +18,9 @@ interface Props {
   /** Which kinds of post make sense here; the first is the starting one. */
   kinds?: SlackKind[];
   label?: string;
+  /** Keep live meeting controls usable while a draft is open. */
+  nonModal?: boolean;
+  onEscapeKeyDown?: (event: KeyboardEvent) => void;
   /** Hand back the dialog trigger so it fits in any toolbar. */
   trigger?: (open: () => void) => React.ReactNode;
 }
@@ -25,7 +28,16 @@ interface Props {
 /**
  * Prepare a message locally or with the selected AI, then copy it or share it through Slack.
  */
-export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short', 'full', 'followup'], label = 'Slack', trigger }: Props) {
+export function ShareToSlack({
+  title,
+  attendees = [],
+  getBody,
+  kinds = ['short', 'full', 'followup'],
+  label = 'Slack',
+  nonModal = false,
+  onEscapeKeyDown,
+  trigger,
+}: Props) {
   const { modelConfig, isModelConfigLoading: loading } = useConfig();
   const provider = loading ? null : meetingAiProvider(modelConfig);
   const aiLabel = meetingAiLabel(modelConfig);
@@ -148,8 +160,11 @@ export function ShareToSlack({ title, attendees = [], getBody, kinds = ['short',
           <span className="hidden @[40rem]:inline">{label}</span>
         </Button>
       )}
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-xl">
+      <Dialog open={open} onOpenChange={setOpen} modal={!nonModal}>
+        <DialogContent
+          className={nonModal ? 'top-[calc(50%-2rem)] max-h-[calc(100dvh-8rem)] max-w-xl overflow-y-auto' : 'max-w-xl'}
+          onEscapeKeyDown={onEscapeKeyDown}
+        >
           <DialogHeader>
             <DialogTitle>Share to Slack</DialogTitle>
             <DialogDescription>Pick where it goes, look over the message, then save it as a draft or send it.</DialogDescription>

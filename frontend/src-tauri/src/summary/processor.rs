@@ -112,7 +112,46 @@ fn should_retry_chunk_failure(
 const ENGLISH_BASE_SUMMARY_INSTRUCTION: &str =
     "**Write the summary/report in English regardless of transcript language; non-English prose is invalid.**";
 
-pub(super) const OWNER_EVIDENCE_INSTRUCTION: &str = "Use the person who explicitly accepted a task as its owner. When the speaker is labeled Unknown speaker, Others, or Speaker N, use Not stated unless the transcript explicitly identifies the person accepting the task. Never assign it based on nearby turns or the attendee list.";
+pub(super) const OWNER_EVIDENCE_INSTRUCTION: &str = concat!(
+    "Find explicit future commitments and confirmed assignments throughout the source, including brief commitments within discussion and at the end. ",
+    "Keep each qualifying action in the action section even if it also appears in the narrative. Deduplicate repeated commitments. ",
+    "Exclude suggestions, tentative ideas, unanswered requests, and work already completed. ",
+    "Use the named person who accepted the task or was explicitly given a confirmed assignment. ",
+    "A named speaker can own their own clear first-person commitment. When the speaker is labeled Unknown speaker, Others, or Speaker N, ",
+    "write exactly Not stated in the Owner cell unless the transcript explicitly identifies the person. Do not copy unidentified speaker labels into the Owner cell. Never assign an owner from nearby turns or the attendee list. ",
+    "Preserve the supporting source words and their original timestamp and any explicitly stated due date."
+);
+
+// The local model can echo an unidentified speaker in the Owner cell
+// despite the instructions. Keep the evidence and normalize only that cell.
+fn normalize_unidentified_action_owners(markdown: &str) -> String {
+    let mut in_actions = false;
+    let mut owner_table = false;
+    markdown.split_inclusive('\n').map(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            in_actions = trimmed.trim_start_matches('#').trim().eq_ignore_ascii_case("Action Items");
+            owner_table = false;
+        }
+        if !in_actions { return line.to_string(); }
+        let Some(cells) = trimmed.strip_prefix('|') else {
+            if !trimmed.trim().is_empty() { owner_table = false; }
+            return line.to_string();
+        };
+        let Some((owner, rest)) = cells.split_once('|') else { return line.to_string() };
+        let label = owner.trim().trim_matches('*').trim().to_ascii_lowercase();
+        if label == "owner" {
+            owner_table = true;
+        }
+        let unidentified = matches!(label.as_str(), "unknown" | "unknown speaker" | "others" | "speaker uncertain")
+            || label.strip_prefix("speaker ").is_some_and(|number| !number.is_empty() && number.bytes().all(|ch| ch.is_ascii_digit()));
+        if owner_table && unidentified {
+            let indent = &line[..line.len() - trimmed.len()];
+            return format!("{indent}| Not stated |{rest}");
+        }
+        line.to_string()
+    }).collect()
+}
 
 fn resolve_cached_english<'a>(
     cached: Option<&'a str>,
@@ -258,7 +297,7 @@ fn build_chunk_summary_user_prompt(chunk: &str) -> String {
 
 fn build_combine_summary_user_prompt(combined_text: &str) -> String {
     format!(
-        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n{OWNER_EVIDENCE_INSTRUCTION} Preserve any unset owners.\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<summaries>\n{combined_text}\n</summaries>"
+        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n{OWNER_EVIDENCE_INSTRUCTION} Preserve any unset owners. Retain each supported commitment as an individual entry, with its original evidence and timestamp.\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<summaries>\n{combined_text}\n</summaries>"
     )
 }
 fn build_final_report_system_prompt(
@@ -280,7 +319,7 @@ fn build_final_report_system_prompt(
 9. Names and owners: use only names that appear in the transcript, spelled as written. {OWNER_EVIDENCE_INSTRUCTION} If no one clearly took the task, write "Not stated" as the owner.
 10. Never invent numbers, dates, due dates, company or product names. Do not expand acronyms unless the transcript does. If a due date was not said, write "Not stated".
 11. For the transcript reference, quote a few words and copy the [MM:SS] marker from that transcript line. Never make up a timestamp.
-12. Action Items are only things someone explicitly agreed to do. Key Decisions are only things the group agreed on, not ideas, hopes or one person's opinion.
+12. Before returning the report, make sure all distinct supported commitments and confirmed assignments appear in Action Items, including brief promises that otherwise appear only in Discussion Highlights. Key Decisions are only things the group agreed on, not ideas, hopes or one person's opinion.
 
 **SECTION-SPECIFIC INSTRUCTIONS:**
 {section_instructions}
@@ -584,7 +623,7 @@ pub(crate) async fn generate_meeting_summary(
             let cleaned = clean_llm_markdown_detailed(&completion.content);
             stage_reasoning_stripped |= completion.reasoning_stripped || cleaned.reasoning_stripped;
             require_visible_markdown("Final summary", &cleaned)?;
-            (cleaned.markdown, successful_chunk_count, stage_reasoning_stripped)
+            (normalize_unidentified_action_owners(&cleaned.markdown), successful_chunk_count, stage_reasoning_stripped)
         };
 
     let (final_markdown, normalization_fallback) =
@@ -612,8 +651,8 @@ pub(crate) async fn generate_meeting_summary(
                     cancellation_token,
                 )?;
                 reasoning_stripped |= normalized.reasoning_stripped;
-                english_markdown = normalized.markdown.clone();
-                (normalized.markdown, fallback)
+                english_markdown = normalize_unidentified_action_owners(&normalized.markdown);
+                (english_markdown.clone(), fallback)
             }
             FinalLanguageAction::ReturnEnglish => (english_markdown.clone(), false),
         };
@@ -799,7 +838,17 @@ mod tests {
     }
 
     #[test]
-    fn owner_instructions_survive_each_summary_stage() {
+    fn action_table_preserves_evidence_but_never_presents_unknown_labels_as_owners() {
+        let raw = "## Action Items\n| **Owner** | Task | Due | Source |\n| --- | --- | --- | --- |\n| Unknown speaker | Reserve room | Not stated | [00:46] I’ll book it |\n| Speaker 2 | Check lights | Thursday | [00:49] I’ll check |\n| Ana Ruiz | Send deck | Thursday | [00:23] I’ll send it |\n## Discussion Highlights\n| Unknown speaker | Asked a question |";
+        let result = normalize_unidentified_action_owners(raw);
+        assert!(result.contains("| Not stated | Reserve room | Not stated | [00:46] I’ll book it |"));
+        assert!(result.contains("| Not stated | Check lights | Thursday | [00:49] I’ll check |"));
+        assert!(result.contains("| Ana Ruiz | Send deck | Thursday | [00:23] I’ll send it |"));
+        assert!(result.ends_with("| Unknown speaker | Asked a question |"));
+    }
+
+    #[test]
+    fn action_evidence_and_owner_instructions_survive_each_summary_stage() {
         let raw = "[00:05] Unknown speaker: I'll take a look.";
         for prompt in [
             build_chunk_summary_user_prompt(raw),
@@ -807,6 +856,9 @@ mod tests {
             build_final_report_system_prompt("Fill", "# Title"),
         ] {
             assert!(prompt.contains(OWNER_EVIDENCE_INSTRUCTION));
+            assert!(prompt.contains("Exclude suggestions, tentative ideas"));
+            assert!(prompt.contains("named speaker can own their own clear first-person commitment"));
+            assert!(prompt.contains("original timestamp"));
         }
     }
 

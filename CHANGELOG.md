@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.52
+- A newly saved recording can start its summary and action items immediately. A ready on-device model runs automatically by default. Connected AI providers require opt-in.
+- Action items preserve supporting quotes and timestamps. Tentative ideas stay in the discussion, and unidentified speakers remain unassigned.
+- Graphite reconciles matching display names and handles, bridges a brief gap in an otherwise clear speaker marker, preserves short mic turns next to remote speech, and timestamps words when they were captured.
+- On Mac, Graphite recognizes more confirmed Google Meet exits, including when the tab stays open.
+- Stop and Close Ask stay accessible in the recording dock. Sidebar search works in either sidebar width, and long timers fit in the floating recorder.
+- On Mac, AI Setup can copy instructions for connecting a compatible local MCP client. Setup verifies a fictional meeting before asking permission to read saved meeting text.
+
 ## 0.9.51
 - On Mac with multiple Chrome instances, Graphite looks across instances for the active Google Meet call and tracks its tab for auto-stop.
 - Live speaker names can come from the Chrome instance showing the meeting, even when another Chrome instance is running.

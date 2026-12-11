@@ -222,7 +222,7 @@ export default function Home() {
   const showStarting = startingFromElsewhere && !recordingState.isRecording;
 
   const controlsEl = (
-    <div className="flex items-center">
+    <div className="flex shrink-0 items-center">
       <RecordingControls
         isRecording={recordingState.isRecording}
         onRecordingStop={(callApi = true) => handleRecordingStop(callApi)}
@@ -253,7 +253,7 @@ export default function Home() {
 
       {/* Recovery Dialog */}
       <TranscriptRecovery
-        isOpen={showRecoveryDialog}
+        isOpen={showRecoveryDialog && !recordingState.isRecording}
         onClose={handleDialogClose}
         recoverableMeetings={recoverableMeetings}
         onRecover={handleRecovery}
@@ -270,7 +270,7 @@ export default function Home() {
             isProcessingStop={isProcessingStop}
             isStopping={isStopping}
             showModal={showModal}
-            dock={recordingState.isRecording ? controlsEl : undefined}
+            recordingControls={recordingState.isRecording ? controlsEl : undefined}
           />
         )}
 

@@ -365,7 +365,7 @@ pub async fn api_get_summary<R: Runtime>(
     );
     let pool = state.db_manager.pool();
 
-    match SummaryProcessesRepository::get_summary_data_for_meeting(pool, &meeting_id).await {
+    match SummaryProcessesRepository::get_summary_data(pool, &meeting_id).await {
         Ok(Some(process)) => {
             let mut status = process.status.to_lowercase();
             let mut error = process.error;
@@ -471,6 +471,7 @@ pub async fn api_process_transcript<R: Runtime>(
     custom_prompt: Option<String>,
     template_id: Option<String>,
     summary_language: Option<String>,
+    only_if_unstarted: Option<bool>,
     _auth_token: Option<String>,
 ) -> Result<ProcessTranscriptResponse, String> {
     use uuid::Uuid;
@@ -505,9 +506,26 @@ pub async fn api_process_transcript<R: Runtime>(
     // ponytail: summary starts are rare; use per-meeting locks only if start contention is measured.
     let _start_guard = SUMMARY_START_LOCK.lock().await;
     let started_at = next_summary_start(Utc::now());
-    SummaryProcessesRepository::create_or_reset_process(&pool, &m_id, started_at)
-        .await
-        .map_err(|e| format!("Failed to initialize process: {}", e))?;
+    if only_if_unstarted.unwrap_or(false) {
+        let inserted = SummaryProcessesRepository::create_process_if_unstarted(&pool, &m_id, started_at)
+            .await
+            .map_err(|e| format!("Failed to queue recording summary: {}", e))?;
+        if !inserted {
+            let existing = SummaryProcessesRepository::get_summary_data(&pool, &m_id)
+                .await
+                .map_err(|e| format!("Failed to read the existing summary: {}", e))?;
+            return Ok(ProcessTranscriptResponse {
+                message: "A summary or summary attempt already exists for this meeting".to_string(),
+                process_id: existing.and_then(|row| row.start_time)
+                    .map(|time| time.to_rfc3339_opts(SecondsFormat::Nanos, true))
+                    .unwrap_or_default(),
+            });
+        }
+    } else {
+        SummaryProcessesRepository::create_or_reset_process(&pool, &m_id, started_at)
+            .await
+            .map_err(|e| format!("Failed to initialize process: {}", e))?;
+    }
 
     let chunk_size = _chunk_size.unwrap_or(40000);
     let overlap = _overlap.unwrap_or(1000);

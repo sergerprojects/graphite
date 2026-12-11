@@ -25,10 +25,17 @@ function FixtureProvider({ children }: { children: ReactNode }) {
 test('AI Setup uses the existing model config until explicitly saved and downloads only by opt-in', async () => {
   const openCalendar = mock(() => {});
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const setupPrompt = 'Test the fictional Graphite meeting before asking to read saved meetings.';
+  let failCopy = true;
   let failSave = true;
+  const writeText = mock(async (_text: string) => {
+    if (failCopy) throw new Error('Fictional clipboard rejection');
+  });
   const invoke = mock(async (command: string, _args?: Record<string, unknown>) => {
     if (command === 'calendar_status') return { enabled: true, source: 'chatgpt', reason: null };
     if (command === 'chat_provider_status') return 'ready';
+    if (command === 'graphite_mcp_setup_prompt') return setupPrompt;
     if (command === 'builtin_ai_list_models') return [
       { name: 'qwen3.5:2b', display_name: 'Alternate model', status: { type: 'not_downloaded' } },
       { name: 'qwen3.5:4b', display_name: 'Qwen 3.5 4B', status: { type: 'not_downloaded' } },
@@ -43,6 +50,10 @@ test('AI Setup uses the existing model config until explicitly saved and downloa
       __TAURI_OS_PLUGIN_INTERNALS__: { platform: 'macos' },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     },
+  });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { userAgent: 'Macintosh', clipboard: { writeText } },
   });
   mock.module('../../src/contexts/ConfigContext', () => ({ ...originalConfig, useConfig: () => useContext(testConfig) }));
   mock.module('../../src/lib/chat', () => ({ ...originalChat, chatProviderStatus: async () => 'ready' }));
@@ -67,6 +78,19 @@ test('AI Setup uses the existing model config until explicitly saved and downloa
 
     expect(tree()).toContain('Ollama');
     expect(tree()).toContain('ChatGPT Google Calendar');
+    expect(tree()).toContain('Connect an assistant');
+    expect(tree()).toContain('test with a fictional meeting');
+    expect(tree()).toContain('Read-only access to saved meetings requires your approval');
+    expect(commands()).not.toContain('graphite_mcp_setup_prompt');
+
+    await click('Copy setup prompt');
+    expect(tree()).toContain('Couldn’t copy the setup prompt.');
+    failCopy = false;
+    await click('Copy setup prompt');
+    expect(writeText).toHaveBeenLastCalledWith(setupPrompt);
+    expect(tree()).toContain('Copied. Paste it into your assistant.');
+    expect(tree()).not.toContain('Couldn’t copy the setup prompt.');
+
     await click('Open Calendar settings');
     expect(openCalendar).toHaveBeenCalledTimes(1);
 
@@ -95,10 +119,18 @@ test('AI Setup uses the existing model config until explicitly saved and downloa
     expect(commands()).not.toContain('builtin_ai_download_model');
     await click('Download');
     expect(invoke.mock.calls).toContainEqual(['builtin_ai_download_model', { modelName: 'qwen3.5:4b' }]);
+
+    await act(async () => renderer?.unmount());
+    const internals = (window as unknown as { __TAURI_OS_PLUGIN_INTERNALS__: { platform: string } }).__TAURI_OS_PLUGIN_INTERNALS__;
+    internals.platform = 'windows';
+    await act(async () => { renderer = create(<FixtureProvider><AISetupTab onOpenCalendar={openCalendar} /></FixtureProvider>); });
+    expect(tree()).not.toContain('Connect an assistant');
   } finally {
     await act(async () => renderer?.unmount());
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
     else Reflect.deleteProperty(globalThis, 'window');
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    else Reflect.deleteProperty(globalThis, 'navigator');
     mock.module('../../src/contexts/ConfigContext', () => originalConfig);
     mock.module('../../src/lib/chat', () => originalChat);
   }

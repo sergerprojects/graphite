@@ -1,7 +1,7 @@
 'use client';
 
-import { type RefObject, useEffect, useRef, useState } from 'react';
-import { ArrowUp, Maximize2, MessageSquare, Minimize2, SquarePen, X } from 'lucide-react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { ArrowUp, Maximize2, Minimize2, SquarePen, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { createPortal } from 'react-dom';
 import { askMeeting, type ChatTurn } from '@/lib/chat';
@@ -23,8 +23,10 @@ interface Props {
   /** Live workspace owns which panel is visible so chat and transcript cannot overlap. */
   dock?: {
     open: boolean;
-    onOpenChange: (open: boolean) => void;
-    toggleRef: RefObject<HTMLButtonElement>;
+    onOpen: () => void;
+    onClose: () => void;
+    audioControls: ReactNode;
+    askToggle: ReactNode;
   };
 }
 
@@ -63,7 +65,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
   }, [expanded]);
 
   const showConversation = () => {
-    if (dock) dock.onOpenChange(true);
+    if (dock) dock.onOpen();
     else setOpen(true);
   };
 
@@ -113,6 +115,11 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
     </div>
   );
 
+  const closeAskOnEscape = dock?.open ? (event: KeyboardEvent) => {
+    event.preventDefault();
+    dock.onClose();
+  } : undefined;
+
   const promptActions = (
     <>
       {prompts.map(q => (
@@ -129,6 +136,8 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
         title={title}
         attendees={attendees}
         kinds={['followup', 'short']}
+        nonModal={Boolean(dock)}
+        onEscapeKeyDown={closeAskOnEscape}
         getBody={async () => `${notes.trim() ? `My notes:\n${notes.trim()}\n\n` : ''}Transcript:\n${await getTranscript()}`}
         trigger={open => (
           <button
@@ -150,19 +159,6 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
       : `rounded-2xl border border-gray-200 bg-white/95 p-2 shadow-lg backdrop-blur ${big ? 'p-3' : ''}`}>
       {!dock && <div className="mb-1.5 flex flex-wrap gap-1.5">{promptActions}</div>}
       <div className={`flex items-center ${dock ? 'gap-1' : 'gap-2'}`}>
-        {dock && (
-          <button
-            ref={dock.toggleRef}
-            onClick={() => dock.onOpenChange(!dock.open)}
-            className={`grid h-9 w-9 shrink-0 place-items-center rounded-lg hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${dock.open ? 'bg-stone-100 text-gray-900' : 'text-gray-600'}`}
-            title={dock.open ? 'Collapse AI chat' : 'Open AI chat'}
-            aria-label={dock.open ? 'Collapse AI chat' : 'Open AI chat'}
-            aria-expanded={dock.open}
-            aria-controls={dock.open ? 'live-chat-panel' : undefined}
-          >
-            <MessageSquare className="h-4 w-4" />
-          </button>
-        )}
         <input
           value={input}
           onChange={e => setInput(e.target.value)}
@@ -179,7 +175,8 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
           aria-label="Ask about this meeting"
           autoFocus={big}
         />
-        <Dialog>
+        {/* The live provider belongs to the scope it opened in and closes with Ask. */}
+        <Dialog key={dock?.open ? 'ask-provider' : 'composer-provider'} modal={!dock}>
           <DialogTrigger asChild>
             <button
               type="button"
@@ -190,7 +187,10 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
               {loading ? 'Loading AI…' : label}
             </button>
           </DialogTrigger>
-          <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+          <DialogContent
+            className={dock ? 'top-[calc(50%-2rem)] max-h-[calc(100dvh-8rem)] overflow-y-auto' : 'max-h-[calc(100dvh-2rem)] overflow-y-auto'}
+            onEscapeKeyDown={closeAskOnEscape}
+          >
             <DialogHeader>
               <DialogTitle>Graphite AI provider</DialogTitle>
               <DialogDescription>Changes apply across Graphite.</DialogDescription>
@@ -241,19 +241,9 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
     return (
       <>
         {dock.open && (
-          <section id="live-chat-panel" aria-label="Meeting chat" className="col-span-2 row-start-1 flex h-[min(42dvh,24rem)] flex-col overflow-hidden rounded-xl border border-stone-200 bg-white">
-            <div className="flex shrink-0 items-center justify-between border-b border-gray-100 px-4 py-1.5">
-              <span className="text-sm font-medium text-gray-700">Meeting chat</span>
-              <button
-                onClick={() => {
-                  dock.onOpenChange(false);
-                  dock.toggleRef.current?.focus();
-                }}
-                className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-100"
-                aria-label="Close AI chat"
-              >
-                <X className="h-4 w-4" /> Close
-              </button>
+          <section id="live-chat-panel" aria-label="Meeting chat" className="flex h-[min(42dvh,24rem)] flex-col overflow-hidden rounded-xl border border-stone-200 bg-white">
+            <div className="shrink-0 border-b border-gray-100 px-4 py-2 text-sm font-medium text-gray-700">
+              Meeting chat
             </div>
             <div ref={messagesRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain break-words px-4 py-3" role="log" aria-label="Chat messages">
               {turns.length > 0 || busy || error ? messages(false) : (
@@ -265,8 +255,12 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
             </div>
           </section>
         )}
-        <div className="col-span-2 row-start-2 min-w-0 self-end @sm:col-span-1 @sm:col-start-2">
-          {composer(false)}
+        <div role="group" aria-label="Live meeting controls" className="relative z-[60] flex min-w-0 flex-wrap items-start gap-2">
+          {dock.audioControls}
+          <div className="flex min-w-[min(100%,16rem)] flex-1 items-start gap-2">
+            <div className="min-w-0 flex-1">{composer(false)}</div>
+            {dock.askToggle}
+          </div>
         </div>
       </>
     );

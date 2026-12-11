@@ -71,7 +71,7 @@ afterEach(async () => {
   else Reflect.deleteProperty(globalThis, 'window');
 });
 
-function meetingChat(finished = false) {
+function meetingChat(finished = false, chatOpen = true) {
   return (
     <LiveChat
       title="Fictional meeting"
@@ -79,7 +79,13 @@ function meetingChat(finished = false) {
       getTranscript={getTranscript}
       notes="Fictional notes"
       finished={finished}
-      dock={finished ? undefined : { open: true, onOpenChange: () => {}, toggleRef: { current: null } }}
+      dock={finished ? undefined : {
+        open: chatOpen,
+        onOpen: () => {},
+        onClose: () => {},
+        audioControls: <button>Stop recording</button>,
+        askToggle: <button>{chatOpen ? 'Close Ask' : 'Open Ask'}</button>,
+      }}
     />
   );
 }
@@ -124,6 +130,31 @@ describe('meeting chat uses the saved Graphite AI provider', () => {
     await send();
     expect(invoke).toHaveBeenLastCalledWith('meeting_chat', expect.objectContaining({
       provider: 'chatgpt', question: 'Keep this draft', transcript: 'Fictional transcript', notes: 'Fictional notes',
+      history: [{ role: 'user', text: 'First question' }, { role: 'assistant', text: 'Local answer' }],
+    }));
+  });
+
+  test('closing and reopening the live dock preserves the unsent question and conversation', async () => {
+    await render();
+    const dock = control('Live meeting controls');
+    const stop = dock.findAllByType('button').find(button => button.children.join('') === 'Stop recording');
+    expect(stop).toBeDefined();
+    expect(dock.findAllByType('button').some(button => button.children.join('') === 'Close Ask')).toBe(true);
+    await change('Ask about this meeting', 'First question');
+    await send();
+    await change('Ask about this meeting', 'Keep this draft');
+
+    await act(async () => renderer!.update(meetingChat(false, false)));
+    expect(dock.findAllByType('button').find(button => button.children.join('') === 'Stop recording')).toBe(stop);
+    expect(dock.findAllByType('button').some(button => button.children.join('') === 'Open Ask')).toBe(true);
+    expect(renderer!.root.findAllByProps({ id: 'live-chat-panel' })).toHaveLength(0);
+    expect(control('Ask about this meeting').props.value).toBe('Keep this draft');
+
+    await act(async () => renderer!.update(meetingChat(false, true)));
+    expect(renderer!.root.findByProps({ id: 'live-chat-panel' })).toBeDefined();
+    await send();
+    expect(invoke).toHaveBeenLastCalledWith('meeting_chat', expect.objectContaining({
+      question: 'Keep this draft',
       history: [{ role: 'user', text: 'First question' }, { role: 'assistant', text: 'Local answer' }],
     }));
   });

@@ -1,10 +1,12 @@
 'use client';
 
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useEffect } from 'react';
+import Image from 'next/image';
 import { getVersion } from '@tauri-apps/api/app';
-import { ChevronDown, ChevronRight, File, Settings, ChevronLeftCircle, ChevronRightCircle, Calendar, StickyNote, Home, Trash2, Mic, Square, Plus, Search, Pencil, NotebookPen, SearchIcon, X, Upload } from 'lucide-react';
+import { ChevronDown, ChevronRight, File, Settings, PanelLeftClose, PanelLeftOpen, Calendar, Home, Trash2, Mic, Square, Plus, Pencil, NotebookPen, Upload } from 'lucide-react';
 import { useRouter, usePathname } from 'next/navigation';
 import { useSidebar } from './SidebarProvider';
+import { SidebarMeetingSearch } from './SidebarMeetingSearch';
 import type { CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
 import { ConfirmationModal } from '../ConfirmationModel/confirmation-modal';
 import { ModelConfig } from '@/components/ModelSettingsModal';
@@ -29,10 +31,7 @@ import {
 import { VisuallyHidden } from "@/components/ui/visually-hidden"
 
 import { MessageToast } from '../MessageToast';
-import Logo from '../Logo';
 import { ComplianceNotification } from '../ComplianceNotification';
-import { Input } from '../ui/input';
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '../ui/input-group';
 
 interface SidebarItem {
   id: string;
@@ -52,9 +51,6 @@ const Sidebar: React.FC = () => {
     isCollapsed,
     toggleCollapse,
     handleRecordingToggle,
-    searchTranscripts,
-    searchResults,
-    isSearching,
     meetings,
     setMeetings,
     serverAddress
@@ -65,7 +61,6 @@ const Sidebar: React.FC = () => {
   const { openImportDialog } = useImportDialog();
   const { betaFeatures } = useConfig();
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set(['meetings']));
-  const [searchQuery, setSearchQuery] = useState<string>('');
   const [appVersion, setAppVersion] = useState('');
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => {});
@@ -244,87 +239,6 @@ const Sidebar: React.FC = () => {
     }
   };
 
-  // Handle search input changes
-  const handleSearchChange = useCallback(async (value: string) => {
-    setSearchQuery(value);
-
-    // If search query is empty, just return to normal view
-    if (!value.trim()) return;
-
-    // Search through transcripts
-    await searchTranscripts(value);
-
-    // Make sure the meetings folder is expanded when searching
-    if (!expandedFolders.has('meetings')) {
-      const newExpanded = new Set(expandedFolders);
-      newExpanded.add('meetings');
-      setExpandedFolders(newExpanded);
-    }
-  }, [expandedFolders, searchTranscripts]);
-
-  // Combine search results with sidebar items
-  const filteredSidebarItems = useMemo(() => {
-    if (!searchQuery.trim()) return sidebarItems;
-
-    // If we have search results, highlight matching meetings
-    if (searchResults.length > 0) {
-      // Get the IDs of meetings that matched in transcripts
-      const matchedMeetingIds = new Set(searchResults.map(result => result.id));
-
-      return sidebarItems
-        .map(folder => {
-          // Always include folders in the results
-          if (folder.type === 'folder') {
-            if (!folder.children) return folder;
-
-            // Filter children based on search results or title match
-            const filteredChildren = folder.children.filter(item => {
-              // Include if the meeting ID is in our search results
-              if (matchedMeetingIds.has(item.id)) return true;
-
-              // Or if the title matches the search query
-              return item.title.toLowerCase().includes(searchQuery.toLowerCase());
-            });
-
-            return {
-              ...folder,
-              children: filteredChildren
-            };
-          }
-
-          // For non-folder items, check if they match the search
-          return (matchedMeetingIds.has(folder.id) ||
-            folder.title.toLowerCase().includes(searchQuery.toLowerCase()))
-            ? folder : undefined;
-        })
-        .filter((item): item is SidebarItem => item !== undefined); // Type-safe filter
-    } else {
-      // Fall back to title-only filtering if no transcript results
-      return sidebarItems
-        .map(folder => {
-          // Always include folders in the results
-          if (folder.type === 'folder') {
-            if (!folder.children) return folder;
-
-            // Filter children based on search query
-            const filteredChildren = folder.children.filter(item =>
-              item.title.toLowerCase().includes(searchQuery.toLowerCase())
-            );
-
-            return {
-              ...folder,
-              children: filteredChildren
-            };
-          }
-
-          // For non-folder items, check if they match the search
-          return folder.title.toLowerCase().includes(searchQuery.toLowerCase()) ? folder : undefined;
-        })
-        .filter((item): item is SidebarItem => item !== undefined); // Type-safe filter
-    }
-  }, [sidebarItems, searchQuery, searchResults, expandedFolders]);
-
-
   const handleDelete = async (itemId: string) => {
     console.log('Deleting item:', itemId);
     const payload = {
@@ -461,8 +375,6 @@ const Sidebar: React.FC = () => {
     return (
       <TooltipProvider>
         <div className="flex flex-col items-center space-y-4 mt-4">
-          <Logo isCollapsed={isCollapsed} />
-
           <Tooltip>
             <TooltipTrigger asChild>
               <button
@@ -551,12 +463,6 @@ const Sidebar: React.FC = () => {
     );
   };
 
-  // Find matching transcript snippet for a meeting item
-  const findMatchingSnippet = (itemId: string) => {
-    if (!searchQuery.trim() || !searchResults.length) return null;
-    return searchResults.find(result => result.id === itemId);
-  };
-
   // Folder filter: which meetings belong to which folder.
   const [activeFolder, setActiveFolder] = useState<string | null>(null);
   const [folderOf, setFolderOf] = useState<Record<string, string>>({});
@@ -589,7 +495,7 @@ const Sidebar: React.FC = () => {
   };
 
   const renderChildren = (parent: SidebarItem, depth: number) => {
-    const group = parent.id === 'meetings' && !searchQuery.trim();
+    const group = parent.id === 'meetings';
     let lastDay: string | null = null;
     const visible = (parent.children ?? []).filter(
       c => parent.id !== 'meetings' || !activeFolder || folderOf[c.id] === activeFolder
@@ -606,15 +512,18 @@ const Sidebar: React.FC = () => {
     });
   };
 
+  const openMeeting = ({ id, title }: CurrentMeeting) => {
+    setCurrentMeeting({ id, title });
+    const path = id.startsWith('intro-call') ? '/' :
+      id.includes('-') ? `/meeting-details?id=${id}` : `/notes/${id}`;
+    router.push(path);
+  };
+
   const renderItem = (item: SidebarItem, depth = 0) => {
     const isExpanded = expandedFolders.has(item.id);
     const paddingLeft = `${depth * 8 + 8}px`;
     const isActive = item.type === 'file' && currentMeeting?.id === item.id;
     const isMeetingItem = item.id.includes('-') && !item.id.startsWith('intro-call');
-
-    // Check if this item has a matching transcript snippet
-    const matchingResult = isMeetingItem ? findMatchingSnippet(item.id) : null;
-    const hasTranscriptMatch = !!matchingResult;
 
     if (isCollapsed) return null;
 
@@ -623,19 +532,14 @@ const Sidebar: React.FC = () => {
         <div
           className={`flex items-center transition-all duration-150 group ${item.type === 'folder' && depth === 0
             ? 'p-3 text-lg font-semibold h-10 mx-3 mt-3 rounded-lg'
-            : `relative px-2 py-2 my-0.5 rounded-md text-sm ${isActive ? 'bg-blue-100 text-blue-700 font-medium' :
-              hasTranscriptMatch ? 'bg-yellow-50' : 'hover:bg-gray-50'
-            } cursor-pointer`
+            : `relative px-2 py-2 my-0.5 rounded-md text-sm ${isActive ? 'bg-blue-100 text-blue-700 font-medium' : 'hover:bg-gray-50'} cursor-pointer`
             }`}
           style={item.type === 'folder' && depth === 0 ? {} : { paddingLeft }}
           onClick={() => {
             if (item.type === 'folder') {
               toggleFolder(item.id);
             } else {
-              setCurrentMeeting({ id: item.id, title: item.title });
-              const basePath = item.id.startsWith('intro-call') ? '/' :
-                item.id.includes('-') ? `/meeting-details?id=${item.id}` : `/notes/${item.id}`;
-              router.push(basePath);
+              openMeeting(item);
             }
           }}
         >
@@ -654,9 +558,6 @@ const Sidebar: React.FC = () => {
                   <ChevronRight className="w-4 h-4 text-gray-500" />
                 )}
               </div>
-              {searchQuery && item.id === 'meetings' && isSearching && (
-                <span className="ml-2 text-xs text-blue-500 animate-pulse">Searching...</span>
-              )}
             </>
           ) : (
             <div className="flex flex-col w-full min-w-0">
@@ -702,12 +603,6 @@ const Sidebar: React.FC = () => {
                 )}
               </div>
 
-              {/* Show transcript match snippet if available */}
-              {hasTranscriptMatch && (
-                <div className="mt-1 ml-8 text-xs text-gray-500 bg-yellow-50 p-1.5 rounded border border-yellow-100 line-clamp-2">
-                  <span className="font-medium text-yellow-600">Match:</span> {matchingResult.matchContext}
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -722,64 +617,27 @@ const Sidebar: React.FC = () => {
 
   return (
     <div className="fixed top-0 left-0 h-screen z-40">
-      {/* Floating collapse button */}
-      <button
-        onClick={toggleCollapse}
-        className="absolute -right-6 top-20 z-50 p-1 bg-white hover:bg-gray-100 rounded-full shadow-lg border"
-        style={{ transform: 'translateX(50%)' }}
-      >
-        {isCollapsed ? (
-          <ChevronRightCircle className="w-6 h-6" />
-        ) : (
-          <ChevronLeftCircle className="w-6 h-6" />
-        )}
-      </button>
-
       <div
         className={`h-screen bg-white border-r shadow-sm flex flex-col transition-all duration-300 ${isCollapsed ? 'w-16' : 'w-64'
           }`}
       >
-        {/*  Header with traffic light spacing */}
-        <div className="flex-shrink-0 h-22 flex items-center">
-
-          {/* Title container */}
-
-
-
-          <div className="flex-1">
-            {!isCollapsed && (
-              <div className="p-3">
-                {/* <span className="text-lg text-center border rounded-full bg-blue-50 border-white font-semibold text-gray-700 mb-2 block items-center">
-                  <span>Graphite</span>
-                </span> */}
-                <Logo isCollapsed={isCollapsed} />
-
-                <div className="relative mb-1">
-                  <InputGroup >
-                    <InputGroupInput placeholder='Search meeting content...' value={searchQuery}
-                      onChange={(e) => handleSearchChange(e.target.value)}
-                    />
-                    <InputGroupAddon>
-                      <SearchIcon />
-                    </InputGroupAddon>
-                    {searchQuery &&
-                      <InputGroupAddon align={'inline-end'}>
-                        <InputGroupButton
-                          onClick={() => handleSearchChange('')}
-                        >
-                          <X />
-                        </InputGroupButton>
-                      </InputGroupAddon>
-                    }
-                  </InputGroup>
-                </div>
-              </div>
-            )}
-          </div>
+        <div role="group" aria-label="Sidebar controls" className="flex h-11 shrink-0 items-center gap-0.5 border-b border-stone-100 px-0.5">
+          <button
+            type="button"
+            onClick={toggleCollapse}
+            className="grid h-8 w-7 shrink-0 place-items-center rounded-md text-gray-600 hover:bg-stone-100 hover:text-gray-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500"
+            aria-label={isCollapsed ? 'Show sidebar' : 'Hide sidebar'}
+            title={isCollapsed ? 'Show sidebar' : 'Hide sidebar'}
+            aria-expanded={!isCollapsed}
+            aria-controls="sidebar-navigation"
+          >
+            {isCollapsed ? <PanelLeftOpen className="h-4 w-4" aria-hidden /> : <PanelLeftClose className="h-4 w-4" aria-hidden />}
+          </button>
+          <SidebarMeetingSearch onSelect={openMeeting} />
         </div>
 
         {/* Main content - scrollable area */}
-        <div className="flex-1 flex flex-col min-h-0">
+        <div id="sidebar-navigation" className="flex-1 flex flex-col min-h-0">
           {/* Fixed navigation items */}
           <div className="flex-shrink-0">
             {!isCollapsed && (
@@ -799,16 +657,13 @@ const Sidebar: React.FC = () => {
             {/* Meeting Notes folder header - fixed */}
             {!isCollapsed && (
               <div className="flex-shrink-0">
-                {filteredSidebarItems.filter(item => item.type === 'folder').map(item => (
+                {sidebarItems.filter(item => item.type === 'folder').map(item => (
                   <div key={item.id}>
                     <div
                       className="flex items-center transition-all duration-150 p-3 text-lg font-semibold h-10 mx-3 mt-3 rounded-lg"
                     >
                       <NotebookPen className="w-4 h-4 mr-2 text-gray-600" />
                       <span className="text-gray-700">{item.title}</span>
-                      {searchQuery && item.id === 'meetings' && isSearching && (
-                        <span className="ml-2 text-xs text-blue-500 animate-pulse">Searching...</span>
-                      )}
                     </div>
                   </div>
                 ))}
@@ -820,7 +675,7 @@ const Sidebar: React.FC = () => {
             {/* Scrollable meeting items */}
             {!isCollapsed && (
               <div className="flex-1 overflow-y-auto custom-scrollbar min-h-0">
-                {filteredSidebarItems
+                {sidebarItems
                   .filter(item => item.type === 'folder' && expandedFolders.has(item.id) && item.children)
                   .map(item => (
                     <div key={`${item.id}-children`} className="mx-3">
@@ -832,57 +687,56 @@ const Sidebar: React.FC = () => {
           </div>
         </div>
 
-        {/* Footer */}
-        {!isCollapsed && (
-
-          <div className="flex-shrink-0 p-2 border-t border-gray-100">
-            <button
-              onClick={handleRecordingToggle}
-              disabled={isRecording}
-              className={`w-full flex items-center justify-center gap-2 px-3 py-2.5 text-sm font-medium rounded-xl transition-colors ${isRecording ? 'bg-gray-100 text-gray-500 cursor-default' : 'bg-gray-900 text-white hover:bg-gray-700 shadow-sm'}`}
-            >
-              {isRecording ? (
-                <>
-                  <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" aria-hidden />
-                  <span>Transcribing</span>
-                </>
-              ) : (
-                <>
-                  <Mic className="w-4 h-4" />
-                  <span>Start transcribing</span>
-                </>
-              )}
-            </button>
-
-            <div className="mt-1.5 flex items-center justify-center gap-1">
-              {betaFeatures.importAndRetranscribe && (
-                <button
-                  onClick={() => openImportDialog()}
-                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-gray-600 hover:bg-gray-100"
-                  title="Import audio"
-                  aria-label="Import audio"
-                >
-                  <Upload className="w-4 h-4" />
-                  Import
-                </button>
-              )}
+        <footer className="shrink-0 border-t border-gray-100 p-2">
+          {!isCollapsed && (
+            <>
               <button
-                onClick={() => router.push('/settings')}
-                className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-gray-600 hover:bg-gray-100"
-                title="Settings"
-                aria-label="Settings"
+                onClick={handleRecordingToggle}
+                disabled={isRecording}
+                className={`w-full flex items-center justify-center gap-2 px-3 py-2.5 text-sm font-medium rounded-xl transition-colors ${isRecording ? 'bg-gray-100 text-gray-500 cursor-default' : 'bg-gray-900 text-white hover:bg-gray-700 shadow-sm'}`}
               >
-                <Settings className="w-4 h-4" />
-                Settings
+                {isRecording ? (
+                  <>
+                    <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" aria-hidden />
+                    <span>Transcribing</span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-4 h-4" />
+                    <span>Start transcribing</span>
+                  </>
+                )}
               </button>
-            </div>
-            {appVersion && (
-              <div className="w-full flex items-center justify-center px-3 py-1 text-xs text-gray-400">
-                v{appVersion}
+
+              <div className="mt-1.5 flex items-center justify-center gap-1">
+                {betaFeatures.importAndRetranscribe && (
+                  <button
+                    onClick={() => openImportDialog()}
+                    className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-gray-600 hover:bg-gray-100"
+                    title="Import audio"
+                    aria-label="Import audio"
+                  >
+                    <Upload className="w-4 h-4" />
+                    Import
+                  </button>
+                )}
+                <button
+                  onClick={() => router.push('/settings')}
+                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-gray-600 hover:bg-gray-100"
+                  title="Settings"
+                  aria-label="Settings"
+                >
+                  <Settings className="w-4 h-4" />
+                  Settings
+                </button>
               </div>
-            )}
+            </>
+          )}
+          <div className={`flex items-center ${isCollapsed ? 'justify-center p-1' : 'justify-between px-2 pb-0.5 pt-1.5'}`}>
+            <Image src="/icon_32x32@2x.png" alt="Graphite" width={20} height={20} className="rounded-md" />
+            {!isCollapsed && appVersion && <span className="text-xs text-gray-400">v{appVersion}</span>}
           </div>
-        )}
+        </footer>
       </div>
 
       {/* Confirmation Modal for Delete */}

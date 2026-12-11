@@ -73,16 +73,23 @@ impl SummaryProcessesRepository {
         Ok(true)
     }
 
-    pub async fn get_summary_data_for_meeting(
+    /// Recording save retries must leave any existing summary or attempt intact.
+    pub async fn create_process_if_unstarted(
         pool: &SqlitePool,
         meeting_id: &str,
-    ) -> Result<Option<SummaryProcess>, sqlx::Error> {
-        sqlx::query_as::<_, SummaryProcess>(
-            "SELECT p.* FROM summary_processes p JOIN transcript_chunks t ON p.meeting_id = t.meeting_id WHERE p.meeting_id = ?",
+        started_at: DateTime<Utc>,
+    ) -> Result<bool, sqlx::Error> {
+        let insert = sqlx::query(
+            "INSERT INTO summary_processes (meeting_id, status, created_at, updated_at, start_time)
+             VALUES (?, 'PENDING', ?, ?, ?) ON CONFLICT(meeting_id) DO NOTHING",
         )
         .bind(meeting_id)
-        .fetch_optional(pool)
-        .await
+        .bind(started_at)
+        .bind(started_at)
+        .bind(started_at)
+        .execute(pool)
+        .await?;
+        Ok(insert.rows_affected() > 0)
     }
 
     pub async fn create_or_reset_process(
@@ -265,6 +272,26 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recording_summary_queue_preserves_pending_and_completed_attempts() {
+        let pool = test_pool().await;
+        let first = Utc::now();
+        let later = first + chrono::Duration::seconds(1);
+        assert!(SummaryProcessesRepository::create_process_if_unstarted(&pool, "saved", first)
+            .await.unwrap());
+        assert!(!SummaryProcessesRepository::create_process_if_unstarted(&pool, "saved", later)
+            .await.unwrap());
+        assert!(SummaryProcessesRepository::update_process_completed(
+            &pool, "saved", first, json!({"markdown": "saved output"}), 1, 1.0,
+        ).await.unwrap());
+        assert!(!SummaryProcessesRepository::create_process_if_unstarted(&pool, "saved", later)
+            .await.unwrap());
+        let row: (String, String) = sqlx::query_as(
+            "SELECT status, result FROM summary_processes WHERE meeting_id = 'saved'",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(row, ("completed".to_string(), r#"{"markdown":"saved output"}"#.to_string()));
     }
 
     #[tokio::test]

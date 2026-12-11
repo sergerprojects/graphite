@@ -6,9 +6,7 @@ import PageContent from "./page-content";
 import { useRouter, useSearchParams } from "next/navigation";
 import Analytics from "@/lib/analytics";
 import { invoke } from "@tauri-apps/api/core";
-import { applyPendingFolder } from "@/lib/folders";
 import { LoaderIcon } from "lucide-react";
-import { useConfig } from "@/contexts/ConfigContext";
 import { usePaginatedTranscripts } from "@/hooks/usePaginatedTranscripts";
 import { parseSummaryContent } from "@/lib/summary-content";
 
@@ -24,20 +22,13 @@ interface MeetingDetailsResponse {
 function MeetingDetailsContent() {
   const searchParams = useSearchParams();
   const meetingId = searchParams.get('id');
-  const source = searchParams.get('source'); // Check if navigated from recording
   const { setCurrentMeeting, refetchMeetings } = useSidebar();
-  const config = useConfig();
-  const isAutoSummary = config.isAutoSummary;
-  const modelConfig = config.modelConfig;
-  const isModelConfigLoading = config.isModelConfigLoading;
   const router = useRouter();
   const [meetingDetails, setMeetingDetails] = useState<MeetingDetailsResponse | null>(null);
   const [summaryResponse, setSummaryResponse] = useState<SummaryProcessResponse | null>(null);
   const [meetingSummary, setMeetingSummary] = useState<MeetingSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [shouldAutoGenerate, setShouldAutoGenerate] = useState<boolean>(false);
-  const [hasCheckedAutoGen, setHasCheckedAutoGen] = useState<boolean>(false);
 
   // Use pagination hook for efficient transcript loading
   const {
@@ -105,9 +96,6 @@ function MeetingDetailsContent() {
     setSummaryResponse(null);
     setError(null);
     setIsLoading(true);
-    // Reset auto-generation state to allow new meeting to be checked
-    setHasCheckedAutoGen(false);
-    setShouldAutoGenerate(false);
   }, [meetingId]);
 
   useEffect(() => {
@@ -158,37 +146,6 @@ function MeetingDetailsContent() {
     return () => { cancelled = true; };
   }, [meetingId]);
 
-  useEffect(() => {
-    if (hasCheckedAutoGen || isLoading || !meetingDetails || meetingDetails.id !== meetingId
-      || summaryResponse?.status !== 'idle' || meetingSummary !== null || !meetingDetails.transcripts.length) return;
-
-    if (source !== 'recording') {
-      setHasCheckedAutoGen(true);
-      return;
-    }
-
-    if (meetingId) void applyPendingFolder(meetingId);
-    if (!isAutoSummary) {
-      setHasCheckedAutoGen(true);
-      return;
-    }
-    if (isModelConfigLoading || !modelConfig) return;
-
-    let active = true;
-    const check = async () => {
-      const ready = modelConfig.provider !== 'builtin-ai'
-        || await invoke<boolean>('builtin_ai_is_model_ready', { modelName: modelConfig.model, refresh: true })
-          .catch(() => false);
-      if (active) {
-        setShouldAutoGenerate(ready);
-        setHasCheckedAutoGen(true);
-      }
-    };
-    void check();
-    return () => { active = false; };
-  }, [hasCheckedAutoGen, isLoading, meetingDetails, meetingId, summaryResponse, meetingSummary,
-    source, isAutoSummary, isModelConfigLoading, modelConfig]);
-
   if (error) {
     return (
       <div className="flex items-center justify-center h-screen">
@@ -217,8 +174,6 @@ function MeetingDetailsContent() {
     initialSummary={summaryResponse}
     meeting={meetingDetails}
     summaryData={meetingSummary}
-    shouldAutoGenerate={shouldAutoGenerate}
-    onAutoGenerateComplete={() => setShouldAutoGenerate(false)}
     onMeetingUpdated={async () => {
       // Refetch meeting details to get updated title from backend
       await fetchMeetingDetails();

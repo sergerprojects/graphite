@@ -14,6 +14,8 @@ Graphite runs on your computer. This describes what it does with your data.
 - **Summaries and chat.** For Claude or ChatGPT, Graphite sends the meeting transcript and relevant text to the provider you choose, under your own account. Depending on the request, this can include notes, the meeting title, attendee names, your question, and earlier messages in the chat. These requests do not send audio or screen snapshots. On-device AI uses a downloaded model for reports, meeting chat, and Slack drafts on your computer. For these AI features, Graphite runs the provider selected in AI Setup, and requests stop if that provider is unavailable.
 - **Calendar.** Graphite can read a calendar you select from Apple Calendar on macOS, an iCal link, Google credentials, or an optional ChatGPT or Claude connection. Apple Calendar access uses your Mac’s account and permission settings. Graphite never changes events. Claude Calendar uses your Claude account’s model allowance.
 
+- **Optional local MCP connector on Mac.** When you explicitly enable it for a client, it can read saved meeting titles, transcripts, and summaries. The connector does not use a hosted server. If the assistant uses an online model, any content it fetches enters that assistant’s conversation. Revoking access stops future reads.
+
 ## Permissions
 Microphone and audio capture (to hear the call). Optionally Accessibility (to read participant names and who is speaking) and Screen Recording (snapshots of shared screens). Graphite does not use Accessibility or Screen Recording to record your screen or send what it sees anywhere.
 

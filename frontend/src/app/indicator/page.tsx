@@ -43,34 +43,45 @@ export default function IndicatorPage() {
   return (
     <div
       data-tauri-drag-region
-      className="flex h-screen w-screen select-none items-center gap-3 rounded-full border border-gray-200 bg-white/95 px-4 shadow-lg"
+      className="flex h-screen w-screen select-none items-center gap-0.5 rounded-full border border-gray-200 bg-white/95 px-1 shadow-lg min-[192px]:gap-2 min-[192px]:px-2"
     >
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img data-tauri-drag-region src="/icon_32x32@2x.png" alt="Graphite" className="h-5 w-5 flex-shrink-0 rounded-md" draggable={false} />
-      <span
-        data-tauri-drag-region
-        className={`h-2.5 w-2.5 flex-shrink-0 rounded-full ${state.paused ? 'bg-amber-500' : 'animate-pulse bg-red-500'}`}
-        aria-label={state.paused ? 'Paused' : 'Transcribing'}
-      />
-      <span data-tauri-drag-region className="font-mono text-sm tabular-nums text-gray-900">
-        {clock(state.secs)}
-      </span>
-      {state.paused && (
-        <span data-tauri-drag-region className="text-xs text-gray-500">
-          Paused
-        </span>
-      )}
-      <div className="ml-auto flex items-center gap-1.5">
+      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-1.5 pl-1">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img data-tauri-drag-region src="/icon_32x32@2x.png" alt="" className="hidden h-4 w-4 shrink-0 rounded-md min-[216px]:block" draggable={false} />
+        <span
+          data-tauri-drag-region
+          aria-hidden="true"
+          className={`hidden h-2 w-2 shrink-0 rounded-full min-[192px]:block ${state.paused ? 'bg-amber-500' : 'animate-pulse bg-red-500'}`}
+        />
+        <div data-tauri-drag-region className="flex min-w-0 flex-col">
+          <span
+            data-tauri-drag-region
+            role="timer"
+            aria-label="Elapsed recording time"
+            className="truncate font-mono text-[11px] leading-4 tabular-nums text-gray-900 min-[192px]:text-xs"
+          >
+            {clock(state.secs)}
+          </span>
+          {state.paused ? (
+            <span data-tauri-drag-region className="text-[10px] leading-3 text-gray-600">Paused</span>
+          ) : (
+            <span className="sr-only">Transcribing</span>
+          )}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1">
         <button
+          type="button"
           onClick={() => invoke('indicator_open')}
-          className="rounded-full px-2.5 py-1 text-xs text-gray-700 hover:bg-gray-100"
+          className="grid h-8 w-10 place-items-center rounded-full text-xs text-gray-700 hover:bg-gray-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500"
         >
           Open
         </button>
         <button
+          type="button"
           onClick={stop}
           disabled={stopping}
-          className="rounded-full bg-gray-900 px-2.5 py-1 text-xs text-white disabled:opacity-50"
+          className="grid h-8 w-[52px] place-items-center rounded-full bg-gray-900 text-xs text-white hover:bg-gray-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 disabled:opacity-50"
         >
           {stopping ? 'Stopping' : 'Stop'}
         </button>

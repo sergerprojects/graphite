@@ -44,6 +44,25 @@ impl Clock {
         self.start_ms.is_some()
     }
 
+    /// Wall time at the captured audio position. A resumed sample at the
+    /// pause boundary belongs to the resumed side of that boundary.
+    fn wall_ms_for_stream(&self, seconds: f64) -> Option<i64> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return None;
+        }
+        let mut wall = self.start_ms?.checked_add((seconds * 1000.0).round() as i64)?;
+        for (paused_at, resumed_at) in &self.pauses {
+            if wall < *paused_at {
+                break;
+            }
+            match resumed_at {
+                Some(resumed_at) => wall = wall.checked_add((resumed_at - paused_at).max(0))?,
+                None => return Some(*paused_at),
+            }
+        }
+        Some(wall)
+    }
+
     /// Seconds into the audio stream for a wall-clock instant, or `None` when
     /// no recording is running. Instants before the start clamp to 0.
     pub fn stream_secs(&self, wall_ms: i64) -> Option<f64> {
@@ -90,6 +109,10 @@ pub fn is_running() -> bool {
 pub fn stream_now() -> Option<f64> {
     CLOCK.lock().unwrap().stream_secs(now_ms())
 }
+pub fn wall_ms_for_stream(seconds: f64) -> Option<i64> {
+    CLOCK.lock().unwrap().wall_ms_for_stream(seconds)
+}
+
 pub fn stream_secs(wall_ms: i64) -> Option<f64> {
     CLOCK.lock().unwrap().stream_secs(wall_ms)
 }
@@ -97,6 +120,20 @@ pub fn stream_secs(wall_ms: i64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_wall_time_tracks_audio_through_pauses() {
+        let mut c = Clock::default();
+        c.start(10_000);
+        c.pause(12_000);
+        c.resume(22_000);
+        c.pause(25_000);
+        assert_eq!(c.wall_ms_for_stream(1.25), Some(11_250));
+        assert_eq!(c.wall_ms_for_stream(2.0), Some(22_000));
+        assert_eq!(c.wall_ms_for_stream(3.5), Some(23_500));
+        assert_eq!(c.wall_ms_for_stream(5.0), Some(25_000));
+        assert_eq!(c.wall_ms_for_stream(f64::NAN), None);
+    }
 
     #[test]
     fn not_started_is_none() {
