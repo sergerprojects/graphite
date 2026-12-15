@@ -21,10 +21,18 @@ export interface CalendarEvent {
   video_url: string | null;
 }
 
+export interface CalendarVerification {
+  state: 'verified' | 'empty' | 'filtered' | 'refresh_failed' | 'superseded';
+  fetched_count?: number | null;
+  visible_count?: number | null;
+  checked_at?: string | null;
+}
+
 export interface CalendarStatus {
   enabled: boolean;
   reason: string | null;
   source?: 'ical' | 'google' | 'claude' | 'chatgpt' | 'apple' | null;
+  verification?: CalendarVerification | null;
 }
 
 export const CALENDAR_MEETING_STARTING_EVENT = 'calendar-meeting-starting';
@@ -233,6 +241,7 @@ export interface CalendarCheck {
   server: string | null;
   events: number | null;
   api_key_source: string | null;
+  verification?: CalendarVerification | null;
 }
 
 /** Look at Claude Code and say what is missing for the calendar. Changes nothing. */
@@ -256,24 +265,100 @@ export async function listAppleCalendars(): Promise<AppleCalendarChoice[]> {
   return invoke('calendar_list_apple');
 }
 
-export async function connectAppleCalendar(id: string): Promise<CalendarStatus> {
-  return invoke('calendar_connect_apple', { id });
+export async function connectAppleCalendar(id?: string): Promise<CalendarStatus> {
+  return invoke('calendar_connect_apple', id ? { id } : {});
 }
 
 export async function connectChatGptCalendar(): Promise<CalendarStatus> {
   return invoke<CalendarStatus>('calendar_connect_chatgpt');
 }
 
-/** The check as plain text a person can paste to an AI assistant to get unstuck. */
-export function checkAsText(c: CalendarCheck): string {
-  const steps = c.steps.map((s, i) => `${i + 1}. ${s}`).join('\n');
+export const CALENDAR_SETUP_GUIDE = 'https://github.com/sergerprojects/graphite/blob/main/docs/AGENT-SETUP.md#5-connect-and-verify-the-calendar-optional';
+
+export const CALENDAR_SETUP_PROMPT = [
+  'Help me connect or troubleshoot my calendar in the Graphite desktop app. Follow the calendar steps in ' + CALENDAR_SETUP_GUIDE + '.',
+  'Use Graphite’s Settings › Calendar and its own connection check. Ask me to confirm my work account and intended calendar. I handle sign-in, approval, and any permission prompts.',
+  'Only report verification after Graphite shows “Verified in Coming up” and I confirm privately that an expected meeting appears on Home. If the setup is blocked, tell me Graphite’s status, counts, and next action.',
+  'Ask me to paste the result from “Copy calendar check for my assistant” if you cannot read the Graphite screen. Keep meeting details, account credentials, and calendar links out of this conversation.',
+].join('\n\n');
+
+export type CalendarCheckSource = 'claude' | 'chatgpt' | 'apple';
+
+export const CALENDAR_CHECK_SOURCE_LABELS: Record<CalendarCheckSource, string> = {
+  claude: 'Claude',
+  chatgpt: 'ChatGPT',
+  apple: 'Calendar on this Mac',
+};
+
+export interface CalendarCheckReport {
+  source: CalendarCheckSource;
+  verification?: CalendarVerification | null;
+  diagnosis?: CalendarCheck['state'];
+}
+
+function accountCheck(source: CalendarCheckSource): string {
+  if (source === 'apple') return 'Confirm that the intended calendar is synced to this Mac and selected in Graphite.';
+  if (source === 'claude') return 'Confirm the work Google account and whether the expected event is on its primary calendar.';
+  return 'Confirm that Google Calendar is connected to the intended work account in ChatGPT.';
+}
+
+export function describeCalendarCheck({ source, verification, diagnosis }: CalendarCheckReport) {
+  switch (verification?.state) {
+    case 'verified': {
+      const count = verification.visible_count ?? 0;
+      if (count > 0) {
+        return {
+          title: 'Verified in Coming up',
+          detail: `Graphite refreshed Coming up with ${count} calendar ${count === 1 ? 'event' : 'events'}. Open Home and confirm an event you expect.`,
+          verified: true,
+        };
+      }
+      break;
+    }
+    case 'empty':
+      return { title: 'No events returned', detail: 'The calendar responded but returned no events for Coming up. ' + accountCheck(source), verified: false };
+    case 'filtered':
+      return { title: 'No events in Coming up', detail: 'The calendar returned events, but none made it into this week’s list. ' + accountCheck(source), verified: false };
+    case 'refresh_failed':
+      return {
+        title: 'Couldn’t refresh Coming up',
+        detail: source === 'apple'
+          ? 'Check that Graphite has access to the synced calendar, then try again.'
+          : 'Check the calendar permission for your work account in ' + CALENDAR_CHECK_SOURCE_LABELS[source] + ', then try again.',
+        verified: false,
+      };
+    case 'superseded':
+      return { title: 'Calendar selection changed', detail: 'Check the calendar that is currently selected in Graphite.', verified: false };
+  }
+
+  switch (diagnosis) {
+    case 'no_claude':
+      return { title: 'Claude Code unavailable', detail: 'Open Graphite’s Claude setup and connect Claude Code to your work Claude account.', verified: false };
+    case 'no_calendar_connector':
+      return { title: 'Google Calendar connector missing', detail: 'Connect Google Calendar in Claude using your work account, then try again.', verified: false };
+    case 'needs_auth':
+      return { title: 'Google Calendar approval needed', detail: 'Open Claude’s connections, finish the work Google Calendar sign-in, then try again.', verified: false };
+    case 'claude_error':
+      return { title: 'Couldn’t check Claude', detail: 'Check your Claude Code connection in Graphite and try again.', verified: false };
+    case 'fetch_failed':
+      return { title: 'Couldn’t read the calendar', detail: 'Check the work Google Calendar connection in Claude, then try again.', verified: false };
+    default:
+      return { title: 'Coming up still needs verification', detail: 'Check the selected calendar again from Graphite.', verified: false };
+  }
+}
+
+/** Safe to paste into chat. Use only Graphite status and counts, never connector response text. */
+export function calendarCheckAsText(report: CalendarCheckReport): string {
+  const result = describeCalendarCheck(report);
+  const counts = report.verification;
   return [
-    `Graphite calendar setup: ${c.state}`,
-    c.message,
-    steps && `What to do:\n${steps}`,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+    `Graphite calendar check • ${CALENDAR_CHECK_SOURCE_LABELS[report.source]}`,
+    result.title,
+    typeof counts?.fetched_count === 'number' ? `Events returned: ${counts.fetched_count}` : '',
+    typeof counts?.visible_count === 'number' ? `Fresh events in Coming up: ${counts.visible_count}` : '',
+    counts?.checked_at ? `Checked at: ${counts.checked_at}` : '',
+    result.detail,
+  ].filter(Boolean).join('\n');
 }
 
 /** "This is the meeting": attach the recording already in progress to this calendar event. */

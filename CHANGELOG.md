@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.54
+- Calendar checks verify fresh events in Coming up. Empty calendars, events Graphite cannot display, refresh failures, and checks for a replaced calendar each have a distinct status.
+- When a replacement calendar fails to refresh, Graphite keeps the previous calendar.
+- Calendar settings includes a copyable setup prompt and a shareable diagnostic summary without meeting details. The installation page and setup guide explain how to verify the selected calendar.
+
 ## 0.9.53
 - On Mac, use Graphite → Check for Updates… to check for a new release. Update checks are also available in the tray and Settings.
 - An Update badge stays visible in the expanded or collapsed sidebar when a new version is available.

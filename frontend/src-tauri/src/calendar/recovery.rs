@@ -143,15 +143,17 @@ fn merge(events: &mut Vec<CalendarEvent>, recovered: &[CalendarEvent], week: Wee
 /// Overlay explicitly recovered events in the user-facing lists. The recording
 /// matcher and auto-record loop keep using the normal connector snapshot.
 pub(super) async fn presented_events() -> Vec<CalendarEvent> {
+    let selected = STATE.client.read().await;
+    presented_events_for(selected.as_deref()).await
+}
+
+pub(super) async fn presented_events_for(source: Option<&Source>) -> Vec<CalendarEvent> {
     let mut events = STATE.upcoming.read().await.clone();
-    let Some(client) = super::client().await else {
+    let Some(source @ (Source::Claude(_) | Source::ChatGpt(_))) = source else {
         return events;
     };
-    if !matches!(client.as_ref(), Source::Claude(_) | Source::ChatGpt(_)) {
-        return events;
-    }
     let _lock = STATE.recovered.lock().await;
-    let Ok(path) = file_path(&client) else {
+    let Ok(path) = file_path(source) else {
         return events;
     };
     let Ok(mut recovered) = load(&path) else {

@@ -25,12 +25,19 @@ struct Cache {
 }
 
 pub struct ClaudeCalendar {
+    tool: Option<String>,
     cache: Mutex<Option<Cache>>,
 }
 
 impl ClaudeCalendar {
     pub fn new() -> Self {
-        Self { cache: Mutex::new(None) }
+        Self { tool: None, cache: Mutex::new(None) }
+    }
+
+    /// Use the tool identified by the setup probe for the first fresh read and
+    /// all subsequent reads on this selected source.
+    pub(super) fn for_tool(tool: String) -> Self {
+        Self { tool: Some(tool), cache: Mutex::new(None) }
     }
 
     /// Forget the cached list so the next call asks Google again.
@@ -48,7 +55,13 @@ impl ClaudeCalendar {
         }
         // Fetch a generous window so the poller's next minutes are all cache hits.
         let (from, to) = (min.min(Utc::now() - ChronoDuration::hours(1)), max.max(Utc::now() + ChronoDuration::hours(48)));
-        let events = fetch(from, to).await?;
+        let events = match &self.tool {
+            Some(tool) => {
+                let kind = kind_for(tool).ok_or_else(|| anyhow!("Calendar connector tool is unavailable."))?;
+                fetch_with(tool, kind, from, to).await?
+            }
+            None => fetch(from, to).await?,
+        };
         let out = overlapping(&events, min, max);
         *guard = Some(Cache { fetched: Instant::now(), from, to, events });
         Ok(out)

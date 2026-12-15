@@ -28,9 +28,14 @@ pub fn start(app: AppHandle<Wry>) {
     tauri::async_runtime::spawn(async move {
         // No early return when nothing is configured: the user can paste an
         // iCal link later and the loop picks the new source up.
-        super::claude_cal::set_preferred(super::load_claude_tool(&app));
-        init_client(&app, load_ical_url(&app), super::load_preference(&app)).await;
-        load_cache().await;
+        {
+            let _selection = super::STATE.selection.lock().await;
+            if client().await.is_none() {
+                super::claude_cal::set_preferred(super::load_claude_tool(&app));
+                init_client(&app, load_ical_url(&app), super::load_preference(&app)).await;
+                load_cache().await;
+            }
+        }
         let cancel = CANCEL.clone();
         let mut prompted: HashSet<String> = HashSet::new();
         let mut last_error: Option<String> = None;

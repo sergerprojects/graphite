@@ -153,12 +153,12 @@ export function HomeView() {
 
         {week && !week.enabled && (
           <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-            Your calendar isn't connected. Open Settings → Recording → Google Calendar.
+            Your calendar isn't connected. Open Settings → Calendar to connect and check it.
           </div>
         )}
         {week?.enabled && week.error && (
           <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-            Couldn't refresh your calendar: {week.error}. Showing the last list we have.
+            Couldn't refresh your calendar: {week.error}.{updated && ' Showing the last list we have.'}
           </div>
         )}
 

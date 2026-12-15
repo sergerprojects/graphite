@@ -173,10 +173,65 @@ describe('optional meeting chat onboarding', () => {
 });
 
 describe('calendar onboarding', () => {
+  test('connected Claude reports an empty or failed Coming up refresh and verifies only fresh visible events', async () => {
+    let verification = { state: 'empty', fetched_count: 0, visible_count: 0 };
+    const active = { enabled: true, source: 'claude', reason: null };
+    const calls = useCalendarFixture(command => {
+      if (command === 'calendar_status') return active;
+      if (command === 'calendar_connect') return {
+        // Lisa’s account is already connected. The actual Home refresh decides the outcome.
+        ok: verification.state !== 'refresh_failed',
+        state: 'ready',
+        message: 'Calendar connected',
+        steps: [],
+        verification,
+      };
+      throw new Error(`Unexpected command: ${command}`);
+    });
+
+    await act(async () => { renderer = create(<OnboardingFlow onComplete={finishLayout} />); });
+    await click('Continue to Calendar');
+    expect(visible()).toContain('Using Google Calendar through Claude');
+    expect(visible()).not.toContain('Verified in Coming up');
+
+    await click('Check Claude');
+    expect(visible()).toContain('No events returned');
+    expect(visible()).toContain('whether the expected event is on its primary calendar');
+    expect(visible()).not.toContain('Verified in Coming up');
+    expect(button('Finish without calendar verification').props.disabled).toBe(false);
+    expect(button('Copy calendar check for my assistant').props.disabled).toBeFalsy();
+
+    verification = { state: 'refresh_failed', fetched_count: 0, visible_count: 0 };
+    await click('Check Claude');
+    expect(visible()).toContain('Couldn’t refresh Coming up');
+    expect(visible()).not.toContain('Verified in Coming up');
+    expect(visible()).toContain('Using Google Calendar through Claude');
+
+    verification = { state: 'filtered', fetched_count: 2, visible_count: 0 };
+    await click('Check Claude');
+    expect(visible()).toContain('No events in Coming up');
+    expect(visible()).not.toContain('Verified in Coming up');
+
+    verification = { state: 'verified', fetched_count: 3, visible_count: 2 };
+    await click('Check Claude');
+    expect(visible()).toContain('Verified in Coming up');
+    expect(visible()).toContain('with 2 calendar events');
+    expect(button('Finish setup').props.disabled).toBe(false);
+    expect(calls.mock.calls.filter(([command]) => command === 'calendar_connect')).toHaveLength(4);
+
+    active.source = 'chatgpt';
+    await click('Check Claude');
+    expect(visible()).toContain('Calendar selection changed');
+    expect(visible()).not.toContain('Verified in Coming up');
+  });
+
   test('Windows can choose either Google connector and a failed switch keeps the existing connection', async () => {
     const existing = { enabled: true, source: 'chatgpt', reason: null };
     const calls = useCalendarFixture(command => {
-      if (command === 'calendar_status' || command === 'calendar_connect_chatgpt') return existing;
+      if (command === 'calendar_status') return existing;
+      if (command === 'calendar_connect_chatgpt') return {
+        ...existing, verification: { state: 'verified', fetched_count: 1, visible_count: 1 },
+      };
       if (command === 'calendar_connect') return { ok: false, message: 'Connect Google Calendar to Claude', steps: [] };
       throw new Error(`Unexpected command: ${command}`);
     });
@@ -229,8 +284,14 @@ describe('calendar onboarding', () => {
     expect(calls).toHaveBeenLastCalledWith('calendar_connect_apple', { id: 'work' }, undefined);
     expect(button('Skip for now').props.disabled).toBe(true);
 
-    await act(async () => finishConnection({ enabled: true, source: 'apple', reason: null }));
+    await act(async () => finishConnection({
+      enabled: true, source: 'apple', reason: null,
+      verification: { state: 'verified', fetched_count: 1, visible_count: 1 },
+    }));
     expect(visible()).toContain('Using Apple Calendar');
+    expect(visible()).toContain('Verified in Coming up');
+    await click('Check this calendar');
+    expect(calls).toHaveBeenLastCalledWith('calendar_connect_apple', {}, undefined);
     await click('Finish setup');
     expect(complete).toHaveBeenCalledTimes(1);
     expect(savedConfig).toEqual(localModel);

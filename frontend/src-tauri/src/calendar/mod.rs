@@ -29,7 +29,7 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use tokio::sync::{Mutex, RwLock};
 use tauri::Manager;
 
@@ -140,6 +140,62 @@ pub struct CalendarStatus {
     /// Calendar connection currently selected, when enabled.
     #[serde(default)]
     pub source: Option<String>,
+    /// Set only by a user-initiated connection check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<CalendarVerification>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationState {
+    Verified,
+    Empty,
+    Filtered,
+    RefreshFailed,
+    Superseded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarVerification {
+    pub state: VerificationState,
+    pub fetched_count: Option<usize>,
+    pub visible_count: Option<usize>,
+    pub checked_at: String,
+}
+
+impl CalendarVerification {
+    fn failed(state: VerificationState) -> Self {
+        Self {
+            state,
+            fetched_count: None,
+            visible_count: None,
+            checked_at: Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+struct FetchedWeek {
+    fetched_count: usize,
+    events: Vec<CalendarEvent>,
+}
+
+impl FetchedWeek {
+    fn verification(&self, checked_at: String) -> CalendarVerification {
+        let visible_count = self.events.len();
+        let state = if visible_count > 0 {
+            VerificationState::Verified
+        } else if self.fetched_count == 0 {
+            VerificationState::Empty
+        } else {
+            VerificationState::Filtered
+        };
+        CalendarVerification {
+            state,
+            fetched_count: Some(self.fetched_count),
+            visible_count: Some(visible_count),
+            checked_at,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -148,6 +204,8 @@ pub struct CalendarStatus {
 
 pub(crate) struct CalendarState {
     client: RwLock<Option<Arc<Source>>>,
+    selection: Mutex<()>,
+    selection_version: AtomicU64,
     status: RwLock<CalendarStatus>,
     /// All timed events from now-15min through end of tomorrow (local).
     pub(crate) upcoming: RwLock<Vec<CalendarEvent>>,
@@ -164,10 +222,13 @@ pub(crate) struct CalendarState {
 
 pub(crate) static STATE: Lazy<CalendarState> = Lazy::new(|| CalendarState {
     client: RwLock::new(None),
+    selection: Mutex::new(()),
+    selection_version: AtomicU64::new(0),
     status: RwLock::new(CalendarStatus {
         enabled: false,
         reason: Some("Calendar not initialized".to_string()),
         source: None,
+        verification: None,
     }),
     upcoming: RwLock::new(Vec::new()),
     recovered: Mutex::new(()),
@@ -208,6 +269,7 @@ pub(crate) async fn init_client<R: tauri::Runtime>(
             enabled: true,
             reason: None,
             source: Some("ical".to_string()),
+            verification: None,
         };
         log::info!("Calendar: using private iCal link");
         return true;
@@ -219,6 +281,7 @@ pub(crate) async fn init_client<R: tauri::Runtime>(
                 enabled: false,
                 reason: Some("Graphite could not open its ChatGPT settings.".into()),
                 source: None,
+                verification: None,
             };
             return false;
         };
@@ -237,6 +300,7 @@ pub(crate) async fn init_client<R: tauri::Runtime>(
             enabled: true,
             reason: None,
             source: Some("claude".to_string()),
+            verification: None,
         };
         log::info!("Calendar: using the Claude Google connector");
         return true;
@@ -249,6 +313,7 @@ pub(crate) async fn init_client<R: tauri::Runtime>(
                 enabled: true,
                 reason: None,
                 source: Some("google".to_string()),
+                verification: None,
             };
             log::info!("Calendar: Google credentials loaded, calendar integration enabled");
             true
@@ -260,6 +325,7 @@ pub(crate) async fn init_client<R: tauri::Runtime>(
                 enabled: false,
                 reason: Some(e.to_string()),
                 source: None,
+                verification: None,
             };
             false
         }
@@ -345,32 +411,59 @@ fn save_cache(source: &Source, events: &[CalendarEvent], at: &str) {
     }
 }
 
+/// Fetch the same timed rows used by Coming up. An explicit setup check uses a
+/// fresh source instance, so its counts cannot come from an old cache or Add invite.
+async fn fetch_week(source: &Source) -> anyhow::Result<FetchedWeek> {
+    let now = chrono::Local::now();
+    let from = start_of_today(&now);
+    let to = end_of_day_plus(&now, WEEK_EXTRA_DAYS);
+    let raw = source.list_events(from, to).await?;
+    Ok(project_week(raw, from, to))
+}
+
+fn project_week(raw: Vec<Value>, from: DateTime<Utc>, to: DateTime<Utc>) -> FetchedWeek {
+    let fetched_count = raw.len();
+    let events = raw.iter().filter_map(parse_event)
+        .filter(|event| event.bounds().is_some_and(|(start, end)| start < end && start < to && end > from))
+        .collect();
+    FetchedWeek { fetched_count, events }
+}
+
+// Call while holding the selected-source lock so an older refresh cannot
+// publish its rows against a replacement connection.
+async fn publish_week<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    source: &Source,
+    events: &[CalendarEvent],
+    at: &str,
+) {
+    *STATE.upcoming.write().await = events.to_vec();
+    *STATE.updated_at.write().await = Some(at.to_string());
+    STATE.status.write().await.reason = None;
+    crate::tray::set_calendar_events(app, true, events);
+    save_cache(source, events, at);
+}
+
 /// Fetch today + the next 7 days from the source and publish them (cache, tray, state).
 pub(crate) async fn refresh_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> anyhow::Result<Vec<CalendarEvent>> {
-    let now_local = chrono::Local::now();
     let source = client().await.ok_or_else(|| anyhow::anyhow!("calendar disabled"))?;
-    let result = fetch_from_source(&source, start_of_today(&now_local), end_of_day_plus(&now_local, WEEK_EXTRA_DAYS)).await;
-    if let Ok(events) = &result {
-        resolve_attendee_names(events).await;
+    let result = fetch_week(&source).await;
+    if let Ok(week) = &result {
+        resolve_attendee_names(&week.events).await;
     }
     let selected = STATE.client.read().await;
     if !selected.as_ref().is_some_and(|current| Arc::ptr_eq(current, &source)) {
-        return Ok(Vec::new());
+        anyhow::bail!("Calendar source changed during refresh.");
     }
-    let events = match result {
-        Ok(events) => events,
+    let week = match result {
+        Ok(week) => week,
         Err(error) => {
             STATE.status.write().await.reason = Some(error.to_string());
             return Err(error);
         }
     };
-    let at = Utc::now().to_rfc3339();
-    *STATE.upcoming.write().await = events.clone();
-    *STATE.updated_at.write().await = Some(at.clone());
-    STATE.status.write().await.reason = None;
-    crate::tray::set_calendar_events(app, true, &events);
-    save_cache(&source, &events, &at);
-    Ok(events)
+    publish_week(app, &source, &week.events, &Utc::now().to_rfc3339()).await;
+    Ok(week.events)
 }
 
 #[derive(Debug, Serialize)]
@@ -386,7 +479,8 @@ pub struct WeekView {
 /// Everything from the start of today through the next 7 days (past events included), oldest first.
 #[tauri::command]
 pub async fn calendar_week() -> WeekView {
-    let mut events = recovery::presented_events().await;
+    let selected = STATE.client.read().await;
+    let mut events = recovery::presented_events_for(selected.as_deref()).await;
     events.sort_by(|a, b| a.start.cmp(&b.start));
     let status = STATE.status.read().await.clone();
     WeekView {
@@ -394,7 +488,7 @@ pub async fn calendar_week() -> WeekView {
         updated_at: STATE.updated_at.read().await.clone(),
         error: status.reason.clone(),
         enabled: status.enabled,
-        can_add_by_link: matches!(client().await.as_deref(), Some(Source::Claude(_) | Source::ChatGpt(_))),
+        can_add_by_link: matches!(selected.as_deref(), Some(Source::Claude(_) | Source::ChatGpt(_))),
     }
 }
 
@@ -932,6 +1026,95 @@ pub async fn attach_to_saved_meeting(
 
 const SOURCE_KEY: &str = "calendar_source";
 
+async fn begin_selection() -> u64 {
+    let _selection = STATE.selection.lock().await;
+    STATE.selection_version.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn selection_is_current(version: u64) -> bool {
+    STATE.selection_version.load(Ordering::SeqCst) == version
+}
+
+fn ready_week(
+    fetched: anyhow::Result<FetchedWeek>,
+    still_current: bool,
+) -> Result<FetchedWeek, CalendarVerification> {
+    if !still_current {
+        return Err(CalendarVerification::failed(VerificationState::Superseded));
+    }
+    fetched.map_err(|_| CalendarVerification::failed(VerificationState::RefreshFailed))
+}
+
+async fn check_and_select(
+    app: &tauri::AppHandle<tauri::Wry>,
+    version: u64,
+    source: Source,
+    setting: Option<(&str, Value)>,
+) -> Result<CalendarVerification, String> {
+    use tauri_plugin_store::StoreExt;
+    let fetched = fetch_week(&source).await;
+    let _selection = STATE.selection.lock().await;
+    let week = match ready_week(fetched, selection_is_current(version)) {
+        Ok(week) => week,
+        Err(verification) => return Ok(verification),
+    };
+    let mut selected = STATE.client.write().await;
+    let store = app.store(ical::STORE_FILE).map_err(|_| "Could not open calendar settings.")?;
+    let mut settings = vec![(SOURCE_KEY, serde_json::json!(source.name()))];
+    let claude_tool = setting.as_ref()
+        .filter(|(key, _)| *key == TOOL_KEY)
+        .and_then(|(_, value)| value.as_str())
+        .map(String::from);
+    settings.extend(setting);
+    let previous = settings.iter().map(|(key, _)| (*key, store.get(*key))).collect::<Vec<_>>();
+    for (key, value) in settings {
+        store.set(key, value);
+    }
+    if store.save().is_err() {
+        for (key, value) in previous {
+            if let Some(value) = value {
+                store.set(key, value);
+            } else {
+                store.delete(key);
+            }
+        }
+        return Err("Could not save calendar settings.".into());
+    }
+    if let Some(tool) = claude_tool {
+        claude_cal::set_preferred(Some(tool));
+    }
+    let at = Utc::now().to_rfc3339();
+    *STATE.status.write().await = CalendarStatus {
+        enabled: true,
+        reason: None,
+        source: Some(source.name().to_string()),
+        verification: None,
+    };
+    publish_week(app, &source, &week.events, &at).await;
+    *selected = Some(Arc::new(source));
+    Ok(week.verification(at))
+}
+
+async fn status_after_check(version: u64, verification: CalendarVerification) -> CalendarStatus {
+    let mut status = calendar_status().await;
+    let verification = verification_for_selection(version, verification);
+    status.reason = match verification.state {
+        VerificationState::RefreshFailed => Some("Graphite could not refresh Coming up from this calendar.".into()),
+        VerificationState::Superseded => Some("Another calendar selection replaced this check.".into()),
+        _ => None,
+    };
+    status.verification = Some(verification);
+    status
+}
+
+fn verification_for_selection(version: u64, verification: CalendarVerification) -> CalendarVerification {
+    if selection_is_current(version) {
+        verification
+    } else {
+        CalendarVerification::failed(VerificationState::Superseded)
+    }
+}
+
 pub(crate) fn load_preference<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> CalendarPreference {
     use tauri_plugin_store::StoreExt;
     let stored = app.store(ical::STORE_FILE).ok().and_then(|st| st.get(SOURCE_KEY));
@@ -944,6 +1127,11 @@ pub async fn calendar_set_source(app: tauri::AppHandle<tauri::Wry>, source: Stri
     use tauri_plugin_store::StoreExt;
     if source != "claude" && source != "google" {
         return Err("unknown source".to_string());
+    }
+    let version = begin_selection().await;
+    let _selection = STATE.selection.lock().await;
+    if !selection_is_current(version) {
+        return Err("Another calendar selection replaced this check.".into());
     }
     let store = app.store(ical::STORE_FILE).map_err(|e| format!("Failed to access store: {}", e))?;
     let preference = CalendarPreference::from_store(Some(&source));
@@ -982,26 +1170,26 @@ pub async fn calendar_diagnose() -> doctor::Check {
     doctor::run_check(false).await
 }
 
-/// The one-button setup: check Claude Code, prove a real read works, then switch to it and save.
-/// Nothing is saved unless the read worked.
+/// Check the Claude connection and publish a fresh Coming up snapshot before
+/// reporting success. An older connection remains active if the read fails.
 #[tauri::command]
 pub async fn calendar_connect(app: tauri::AppHandle<tauri::Wry>) -> Result<doctor::Check, String> {
-    use tauri_plugin_store::StoreExt;
-    let check = doctor::run_check(true).await;
-    if !check.ok {
+    if load_ical_url(&app).is_some() {
+        return Err("Remove the private calendar link before switching calendar connections.".into());
+    }
+    let version = begin_selection().await;
+    let mut check = doctor::run_check(false).await;
+    if !selection_is_current(version) {
+        check.finish_verification(CalendarVerification::failed(VerificationState::Superseded));
         return Ok(check);
     }
-    let store = app.store(ical::STORE_FILE).map_err(|e| format!("Failed to access store: {}", e))?;
-    store.set(SOURCE_KEY, serde_json::json!("claude"));
-    if let Some(t) = &check.tool {
-        store.set(TOOL_KEY, serde_json::json!(t));
+    if let Some(tool) = check.tool.clone().filter(|_| check.ok) {
+        let source = Source::Claude(Arc::new(ClaudeCalendar::for_tool(tool.clone())));
+        let verification = check_and_select(
+            &app, version, source, Some((TOOL_KEY, serde_json::json!(tool))),
+        ).await?;
+        check.finish_verification(verification_for_selection(version, verification));
     }
-    store.save().map_err(|e| format!("Failed to save store: {}", e))?;
-    init_client(&app, load_ical_url(&app), CalendarPreference::Claude).await;
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = refresh_window(&handle).await;
-    });
     Ok(check)
 }
 
@@ -1011,6 +1199,7 @@ async fn select_chatgpt(calendar: ChatGptCalendar) {
         enabled: true,
         reason: None,
         source: Some("chatgpt".to_string()),
+        verification: None,
     };
     log::info!("Calendar: using the ChatGPT Google Calendar connection");
 }
@@ -1020,24 +1209,14 @@ async fn select_chatgpt(calendar: ChatGptCalendar) {
 pub async fn calendar_connect_chatgpt(
     app: tauri::AppHandle<tauri::Wry>,
 ) -> Result<CalendarStatus, String> {
-    use tauri_plugin_store::StoreExt;
-
     if load_ical_url(&app).is_some() {
         return Err("Remove the private calendar link before switching calendar connections.".into());
     }
+    let version = begin_selection().await;
     let app_data = app.path().app_data_dir().map_err(|_| "Graphite could not open its ChatGPT settings.")?;
-    let calendar = ChatGptCalendar::new(app_data);
-    let now = chrono::Local::now();
-    calendar.list_events(start_of_today(&now), end_of_day_plus(&now, WEEK_EXTRA_DAYS))
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let store = app.store(ical::STORE_FILE).map_err(|e| format!("Failed to access store: {}", e))?;
-    store.set(SOURCE_KEY, serde_json::json!("chatgpt"));
-    store.save().map_err(|e| format!("Failed to save store: {}", e))?;
-    select_chatgpt(calendar).await;
-    let _ = refresh_window(&app).await;
-    Ok(STATE.status.read().await.clone())
+    let source = Source::ChatGpt(ChatGptCalendar::new(app_data));
+    let verification = check_and_select(&app, version, source, None).await?;
+    Ok(status_after_check(version, verification).await)
 }
 
 const APPLE_CALENDAR_KEY: &str = "apple_calendar_id";
@@ -1054,6 +1233,7 @@ async fn select_apple_calendar(id: String) {
         enabled: true,
         reason: None,
         source: Some("apple".to_string()),
+        verification: None,
     };
 }
 
@@ -1065,26 +1245,19 @@ pub async fn calendar_list_apple() -> Result<Vec<system_calendar::CalendarChoice
 #[tauri::command]
 pub async fn calendar_connect_apple(
     app: tauri::AppHandle<tauri::Wry>,
-    id: String,
+    id: Option<String>,
 ) -> Result<CalendarStatus, String> {
-    use tauri_plugin_store::StoreExt;
     if load_ical_url(&app).is_some() {
         return Err("Remove the private calendar link before switching calendar connections.".into());
     }
-    let now = chrono::Local::now();
-    // The settings button obtains permission before showing choices. This command never prompts.
-    system_calendar::list_events(&id, start_of_today(&now), end_of_day_plus(&now, WEEK_EXTRA_DAYS))
-        .await.map_err(|e| e.to_string())?;
-    let store = app.store(ical::STORE_FILE).map_err(|_| "Could not open calendar settings.")?;
-    store.set(APPLE_CALENDAR_KEY, serde_json::json!(id));
-    store.set(SOURCE_KEY, serde_json::json!("apple"));
-    store.save().map_err(|_| "Could not save the Apple Calendar selection.")?;
-    select_apple_calendar(id).await;
-    STATE.upcoming.write().await.clear();
-    *STATE.updated_at.write().await = None;
-    crate::tray::set_calendar_events(&app, true, &[]);
-    let _ = refresh_window(&app).await;
-    Ok(STATE.status.read().await.clone())
+    let id = id.or_else(|| load_apple_calendar(&app)).ok_or("Choose an Apple Calendar to check first.")?;
+    let version = begin_selection().await;
+    // The Settings button obtains permission before showing choices. This command never prompts.
+    let source = Source::Apple(id.clone());
+    let verification = check_and_select(
+        &app, version, source, Some((APPLE_CALENDAR_KEY, serde_json::json!(id))),
+    ).await?;
+    Ok(status_after_check(version, verification).await)
 }
 
 /// Saved iCal link from the app store, if any. Never logged.
@@ -1106,6 +1279,11 @@ pub async fn calendar_set_ical_url(
     url: Option<String>,
 ) -> Result<CalendarStatus, String> {
     use tauri_plugin_store::StoreExt;
+    let version = begin_selection().await;
+    let _selection = STATE.selection.lock().await;
+    if !selection_is_current(version) {
+        return Err("Another calendar selection replaced this check.".into());
+    }
     let store = app
         .store(ical::STORE_FILE)
         .map_err(|e| format!("Failed to access store: {}", e))?;
@@ -1138,6 +1316,7 @@ pub async fn calendar_set_ical_url(
 
 #[tauri::command]
 pub async fn calendar_status() -> CalendarStatus {
+    let _selected = STATE.client.read().await;
     STATE.status.read().await.clone()
 }
 
@@ -1330,6 +1509,68 @@ mod tests {
             "end": {"dateTime": end},
             "organizer": {"email": "boss@example.com"},
         })
+    }
+
+    fn fictional_week(raw: Vec<Value>) -> FetchedWeek {
+        let from = "2026-12-15T00:00:00Z".parse().unwrap();
+        project_week(raw, from, from + Duration::days(7))
+    }
+
+    #[test]
+    fn lisa_fixture_connection_reads_events_but_none_can_appear_in_coming_up() {
+        let fixture = vec![
+            json!({"id":"all-day","start":{"date":"2026-12-15"},"end":{"date":"2026-12-16"}}),
+            timed("outside-visible-week", "2026-12-28T15:00:00Z", "2026-12-28T15:30:00Z"),
+            timed("invalid-clock", "bad-clock", "2026-12-15T15:30:00Z"),
+        ];
+        let week = fictional_week(fixture);
+        assert!(week.events.is_empty());
+        let proof = week.verification("fixture time".into());
+        assert_eq!(proof.state, VerificationState::Filtered);
+        assert_eq!((proof.fetched_count, proof.visible_count), (Some(3), Some(0)));
+
+        let genuinely_empty = fictional_week(vec![]).verification("fixture time".into());
+        assert_eq!(genuinely_empty.state, VerificationState::Empty);
+        assert_eq!((genuinely_empty.fetched_count, genuinely_empty.visible_count), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn lisa_fixture_fresh_timed_event_is_the_row_we_publish_to_coming_up() {
+        let raw = timed("fictional-visible", "2026-12-15T15:00:00Z", "2026-12-15T15:30:00Z");
+        let week = fictional_week(vec![raw]);
+        assert_eq!(week.events.first().map(|event| event.id.as_str()), Some("fictional-visible"));
+        let proof = week.verification("fixture time".into());
+        assert_eq!(proof.state, VerificationState::Verified);
+        assert_eq!((proof.fetched_count, proof.visible_count), (Some(1), Some(1)));
+        let diagnostic = serde_json::to_string(&proof).unwrap();
+        assert!(!diagnostic.contains("fictional-visible"));
+        assert!(!diagnostic.contains("boss@example.com"));
+    }
+
+    #[test]
+    fn lisa_fixture_stale_or_failed_candidate_has_no_week_to_publish() {
+        let old = fictional_week(vec![
+            timed("old-cached-row", "2026-12-15T15:00:00Z", "2026-12-15T15:30:00Z"),
+        ]);
+        let mut displayed_week = old.events;
+        // A server error can contain private event titles. It is never used in the proof.
+        match ready_week(Err(anyhow::anyhow!("private fictional event")), true) {
+            Ok(candidate) => displayed_week = candidate.events,
+            Err(proof) => {
+                assert_eq!(proof.state, VerificationState::RefreshFailed);
+                assert!(proof.visible_count.is_none());
+                assert!(!serde_json::to_string(&proof).unwrap().contains("private fictional event"));
+            }
+        }
+        assert_eq!(displayed_week[0].id, "old-cached-row");
+        let late = fictional_week(vec![
+            timed("late-previous-source", "2026-12-15T16:00:00Z", "2026-12-15T16:30:00Z"),
+        ]);
+        match ready_week(Ok(late), false) {
+            Ok(candidate) => displayed_week = candidate.events,
+            Err(proof) => assert_eq!(proof.state, VerificationState::Superseded),
+        }
+        assert_eq!(displayed_week[0].id, "old-cached-row");
     }
 
     #[test]

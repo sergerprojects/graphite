@@ -6,6 +6,7 @@
 //! States: ready | no_claude | no_calendar_connector | needs_auth | claude_error | fetch_failed.
 
 use super::claude_cal::{self, Kind};
+use super::{CalendarVerification, VerificationState};
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::Serialize;
 use serde_json::Value;
@@ -40,9 +41,38 @@ pub struct Check {
     /// The connector tool Graphite will use (when one was found).
     pub tool: Option<String>,
     pub server: Option<String>,
-    /// Events found in the next two days by the real test fetch (only when the fetch ran).
+    /// Events returned by the fresh fetch, when one ran.
     pub events: Option<usize>,
     pub api_key_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<CalendarVerification>,
+}
+
+impl Check {
+    pub(super) fn finish_verification(&mut self, verification: CalendarVerification) {
+        self.events = verification.fetched_count;
+        self.ok = !matches!(verification.state, VerificationState::RefreshFailed | VerificationState::Superseded);
+        self.state = if self.ok { "ready" } else { "fetch_failed" }.into();
+        self.message = match verification.state {
+            VerificationState::Verified => format!(
+                "{} calendar events now appear in Coming up.", verification.visible_count.unwrap_or_default()
+            ),
+            VerificationState::Empty => "Claude returned no events for the dates shown in Coming up.".into(),
+            VerificationState::Filtered => "Claude returned events, but none are shown in Coming up.".into(),
+            VerificationState::RefreshFailed => "Claude is connected, but Graphite could not refresh Coming up.".into(),
+            VerificationState::Superseded => "Another calendar selection replaced this check.".into(),
+        };
+        self.steps = match verification.state {
+            VerificationState::Empty | VerificationState::Filtered => vec![
+                "Check that the upcoming event you expect is on your primary work Google Calendar.".into(),
+            ],
+            VerificationState::RefreshFailed => vec![
+                "Check that Google Calendar in Claude can read your work account, then try again.".into(),
+            ],
+            _ => Vec::new(),
+        };
+        self.verification = Some(verification);
+    }
 }
 
 fn check(state: &str, ok: bool, message: &str, steps: &[&str]) -> Check {
@@ -55,6 +85,7 @@ fn check(state: &str, ok: bool, message: &str, steps: &[&str]) -> Check {
         server: None,
         events: None,
         api_key_source: None,
+        verification: None,
     }
 }
 
@@ -263,10 +294,10 @@ pub async fn run_check(fetch: bool) -> Check {
                 if n == 1 { "" } else { "s" }
             );
         }
-        Err(e) => {
+        Err(_) => {
             c.ok = false;
             c.state = "fetch_failed".to_string();
-            c.message = format!("Claude Code has a calendar connector, but reading it failed: {e}");
+            c.message = "Claude Code has a calendar connector, but reading it failed.".into();
             c.steps = vec![
                 "Open Claude’s connector settings and confirm that Google Calendar is connected to your work account.".to_string(),
                 "Return to Graphite and check the Claude connection again.".to_string(),

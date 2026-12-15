@@ -19,10 +19,13 @@ import {
 } from '@/components/ui/select';
 import {
   type AppleCalendarChoice,
+  type CalendarCheckReport,
+  CALENDAR_SETUP_PROMPT,
   CalendarRecordMode,
   CalendarStatus,
   CalendarCheck,
-  checkAsText,
+  calendarCheckAsText,
+  describeCalendarCheck,
   connectChatGptCalendar,
   connectCalendar,
   connectAppleCalendar,
@@ -70,9 +73,10 @@ function CalendarConnectorSetup({ provider }: { provider: ChatProvider }) {
   );
 }
 
-type CalendarConnectionState = {
+export type CalendarConnectionState = {
   connected: boolean;
   busy: boolean;
+  needsVerification?: boolean;
 };
 
 /** One slice of the calendar and auto-record settings: launch at login, calendar connection, or auto-record rules. */
@@ -94,12 +98,12 @@ export function CalendarSettings({
   const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null);
   const [meetingAlert, setMeetingAlert] = useState<boolean | null>(null);
   const [connectingChatGpt, setConnectingChatGpt] = useState(false);
-  const [chatGptError, setChatGptError] = useState<string>();
   const [chatGptSetupOpen, setChatGptSetupOpen] = useState(false);
   const [claudeSetupOpen, setClaudeSetupOpen] = useState(false);
   const [ignoredText, setIgnoredText] = useState('');
   const [sourceBusy, setSourceBusy] = useState(false);
   const [check, setCheck] = useState<CalendarCheck | null>(null);
+  const [report, setReport] = useState<CalendarCheckReport | null>(null);
   const [checking, setChecking] = useState(false);
   const [silenceMinutes, setSilenceMinutes] = useState('10');
 
@@ -134,11 +138,23 @@ export function CalendarSettings({
 
   const refreshStatus = async () => setStatus(await getCalendarStatus());
 
+  const clearCheck = () => {
+    setCheck(null);
+    setReport(null);
+  };
+
+  const copyForAssistant = (text: string) => {
+    navigator.clipboard.writeText(text).then(
+      () => toast.success('Copied for your assistant'),
+      () => toast.error('Could not copy'),
+    );
+  };
+
   const handleDisconnectProvider = async () => {
     setSourceBusy(true);
     try {
       setStatus(await setCalendarSource('google'));
-      setCheck(null);
+      clearCheck();
     } catch (error) {
       toast.error('Could not switch', { description: String(error) });
     } finally {
@@ -148,18 +164,17 @@ export function CalendarSettings({
 
   const handleConnectChatGpt = async () => {
     setConnectingChatGpt(true);
-    setChatGptError(undefined);
+    clearCheck();
     try {
       const next = await connectChatGptCalendar();
       setStatus(next);
-      setCheck(null);
-      if (next.reason) {
-        toast.error('Could not refresh Google Calendar through ChatGPT', { description: next.reason });
-      } else {
-        toast.success('Google Calendar connected through ChatGPT');
-      }
-    } catch (error) {
-      setChatGptError(String(error));
+      setReport({
+        source: 'chatgpt',
+        verification: next.verification ?? (next.reason ? { state: 'refresh_failed' } : null),
+      });
+      if (next.reason || next.verification?.state === 'refresh_failed') setChatGptSetupOpen(true);
+    } catch {
+      setReport({ source: 'chatgpt', verification: { state: 'refresh_failed' } });
       setChatGptSetupOpen(true);
     } finally {
       setConnectingChatGpt(false);
@@ -168,14 +183,16 @@ export function CalendarSettings({
 
   const handleConnectClaude = async () => {
     setChecking(true);
+    clearCheck();
     try {
       const result = await connectCalendar();
       setCheck(result);
-      if (result.ok) toast.success('Calendar connected');
-      else setClaudeSetupOpen(true);
+      setReport({ source: 'claude', diagnosis: result.state, verification: result.verification });
+      if (!result.ok) setClaudeSetupOpen(true);
       await refreshStatus();
-    } catch (error) {
-      toast.error('Could not check the calendar', { description: String(error) });
+    } catch {
+      setReport({ source: 'claude', verification: { state: 'refresh_failed' } });
+      setClaudeSetupOpen(true);
     } finally {
       setChecking(false);
     }
@@ -185,6 +202,7 @@ export function CalendarSettings({
     setSourceBusy(true);
     try {
       setStatus(await setCalendarIcalUrl(null));
+      clearCheck();
     } catch (error) {
       toast.error('Could not remove calendar link', { description: String(error) });
     } finally {
@@ -240,16 +258,23 @@ export function CalendarSettings({
     }
   };
 
-  const handleConnectAppleCalendar = async () => {
-    if (!appleSelection) return;
+  const handleConnectAppleCalendar = async (id?: string) => {
     setAppleBusy(true);
     setAppleError(undefined);
+    clearCheck();
     try {
-      const result = await connectAppleCalendar(appleSelection);
-      setStatus(result);
-      setAppleChoices(null);
-    } catch (error) {
-      setAppleError(String(error));
+      const next = await connectAppleCalendar(id);
+      setStatus(next);
+      setReport({
+        source: 'apple',
+        verification: next.verification ?? (next.reason ? { state: 'refresh_failed' } : null),
+      });
+      if (next.enabled && next.source === 'apple' && !next.reason &&
+        next.verification?.state !== 'refresh_failed' && next.verification?.state !== 'superseded') {
+        setAppleChoices(null);
+      }
+    } catch {
+      setReport({ source: 'apple', verification: { state: 'refresh_failed' } });
     } finally {
       setAppleBusy(false);
     }
@@ -258,9 +283,16 @@ export function CalendarSettings({
   const changingConnection = connectingChatGpt || checking || sourceBusy || appleBusy;
   const calendarRoute = platform === 'macos' ? route ?? (status?.source === 'apple' ? 'apple' : 'google') : 'google';
   const calendarConnected = status?.enabled === true && !status.reason;
+  const displayedReport: CalendarCheckReport | null = report?.verification?.state === 'verified'
+    && (report.source !== status?.source || !status.enabled)
+    ? { source: report.source, verification: { state: 'superseded' } }
+    : report;
+  const checkDescription = displayedReport ? describeCalendarCheck(displayedReport) : null;
+  const needsVerification = Boolean(displayedReport && displayedReport.source === status?.source && !checkDescription?.verified);
+
   useEffect(() => {
-    onConnectionChange?.({ connected: calendarConnected, busy: changingConnection });
-  }, [onConnectionChange, calendarConnected, changingConnection]);
+    onConnectionChange?.({ connected: calendarConnected, busy: changingConnection, needsVerification });
+  }, [onConnectionChange, calendarConnected, changingConnection, needsVerification]);
 
   return (
     <div className="space-y-4">
@@ -338,6 +370,11 @@ export function CalendarSettings({
                     Choose a calendar synced to this Mac. To add your work Google account, go to System Settings → Internet Accounts and turn on Calendars. You can keep using Google Calendar in your browser.
                   </p>
                 </div>
+                {status?.source === 'apple' && (
+                  <Button size="sm" variant="outline" onClick={() => void handleConnectAppleCalendar()} disabled={changingConnection}>
+                    Check this calendar
+                  </Button>
+                )}
                 <Button size="sm" onClick={() => void chooseAppleCalendar()} disabled={changingConnection || status === null}>
                   {appleBusy ? 'Checking…' : 'Choose a calendar'}
                 </Button>
@@ -354,7 +391,7 @@ export function CalendarSettings({
                         <option key={choice.id} value={choice.id}>{choice.name}{choice.account ? ` · ${choice.account}` : ''}</option>
                       ))}
                     </select>
-                    <Button size="sm" disabled={!appleSelection || changingConnection} onClick={() => void handleConnectAppleCalendar()}>Use this calendar</Button>
+                    <Button size="sm" disabled={!appleSelection || changingConnection} onClick={() => void handleConnectAppleCalendar(appleSelection)}>Use this calendar</Button>
                   </div>
                 )
               )}
@@ -379,7 +416,6 @@ export function CalendarSettings({
                     {connectingChatGpt ? 'Checking…' : status?.source === 'chatgpt' ? 'Check ChatGPT' : 'Use ChatGPT'}
                   </Button>
                 </div>
-                {chatGptError && <p role="alert" className="mt-2 text-xs text-amber-900">{chatGptError}</p>}
               </div>
 
               <div className="space-y-3 rounded-lg border p-3">
@@ -397,47 +433,48 @@ export function CalendarSettings({
                   </Button>
                 </div>
 
-                {check && (
-                  <div className={`rounded-md border p-3 text-sm space-y-2 ${check.ok ? 'border-green-200 bg-green-50 text-green-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
-                    <div className="font-medium">{check.ok ? '✓ ' : ''}{check.message}</div>
-                    {check.steps.length > 0 && (
-                      <ol className="list-decimal pl-5 space-y-1 text-xs">
-                        {check.steps.map((st, i) => (
-                          <li key={i}>{st}</li>
-                        ))}
-                      </ol>
-                    )}
-                    {!check.ok && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => {
-                          navigator.clipboard.writeText(checkAsText(check)).then(
-                            () => toast.success('Copied. Paste it to your AI assistant and it can finish the setup.'),
-                            () => toast.error('Could not copy'),
-                          );
-                        }}
-                      >
-                        Copy these steps for my AI assistant
-                      </Button>
-                    )}
-                  </div>
-                )}
               </div>
             </div>
           )}
 
-          {(status?.source === 'claude' || status?.source === 'chatgpt' || status?.source === 'apple') && (
-            <Button variant="outline" size="sm" onClick={handleDisconnectProvider} disabled={changingConnection}>
-              Disconnect {SOURCE_LABELS[status.source]}
-            </Button>
+          {displayedReport && checkDescription && !changingConnection && (
+            <div
+              role="status"
+              className={`space-y-2 rounded-md border p-3 text-sm ${checkDescription.verified ? 'border-green-200 bg-green-50 text-green-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}
+            >
+              <p className="font-medium">{checkDescription.title}</p>
+              <p>{checkDescription.detail}</p>
+              {check && !displayedReport.verification && !check.ok && (
+                <>
+                  <p>{check.message}</p>
+                  {check.steps.length > 0 && (
+                    <ol className="list-decimal space-y-1 pl-5 text-xs">
+                      {check.steps.map(step => <li key={step}>{step}</li>)}
+                    </ol>
+                  )}
+                </>
+              )}
+              <Button size="sm" variant="outline" onClick={() => copyForAssistant(calendarCheckAsText(displayedReport))}>
+                Copy calendar check for my assistant
+              </Button>
+            </div>
           )}
 
-          {status?.source === 'ical' && (
-            <Button variant="outline" size="sm" onClick={handleRemoveCalendarLink} disabled={changingConnection}>
-              Remove existing calendar link
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="outline" onClick={() => copyForAssistant(CALENDAR_SETUP_PROMPT)}>
+              Copy calendar setup prompt
             </Button>
-          )}
+            {(status?.source === 'claude' || status?.source === 'chatgpt' || status?.source === 'apple') && (
+              <Button variant="outline" size="sm" onClick={handleDisconnectProvider} disabled={changingConnection}>
+                Disconnect {SOURCE_LABELS[status.source]}
+              </Button>
+            )}
+            {status?.source === 'ical' && (
+              <Button variant="outline" size="sm" onClick={handleRemoveCalendarLink} disabled={changingConnection}>
+                Remove existing calendar link
+              </Button>
+            )}
+          </div>
         </div>
       )}
 

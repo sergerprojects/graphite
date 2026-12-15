@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ChevronLeft } from 'lucide-react';
-import { CalendarSettings } from '@/components/Calendar/CalendarSettings';
+import { CalendarSettings, type CalendarConnectionState } from '@/components/Calendar/CalendarSettings';
 import { Button } from '@/components/ui/button';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { OnboardingContainer } from '../OnboardingContainer';
@@ -9,7 +9,7 @@ export function CalendarStep({ onBack, onComplete }: { onBack: () => void; onCom
   const { completeOnboarding } = useOnboarding();
   const [finishing, setFinishing] = useState(false);
   const [finishFailed, setFinishFailed] = useState(false);
-  const [calendar, setCalendar] = useState({ connected: false, busy: false });
+  const [calendar, setCalendar] = useState<CalendarConnectionState>({ connected: false, busy: false });
 
   async function finish() {
     if (finishing || calendar.busy) return;
@@ -24,6 +24,10 @@ export function CalendarStep({ onBack, onComplete }: { onBack: () => void; onCom
     }
   }
 
+  const finishLabel = calendar.connected
+    ? (calendar.needsVerification ? 'Finish without calendar verification' : 'Finish setup')
+    : 'Skip for now';
+
   return (
     <OnboardingContainer
       title="Connect your calendar"
@@ -34,7 +38,7 @@ export function CalendarStep({ onBack, onComplete }: { onBack: () => void; onCom
           <div className="flex flex-wrap items-center justify-between gap-3">
             <Button onClick={onBack} disabled={finishing || calendar.busy} variant="ghost"><ChevronLeft /> Back to practice</Button>
             <Button onClick={finish} disabled={finishing || calendar.busy}>
-              {finishing ? 'Finishing setup…' : calendar.connected ? 'Finish setup' : 'Skip for now'}
+              {finishing ? 'Finishing setup…' : finishLabel}
             </Button>
           </div>
           {finishFailed && <p role="alert" className="text-sm text-red-700">Couldn’t finish setup. Try again.</p>}
