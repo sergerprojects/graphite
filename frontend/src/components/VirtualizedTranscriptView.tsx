@@ -167,8 +167,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
         <div id={paragraph ? undefined : `segment-${id}`} className={`group mb-1.5 flex flex-col ${mine ? 'items-end' : 'items-start'}`}>
             {speaker && !mine && !renaming && (
                 <span
-                    className={`mb-0.5 mt-2 text-xs font-semibold ${onRename ? 'cursor-pointer hover:underline' : ''}`}
-                    style={{ color: speakerColor(speaker) }}
+                    className={`speaker-label mb-0.5 mt-2 text-xs font-semibold ${onRename ? 'cursor-pointer hover:underline' : ''}`}
+                    style={{ '--speaker-color': speakerColor(speaker) } as React.CSSProperties}
                     title={onRename ? 'Click to rename this speaker' : undefined}
                     onClick={() => {
                         if (onRename && rawSpeaker) {

@@ -389,6 +389,15 @@ impl SpeakerObserver {
 }
 
 fn read_speaker_observation(observer: &mut SpeakerObserver) -> Option<Observation> {
+    // A dedicated Huddle grid is stronger evidence than a lingering Meet tab.
+    // Read one window only. Never combine rosters from different calls.
+    #[cfg(target_os = "macos")]
+    if let Some(call) = ax::huddle_windows().iter().filter_map(|window| {
+        let (speaking, roster, self_labels) = active::slack_observation(window);
+        (!roster.is_empty()).then_some(Observation { speaking, roster, self_labels })
+    }).max_by_key(|o| (!o.speaking.is_empty(), o.roster.len())) {
+        return Some(call);
+    }
     // Independent Chrome processes can have no window or unrelated visible tabs.
     // Put a previously confirmed process first to keep normal polling fast.
     if let Some(window) = observer.find_meet_window(ax::find_pids(CallApp::Chrome), |pid| {
@@ -419,23 +428,21 @@ fn read_speaker_observation(observer: &mut SpeakerObserver) -> Option<Observatio
                     }
                 }
             }
-            return Some(Observation { speaking: who, ..Observation::default() });
+            if !who.is_empty() {
+                return Some(Observation { speaking: who, ..Observation::default() });
+            }
         }
     }
-    // Microsoft Teams (WebView2 needs the enhanced-UI switch)
+    // An idle Zoom window must not mask the active Teams call. Keep each
+    // roster scoped to one window, even with a floating Teams mini-view.
     if let Some(pid) = ax::find_pid(CallApp::Teams) {
-        let windows = ax::snapshot_windows(pid, true, &Limits::poll());
-        if !windows.is_empty() {
-            let mut who: Vec<String> = Vec::new();
-            for w in &windows {
-                for n in active::teams_speaking(w) {
-                    if !who.contains(&n) {
-                        who.push(n);
-                    }
-                }
-            }
-            return Some(Observation { speaking: who, ..Observation::default() });
-        }
+        return ax::snapshot_windows(pid, true, &Limits::poll())
+            .iter()
+            .filter_map(|window| {
+                let (speaking, roster, self_labels) = active::teams_observation(window);
+                (!roster.is_empty()).then_some(Observation { speaking, roster, self_labels })
+            })
+            .max_by_key(|o| (!o.speaking.is_empty(), o.roster.len()));
     }
     None
 }

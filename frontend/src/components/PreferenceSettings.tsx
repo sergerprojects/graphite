@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useState, useRef } from "react"
+import { AppearanceSettings } from './Settings/Appearance'
 import { Switch } from "./ui/switch"
 import { invoke } from "@tauri-apps/api/core"
 import Analytics from "@/lib/analytics"
@@ -127,7 +128,8 @@ export function PreferenceSettings() {
 
   return (
     <div className="space-y-6">
-      <section className="space-y-3">
+      <AppearanceSettings />
+      <section className="space-y-3 border-t pt-6">
         <h3 className="text-lg font-semibold text-gray-900">App</h3>
         <CalendarSettings section="login" />
       </section>

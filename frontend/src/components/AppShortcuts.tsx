@@ -24,13 +24,9 @@ export const VIEW_EVENT = 'graphite-view';
  */
 export function AppShortcuts() {
   const router = useRouter();
-  const { meetings, toggleCollapse, setCurrentMeeting } = useSidebar();
+  const { meetings, toggleCollapse, setCurrentMeeting, handleRecordingToggle: startRecording } = useSidebar();
   const { isRecording } = useRecordingState();
   const [open, setOpen] = useState(false);
-
-  const startRecording = useCallback(() => {
-    window.dispatchEvent(new CustomEvent('start-recording-from-sidebar'));
-  }, []);
 
   const stopRecording = useCallback(() => {
     (window as unknown as { handleRecordingStop?: (callApi: boolean) => void }).handleRecordingStop?.(true);
@@ -52,7 +48,7 @@ export function AppShortcuts() {
       else if (key === 'n' && !e.altKey && !e.shiftKey) run(() => !isRecording && startRecording());
       else if (key === '.') run(() => isRecording && stopRecording());
       else if (key === ',') run(() => router.push('/settings'));
-      else if (key === 'f' && !e.altKey) run(() => setOpen(true));
+      // SidebarMeetingSearch owns ⌘F / Ctrl F, including transcript matches.
       else if (key === '1') run(() => window.dispatchEvent(new CustomEvent(VIEW_EVENT, { detail: 'notes' })));
       else if (key === '2') run(() => window.dispatchEvent(new CustomEvent(VIEW_EVENT, { detail: 'transcript' })));
       else if (e.altKey && (key === 's' || key === 'ß')) run(toggleCollapse);

@@ -85,6 +85,18 @@ export function buildSummaryTranscriptPayload(transcripts: Transcript[]) {
   };
 }
 
+/** Merged copies have their own notes folder. Keep retries consistent with the first generation. */
+export async function savedMeetingPayload(transcripts: Transcript[], folder?: string | null) {
+  const payload = buildSummaryTranscriptPayload(transcripts);
+  if (!folder || !/(?:^|[\\/])merged-[A-Za-z0-9_-]+$/.test(folder)) return payload;
+  const notes = (await invoke<string>('read_meeting_notes', { folder })).trim();
+  if (!notes) return payload;
+  return {
+    transcriptText: [payload.transcriptText, 'Meeting notes\n' + notes].filter(Boolean).join('\n\n'),
+    transcriptTexts: payload.transcriptTexts.length ? payload.transcriptTexts : [notes],
+  };
+}
+
 /** Runs once the final recording (including any continuation merge) has committed in SQLite. */
 export async function queueSavedRecordingSummary(meetingId: string) {
   const preference = readAutomaticSummaryPreference();

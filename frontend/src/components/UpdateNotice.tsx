@@ -12,6 +12,7 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { recordingService } from '@/services/recordingService';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { installLocation, previousProblem, recovery, RELEASE_URL, rememberAttempt, updateProblem, type UpdateStage } from '@/lib/update-recovery';
 import { usePlatform } from '@/hooks/usePlatform';
 
 const EVERY = 4 * 60 * 60 * 1000;
@@ -28,6 +29,7 @@ interface UpdateState {
   meetingBusy: boolean;
   updating: boolean;
   error: string | null;
+  details?: string;
   checking: boolean;
   checkMessage: string | null;
   checkNow: () => void;
@@ -51,7 +53,8 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
   const found = useRef<Update | null>(null);
   const [release, setRelease] = useState<Release | null>(null);
   const [updating, setUpdating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [problem, setProblem] = useState<ReturnType<typeof recovery> | null>(null);
+  const blocked = useRef<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [checkMessage, setCheckMessage] = useState<string | null>(null);
   const updateAction = useRef<() => void>(() => {});
@@ -69,6 +72,7 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
       return !busy.current && !recording.is_recording;
     };
 
+    const location = installLocation(host.current);
     const getLatest = () => finding ??= (async () => {
       const previous = found.current;
       let update: Update | null;
@@ -77,7 +81,8 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
       } catch (error) {
         if (previous) throw error;
         const published = await checkForUpdate();
-        const next = published.newer && published.url ? { version: published.latest, downloadUrl: published.url } : null;
+        const next = published.newer ? { version: published.latest, downloadUrl: RELEASE_URL } : null;
+        if (alive) setProblem(next ? recovery('check', { currentVersion: published.current, version: published.latest }, host.current, await location) : null);
         if (alive) setRelease(next);
         return next;
       }
@@ -94,6 +99,11 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
         if (downloaded.current === previous) downloaded.current = null;
         void previous.close().catch(() => {});
       }
+      if (!update || (update !== previous && blocked.current !== update.version)) {
+        const issue = update && previousProblem(update, host.current);
+        blocked.current = issue && update ? update.version : null;
+        setProblem(issue && update ? recovery(issue, update, host.current, await location) : null);
+      }
       found.current = update;
       const next = update ? { version: update.version, installed: installed.current === update.version } : null;
       void invoke('set_update_ready', { version: update?.version ?? null }).catch(() => {});
@@ -105,28 +115,57 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
       if (applying || busy.current) return;
       applying = true;
       setUpdating(true);
-      setError(null);
+      let stage: UpdateStage = 'recording';
       try {
         if (!(await canApply())) return;
         if (finding) await finding.catch(() => null);
+        stage = 'check';
         if (!found.current && restart) await getLatest();
         const update = found.current;
         if (!alive || !update) return;
+        blocked.current = null;
+        setProblem(null);
         if (installed.current !== update.version) {
+          const source = await location;
+          stage = 'install';
+          if (source === 'disk image' || source === 'translocated') throw new Error('App location');
           if (downloaded.current !== update) {
-            await update.download();
+            stage = 'download';
+            await update.download(undefined, { timeout: 300000 });
             downloaded.current = update;
           }
+          stage = 'recording';
           if (!alive || !(await canApply())) return;
+          stage = 'install';
+          // Windows may exit during install, before its promise resolves.
+          if (host.current === 'windows') rememberAttempt(update, 'installed');
           await update.install();
+          rememberAttempt(update, 'installed');
           installed.current = update.version;
           if (alive) setRelease({ version: update.version, installed: true });
         }
+        stage = 'recording';
         if (restart && host.current !== 'windows' && alive && await canApply()) {
+          stage = 'restart';
           await restartGraphite();
         }
-      } catch {
-        if (alive) setError('Couldn’t update Graphite. Try again.');
+      } catch (error) {
+        const update = found.current;
+        if (alive && update) {
+          const source = await location;
+          const issue = updateProblem(stage, error, source);
+          blocked.current = update.version;
+          if (stage !== 'recording') rememberAttempt(update, issue);
+          // Never reuse a package that failed to install. A manual retry downloads fresh bytes.
+          if (stage === 'install' || stage === 'download') {
+            downloaded.current = null;
+            found.current = null;
+            void update.close().catch(() => {});
+          }
+          setProblem(recovery(issue, update, host.current, source));
+        } else if (alive) {
+          toast.error('Couldn’t check for updates. Check your connection to GitHub.');
+        }
       } finally {
         applying = false;
         if (alive) setUpdating(false);
@@ -142,9 +181,9 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
         }
         const latest = await getLatest();
         // Windows installation exits Graphite, so only act there on a user's click.
-        if (alive && latest && found.current && host.current === 'macos') {
+        if (alive && latest && found.current && host.current === 'macos' && blocked.current !== latest.version) {
           if (!busy.current) await apply(false);
-          if (installed.current !== latest.version) next = RETRY_WHILE_BUSY;
+          if (installed.current !== latest.version && blocked.current !== latest.version) next = RETRY_WHILE_BUSY;
         }
       } catch {
         // Leave any visible update in place while offline.
@@ -170,7 +209,7 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
         if (showToast) toast.success(message);
       } catch {
         if (!alive) return;
-        const message = 'Couldn’t check for Graphite updates. Try again.';
+        const message = 'Couldn’t check for Graphite updates. Check your connection to GitHub, then use Check now.';
         setCheckMessage(message);
         if (showToast) toast.error(message);
       } finally {
@@ -202,7 +241,7 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
 
   return (
     <UpdateContext.Provider value={{
-      release, meetingBusy, updating, error, checking, checkMessage,
+      release, meetingBusy, updating, error: problem?.message ?? null, details: problem?.details, checking, checkMessage,
       checkNow: () => checkAction.current(), updateNow: () => updateAction.current(),
     }}>
       {children}
@@ -229,12 +268,30 @@ export function UpdateAction() {
   if (!update?.release) return null;
   const { release, meetingBusy, updating, updateNow } = update;
   const releaseUrl = release.downloadUrl;
-  return releaseUrl ? (
-    <Button size="sm" variant="outline" onClick={() => void openExternal(releaseUrl)}>View release</Button>
-  ) : (
-    <Button size="sm" onClick={updateNow} disabled={meetingBusy || updating}>
-      {updating ? 'Updating…' : release.installed ? 'Restart to update' : 'Update and restart'}
-    </Button>
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(update.details!);
+      toast.success('Update details copied. No meeting data included.');
+    } catch {
+      toast.error('Couldn’t copy. ' + update.details);
+    }
+  };
+  return (
+    <div className="flex max-w-[16rem] flex-wrap items-center gap-2">
+      {releaseUrl ? (
+        <Button size="sm" variant="outline" onClick={() => void openExternal(releaseUrl)}>View release</Button>
+      ) : (
+        <Button size="sm" onClick={updateNow} disabled={meetingBusy || updating}>
+          {updating ? 'Updating…' : release.installed ? 'Restart to update' : update.error ? 'Retry update' : 'Update and restart'}
+        </Button>
+      )}
+      {update.details && (
+        <>
+          {!releaseUrl && <button type="button" className="text-xs underline" onClick={() => void openExternal(RELEASE_URL)}>Get installer</button>}
+          <button type="button" className="text-xs underline" onClick={copy}>Copy update details</button>
+        </>
+      )}
+    </div>
   );
 }
 

@@ -3,6 +3,41 @@ import React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import type { Platform } from '../../src/hooks/usePlatform';
 
+import { previousProblem, recovery, rememberAttempt, updateProblem } from '../../src/lib/update-recovery';
+
+test('update messages only expose safe categories and detect signature, disk, and location failures', () => {
+  const raw = 'signature mismatch at /Users/private/path?token=secret';
+  expect(updateProblem('download', raw, 'unknown')).toBe('verify');
+  expect(updateProblem('install', 'OS error 28', 'Applications')).toBe('storage');
+  expect(updateProblem('install', 'permission denied', 'disk image')).toBe('location');
+  expect(updateProblem('download', 'timeout', 'unknown')).toBe('download');
+  expect(updateProblem('restart', 'timeout', 'unknown')).toBe('restart');
+  const result = recovery('verify', { currentVersion: '1.0.0', version: raw }, 'macos', 'Applications');
+  expect(result.details).toContain('verify');
+  expect(JSON.stringify(result)).not.toContain('private');
+});
+
+test('reopening the old copy after install pauses the loop only for that version pair', () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  let stored = '';
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: () => stored, setItem: (_: string, value: string) => { stored = value; },
+  }});
+  try {
+    const update = { currentVersion: '1.0.0', version: '1.1.0' };
+    rememberAttempt(update, 'installed');
+    expect(previousProblem(update, 'macos')).toBe('outdated');
+    expect(previousProblem(update, 'windows')).toBe('windows');
+    expect(previousProblem({ ...update, version: '1.2.0' }, 'macos')).toBeNull();
+    expect(previousProblem({ ...update, currentVersion: '1.0.1' }, 'macos')).toBeNull();
+    rememberAttempt(update, 'install');
+    expect(previousProblem(update, 'macos')).toBe('install');
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+});
+
 const modules = {
   platform: { ...await import('../../src/hooks/usePlatform') },
   updater: { ...await import('../../src/lib/updater') },
@@ -108,6 +143,28 @@ test('the sidebar and Home share signed updates and wait until recording saves',
     await act(async () => { await start(); });
     expect(badge('9.9.10')).toBeUndefined();
     expect(badge('9.9.11')).toBeDefined();
+
+    // A failed automatic installation must allow recovery without endlessly
+    // retrying or reusing the old package, even after a manual update check.
+    platform = 'macos';
+    await act(async () => { renderer!.update(render()); });
+    install.mockImplementationOnce(async () => { throw new Error('permission denied /Users/private'); });
+    await act(async () => { await start(); });
+    expect(install).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Installation failed');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Get installer');
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('/Users/private');
+    latest = { ...release, version: '9.9.11', close: mock(async () => {}) };
+    await act(async () => { await start(); });
+    expect(install).toHaveBeenCalledTimes(2);
+    restart.mockImplementationOnce(async () => { throw new Error('blocked'); });
+    await act(async () => { action().props.onClick(); });
+    expect(download).toHaveBeenCalledTimes(3);
+    expect(install).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Update installed');
+    await act(async () => { action().props.onClick(); });
+    expect(restart).toHaveBeenCalledTimes(2);
+    expect(install).toHaveBeenCalledTimes(3);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.setTimeout = originalTimeout;

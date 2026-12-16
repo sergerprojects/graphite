@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.55
+- Merge saved meetings into a new note and generate a combined summary while preserving the originals.
+- Ask across saved meetings on Home, expand folders, and choose Light, Dark or System. Update failures offer recovery steps and a download link.
+- Start an independent note and optionally link a calendar event. Join directly from Coming up. Recording and Ask controls adapt to narrower windows.
+- On Mac, read speaker indicators in Slack Desktop Huddles and Teams Desktop.
+
 ## 0.9.54
 - Calendar checks verify fresh events in Coming up. Empty calendars, events Graphite cannot display, refresh failures, and checks for a replaced calendar each have a distinct status.
 - When a replacement calendar fails to refresh, Graphite keeps the previous calendar.

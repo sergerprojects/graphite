@@ -1,5 +1,6 @@
 'use client';
 
+import { useColorScheme } from '@/lib/appearance';
 import React, { useEffect, useRef } from 'react';
 import { filterSuggestionItems } from '@blocknote/core';
 import { getDefaultReactSlashMenuItems, SuggestionMenuController, useCreateBlockNote } from '@blocknote/react';
@@ -23,6 +24,7 @@ interface Props {
  * and "/" opens a menu of blocks and meeting templates. The text is saved as markdown.
  */
 export function NotesBox({ value, onChange }: Props) {
+  const scheme = useColorScheme();
   const editor = useCreateBlockNote();
   // The markdown we last wrote out, so our own saves are not parsed back in.
   const lastEmitted = useRef<string | null>(null);
@@ -81,7 +83,7 @@ export function NotesBox({ value, onChange }: Props) {
     <div className="notes-editor min-h-[55vh] text-[15px]" onKeyDownCapture={onKeyDownCapture}>
       <BlockNoteView
         editor={editor}
-        theme="light"
+        theme={scheme}
         slashMenu={false}
         sideMenu={false}
         onChange={emit}

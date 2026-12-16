@@ -300,3 +300,69 @@
 /* Titles and note headings are set in the serif: the notebook cue. Everything else is system sans. */
 .bn-block-content[data-content-type="heading"] { font-family: var(--font-display); }
 .notes-editor .bn-block-content[data-content-type="heading"] { font-family: var(--font-display); }
+
+html { color-scheme: light; }
+html.dark { color-scheme: dark; }
+html.dark .bg-\[\#f7f6f1\] { background-color: hsl(var(--background)); }
+html.dark .custom-scrollbar { scrollbar-color: #596577 transparent; }
+html.dark .custom-scrollbar::-webkit-scrollbar-thumb { background: #596577; }
+html.dark .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #7488a6; }
+html.dark .bn-container[data-color-scheme="dark"] {
+  --bn-colors-editor-text: hsl(var(--foreground));
+  --bn-colors-editor-background: hsl(var(--card));
+  --bn-colors-menu-background: hsl(var(--popover));
+  --bn-colors-menu-text: hsl(var(--popover-foreground));
+}
+html.dark .notes-editor .bn-container[data-color-scheme="dark"] { --bn-colors-editor-background: transparent; }
+html.dark .prose { @apply prose-invert; }
+html.dark .text-destructive { color: #fca5a5; }
+html.dark .text-primary-foreground.bg-blue-600 { color: white; }
+/* Preserve each speaker's hue while bringing darker labels above the canvas. */
+.speaker-label { color: var(--speaker-color); }
+html.dark .speaker-label { color: #cbd2dc; }
+@supports (color: color-mix(in srgb, red, white)) {
+  html.dark .speaker-label { color: color-mix(in srgb, var(--speaker-color) 54%, white); }
+}
+
+/* Calendar rows respond to the actual writing area, including sidebar changes. */
+.agenda { container-type: inline-size; }
+.agenda :is(button, summary, select):focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+.agenda-section { @apply mb-2 flex items-baseline gap-2 text-xs text-muted-foreground; }
+.agenda-section h2 { @apply text-sm font-semibold text-foreground; }
+.agenda-sheet { @apply overflow-hidden rounded-[14px] border bg-card; }
+.agenda-row { @apply flex items-center gap-3 px-4 motion-safe:transition-colors; }
+.agenda-row + .agenda-row { @apply border-t; }
+.agenda-row:hover { background: hsl(var(--muted) / .42); }
+.agenda-row[data-current=true] {
+  background: hsl(var(--ring) / .045);
+  box-shadow: inset 3px 0 hsl(var(--ring));
+}
+.agenda-info { @apply flex min-w-0 flex-1 items-center gap-4 rounded-lg py-3.5 text-left; }
+.agenda-time { @apply flex w-[5.75rem] shrink-0 flex-col whitespace-nowrap font-mono text-xs leading-5 tabular-nums text-muted-foreground; }
+.agenda-time time:first-child { @apply font-medium text-foreground; }
+.agenda-title { @apply line-clamp-2 break-words text-[15px] font-medium leading-5 text-foreground; }
+.agenda-caption { @apply mt-0.5 block truncate text-xs leading-5 text-muted-foreground empty:hidden; }
+.agenda-actions { @apply flex shrink-0 items-center gap-1.5; }
+.agenda-action { @apply inline-flex min-h-8 items-center justify-center gap-1.5 rounded-full border bg-card px-3 text-xs font-medium text-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 motion-safe:transition-colors; }
+.agenda-action[data-primary=true] { @apply border-transparent bg-primary text-primary-foreground; }
+.agenda-action[data-primary=true]:hover:enabled { @apply bg-ring text-background; }
+@container (max-width: 630px) {
+  .agenda-row { @apply gap-2 px-3; }
+  .agenda-info { @apply gap-2; }
+  .agenda-updated, .agenda-actions .agenda-action:not([data-primary=true]) span { display:none; }
+  .agenda-actions .agenda-action:not([data-primary=true]) { width: 34px; padding: 0; }
+}
+@container (max-width: 480px) {
+  .agenda-info { @apply flex-col items-start gap-0.5; }
+  .agenda-info > span { max-width: 100%; }
+  .agenda-time { @apply w-auto flex-row gap-1; }
+  .agenda-time time + time::before { content: '– '; }
+  .agenda-actions { @apply flex-col-reverse items-end; }
+  .agenda-actions .agenda-action { @apply my-0.5; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .agenda-reveal { animation: fade-in 150ms ease-out; }
+}

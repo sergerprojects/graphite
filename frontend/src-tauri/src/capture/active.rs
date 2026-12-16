@@ -5,6 +5,7 @@
 //!   names are scrambled and change, so we start from the names seen in other tools and
 //!   also *learn* the marker: a class that is on exactly one tile whenever it is present
 //!   and has been seen on at least two different tiles.
+//! - Slack Desktop: a profile tile contains an active-speaker overlay.
 //! - Zoom: a tile's accessibility description ends ", active speaker".
 //! - Microsoft Teams: the speaking tile carries the class `vdi-frame-occlusion`.
 //!
@@ -371,30 +372,116 @@ fn first_text(n: &Node) -> Option<String> {
     n.children.iter().find_map(first_text)
 }
 
-/// Teams: tiles carrying `vdi-frame-occlusion`. The name comes from the tile's own
-/// description ("Name, Unmuted, ...") or its first label.
-pub fn teams_speaking(window: &Node) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    window.walk(&mut |n| {
-        if n.dom_classes.iter().any(|c| c == TEAMS_MARKER) {
-            let from_desc = [&n.desc, &n.title]
-                .iter()
-                .filter(|s| !s.is_empty())
-                .find_map(|s| s.split(',').next().map(str::trim).filter(|x| plausible_name(x)).map(String::from));
-            if let Some(name) = from_desc.or_else(|| first_text(n)) {
-                let name = name.replace("(Guest)", "").replace("(Unverified)", "").trim().to_string();
-                if !name.is_empty() && !out.contains(&name) {
-                    out.push(name);
-                }
-            }
+/// Slack duplicates tiles in its offscreen grid. Only the active overlay
+/// denotes speech. An unmuted microphone alone says nothing about it.
+pub fn slack_observation(window: &Node) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut speaking, mut roster, mut own) = (Vec::new(), Vec::new(), Vec::new());
+    window.walk(&mut |tile| {
+        if !tile.dom_classes.iter().any(|c| c == "p-huddle_peer_tile") { return; }
+        let Some(name) = [&tile.desc, &tile.title].into_iter().find_map(|text| {
+            let rest = text.trim().strip_prefix("View ")?;
+            rest.strip_suffix("'s profile").or_else(|| rest.strip_suffix("’s profile"))
+                .map(str::trim).filter(|name| plausible_name(name))
+        }).map(str::to_owned) else { return };
+        let mut classes = HashSet::new();
+        all_classes(tile, &mut classes);
+        if classes.contains("flipped") && classes.contains("p-huddle_peer_tile__video") {
+            if !own.contains(&name) { own.push(name); }
+            return;
+        }
+        if !roster.contains(&name) { roster.push(name.clone()); }
+        if classes.contains("p-huddle_peer_tile__overlay--active_speaker")
+            && !classes.contains("p-huddle_peer_tile__name_overlay--muted") && !speaking.contains(&name) {
+            speaking.push(name);
         }
     });
-    out
+    roster.retain(|n| !own.contains(n));
+    speaking.retain(|n| !own.contains(n));
+    (speaking, roster, own)
+}
+
+/// Teams Desktop puts the speaking border on an unlabeled child of the
+/// participant menu item. Keep that association local to the tile, including
+/// when two borders are visible during a handoff.
+pub fn teams_observation(window: &Node) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut speaking = Vec::new();
+    let mut roster = Vec::new();
+    let mut own = Vec::new();
+    let marked = |n: &Node| n.dom_classes.iter().any(|c| c == TEAMS_MARKER);
+    window.walk(&mut |n| {
+        let label = if n.desc.is_empty() { &n.title } else { &n.desc };
+        let tile = n.role == "AXMenuItem" && label.contains(", ")
+            && (label.contains("Context menu is available") || label.contains("Has context menu")
+                || label.contains("video is on") || label.contains("video is off"));
+        if !tile && !marked(n) { return; }
+        let is_self = label.starts_with("Myself ");
+        let raw = label.split(',').nth(usize::from(is_self)).unwrap_or("").trim();
+        let Some(name) = plausible_name(raw).then(|| raw.to_owned())
+            .or_else(|| first_text(n)) else { return };
+        let name = name.replace("(Guest)", "").replace("(Unverified)", "").trim().to_owned();
+        if !plausible_name(&name) { return; }
+        if is_self {
+            if !own.contains(&name) { own.push(name); }
+            return;
+        }
+        if !roster.contains(&name) { roster.push(name.clone()); }
+        if (marked(n) || n.children.iter().any(&marked))
+            && !label.split(',').any(|part| part.trim().eq_ignore_ascii_case("muted"))
+            && !speaking.contains(&name) {
+            speaking.push(name);
+        }
+    });
+    (speaking, roster, own)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn peer(name: &str, flags: &[&str]) -> Node {
+        Node {
+            title: format!("View {name}'s profile"),
+            dom_classes: vec!["p-huddle_peer_tile".into()],
+            children: vec![Node {
+                dom_classes: flags.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    const ACTIVE: &str = "p-huddle_peer_tile__overlay--active_speaker";
+
+    #[test]
+    fn slack_one_to_one_requires_a_speaking_marker_and_skips_own_video() {
+        let me = peer("Alex Lee", &["flipped", "p-huddle_peer_tile__video", ACTIVE]);
+        let other = peer("Robin Fox", &["p-huddle_peer_tile__name_overlay--unmuted"]);
+        let mut grid = Node { children: vec![me, other], ..Default::default() };
+        let (speaking, roster, own) = slack_observation(&grid);
+        assert!(speaking.is_empty());
+        assert_eq!(roster, ["Robin Fox"]);
+        assert_eq!(own, ["Alex Lee"]);
+        grid.children[1] = peer("Robin Fox", &[ACTIVE]);
+        assert_eq!(slack_observation(&grid).0, ["Robin Fox"]);
+    }
+
+    #[test]
+    fn slack_group_follows_handoffs_deduplicates_grid_and_preserves_overlap() {
+        let first = peer("Taylor Day", &[ACTIVE]);
+        let mut grid = Node {
+            children: vec![first.clone(), first, peer("Sam Rivera", &[]),
+                peer("Lee Park", &[ACTIVE, "p-huddle_peer_tile__name_overlay--muted"])],
+            ..Default::default()
+        };
+        assert_eq!(slack_observation(&grid).0, ["Taylor Day"]);
+        assert_eq!(slack_observation(&grid).1.len(), 3);
+        grid.children[2] = peer("Sam Rivera", &[ACTIVE]);
+        assert_eq!(slack_observation(&grid).0, ["Taylor Day", "Sam Rivera"]);
+        grid.children.drain(..2);
+        assert_eq!(slack_observation(&grid).0, ["Sam Rivera"]);
+        grid.children[0].title = "More actions".into();
+        assert!(slack_observation(&grid).0.is_empty());
+    }
 
     fn small_tile(x: f64, y: f64) -> Tile {
         Tile { name: "Alex Morgan".into(), is_self: false, classes: HashSet::new(), area: 110.0 * 75.0, rect: [x, y, 110.0, 75.0] }
@@ -692,6 +779,32 @@ mod tests {
     }
 
     #[test]
+    fn teams_matches_blank_border_to_its_own_tile_and_excludes_muted_and_self() {
+        let tile = |name: &str, active: bool| Node {
+            role: "AXMenuItem".into(),
+            desc: format!("{name}, Context menu is available"),
+            children: if active {
+                vec![Node { dom_classes: vec![TEAMS_MARKER.into()], ..Default::default() }]
+            } else { vec![] },
+            ..Default::default()
+        };
+        let mut w = Node { children: vec![
+            tile("Myself video, Alex Rivera, Unmuted", true),
+            tile("Taylor (Guest), video is on", true),
+            tile("Morgan, muted", true),
+            tile("Casey", false),
+        ], ..Default::default() };
+        let (speaking, roster, own) = teams_observation(&w);
+        assert_eq!(speaking, ["Taylor"]);
+        assert_eq!(roster, ["Taylor", "Morgan", "Casey"]);
+        assert_eq!(own, ["Alex Rivera"]);
+        w.children[3] = tile("Casey", true);
+        assert_eq!(teams_observation(&w).0, ["Taylor", "Casey"]);
+        w.children[1].children.clear();
+        assert_eq!(teams_observation(&w).0, ["Casey"]);
+    }
+
+    #[test]
     fn teams_reads_the_speaking_class() {
         let tile = Node {
             role: "AXGroup".into(),
@@ -700,6 +813,6 @@ mod tests {
             ..Default::default()
         };
         let w = Node { role: "AXWindow".into(), children: vec![tile], ..Default::default() };
-        assert_eq!(teams_speaking(&w), vec!["Alex Rivera".to_string()]);
+        assert_eq!(teams_observation(&w).0, vec!["Alex Rivera".to_string()]);
     }
 }

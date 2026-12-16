@@ -12,7 +12,7 @@ const MainContent: React.FC<MainContentProps> = ({ children }) => {
 
   return (
     <main
-      className={`flex-1 min-w-0 overflow-hidden transition-all duration-300 ${
+      className={`flex-1 min-w-0 overflow-hidden motion-safe:transition-[margin-left] duration-150 ease-out ${
         isCollapsed ? 'ml-16' : 'ml-64'
       }`}
     >

@@ -425,7 +425,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                             disabled={isPausing || isResuming || isStopping}
                             className={`w-9 h-9 flex items-center justify-center ${isPausing || isResuming || isStopping
                               ? 'bg-gray-200 border-2 border-gray-300 text-gray-400'
-                              : 'bg-white border-2 border-gray-300 text-gray-600 hover:border-gray-400 hover:bg-gray-50'
+                              : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
                               } rounded-full transition-colors relative`}
                           >
                             {isPaused ? <Play size={16} /> : <Pause size={16} />}
@@ -451,7 +451,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                             type="button"
                             aria-label="Stop recording"
                             disabled={isStopping || isPausing || isResuming || isStartingRecording}
-                            className={`flex h-9 items-center justify-center gap-1.5 px-3 text-sm font-medium ${isStopping || isPausing || isResuming || isStartingRecording ? 'bg-gray-400' : 'bg-red-500 hover:bg-red-600'
+                            className={`flex h-9 items-center justify-center gap-1.5 px-3 text-sm font-medium ${isStopping || isPausing || isResuming || isStartingRecording ? 'bg-gray-400' : 'bg-red-600 hover:bg-red-700'
                               } rounded-full text-white transition-colors relative`}
                           >
                             <Square size={14} aria-hidden />
@@ -470,7 +470,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                     </>
                   )}
 
-                  <div aria-hidden="true" className={isRecording ? 'hidden items-center gap-1 px-1 sm:flex' : 'mx-4 flex items-center gap-1'}>
+                  <div data-audio-meter="" aria-hidden="true" className={isRecording ? 'hidden items-center gap-1 px-1 sm:flex' : 'mx-4 flex items-center gap-1'}>
                     {barHeights.map((height, index) => (
                       <div
                         key={index}

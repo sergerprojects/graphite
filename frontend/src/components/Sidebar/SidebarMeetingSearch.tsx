@@ -1,6 +1,7 @@
 'use client';
 
 import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { usePlatform } from '@/hooks/usePlatform';
 import { File, Search, X } from 'lucide-react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { type CurrentMeeting, type TranscriptSearchResult, useSidebar } from './SidebarProvider';
@@ -20,7 +21,8 @@ export function findSidebarMeetingMatches(
 }
 
 export function SidebarMeetingSearch({ onSelect }: { onSelect: (meeting: CurrentMeeting) => void }) {
-  const { meetings, searchTranscripts } = useSidebar();
+  const { meetings, searchTranscripts, isCollapsed } = useSidebar();
+  const shortcut = usePlatform() === 'macos' ? '⌘F' : 'Ctrl F';
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState('');
   const [answer, setAnswer] = useState<{ query: string; results: TranscriptSearchResult[] } | null>(null);
@@ -43,6 +45,18 @@ export function SidebarMeetingSearch({ onSelect }: { onSelect: (meeting: Current
       clearTimeout(timer);
     };
   }, [open, query, searchTranscripts]);
+
+  useEffect(() => {
+    const find = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'f') return;
+      if ((e.target as HTMLElement | null)?.closest?.('[role="dialog"]') && !open) return;
+      e.preventDefault();
+      if (open) inputRef.current?.select();
+      else setOpen(true);
+    };
+    window.addEventListener('keydown', find);
+    return () => window.removeEventListener('keydown', find);
+  }, [open]);
 
   function changeInput(value: string) {
     if (value.trim() !== query) setAnswer(null);
@@ -73,10 +87,15 @@ export function SidebarMeetingSearch({ onSelect }: { onSelect: (meeting: Current
         <button
           type="button"
           aria-label="Search meetings"
-          title="Search meetings"
-          className="grid h-8 w-7 shrink-0 place-items-center rounded-md text-gray-600 hover:bg-stone-100 hover:text-gray-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 data-[state=open]:bg-stone-100"
+          title={`Search meetings (${shortcut})`}
+          aria-keyshortcuts="Meta+F Control+F"
+          className={`flex h-8 items-center gap-2 ${isCollapsed ? 'w-7 justify-center' : 'mx-1 min-w-0 flex-1 px-2'} rounded-md text-gray-600 hover:bg-stone-100 hover:text-gray-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 data-[state=open]:bg-stone-100`}
         >
-          <Search className="h-4 w-4" aria-hidden />
+          <Search className="h-4 w-4 shrink-0" aria-hidden />
+          {!isCollapsed && <>
+            <span className="truncate text-sm">Search</span>
+            <kbd className="ml-auto shrink-0 rounded border border-stone-200 px-1 font-mono text-[11px]">{shortcut}</kbd>
+          </>}
         </button>
       </PopoverTrigger>
       <PopoverContent

@@ -2,6 +2,8 @@
 
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
+import { startFreshNote } from '@/lib/fresh-note';
+import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
 import { invoke } from '@tauri-apps/api/core';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
@@ -87,7 +89,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const summaryPollsRef = React.useRef(new Map<string, SummaryPoll>());
 
   // Use recording state from RecordingStateContext (single source of truth)
-  const { isRecording } = useRecordingState();
+  const { isRecording, isStartingRecording, isProcessing, isStopping, isSaving } = useRecordingState();
 
   const pathname = usePathname();
   const router = useRouter();
@@ -138,8 +140,15 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   ];
 
 
+  useEffect(() => {
+    try { setIsCollapsed(localStorage.getItem('graphite.sidebar.collapsed') !== 'false'); }
+    catch { /* Keep the compact rail when storage is unavailable. */ }
+  }, []);
+
   const toggleCollapse = () => {
-    setIsCollapsed(collapsed => !collapsed);
+    setIsCollapsed(!isCollapsed);
+    try { localStorage.setItem('graphite.sidebar.collapsed', String(!isCollapsed)); }
+    catch { /* Keep the choice for this session. */ }
   };
 
   // Update current meeting when on home page
@@ -155,25 +164,18 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
     setSidebarItems(baseItems);
   }, [meetings]);
 
-  // Function to handle recording toggle from sidebar
-  const handleRecordingToggle = () => {
-    if (!isRecording) {
-      // Check if already on home page
-      if (pathname === '/') {
-        // Already on home - trigger recording directly via custom event
-        console.log('Triggering recording from sidebar (already on home page)');
-        window.dispatchEvent(new CustomEvent('start-recording-from-sidebar'));
-      } else {
-        // Not on home - navigate and use auto-start mechanism
-        console.log('Navigating to home page with auto-start flag');
-        sessionStorage.setItem('autoStartRecording', 'true');
-        router.push('/');
-      }
-
-      // Track recording initiation from sidebar
+  const preparing = React.useRef(false);
+  const handleRecordingToggle = async () => {
+    if (preparing.current || isRecording || isStartingRecording || isProcessing || isStopping || isSaving) return;
+    preparing.current = true;
+    try {
+      await startFreshNote(pathname, () => router.push('/'));
       Analytics.trackButtonClick('start_recording', 'sidebar');
+    } catch {
+      toast.error('Couldn’t start a new note. Try again.');
+    } finally {
+      preparing.current = false;
     }
-    // The actual recording start/stop is handled in the Home component
   };
 
   const searchTranscripts = React.useCallback(async (query: string) => {

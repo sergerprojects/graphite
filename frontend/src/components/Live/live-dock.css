@@ -1,0 +1,74 @@
+/* Size the dock against the space left by the sidebar, not the full window. */
+.live-workspace {
+  container: live / size;
+  min-width: 0;
+  --live-ink: #86133a;
+  --live-tint: #fbf1f4;
+}
+.dark .live-workspace {
+  --live-ink: #e48fa6;
+  --live-tint: #3b2633;
+}
+.live-dock {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "audio question ask";
+  gap: .5rem;
+  align-items: start;
+}
+.live-audio { grid-area: audio; }
+.live-question { grid-area: question; }
+.live-ask-toggle { grid-area: ask; }
+.live-dock button:focus-visible, .live-drawer button:focus-visible {
+  outline: 2px solid var(--live-ink);
+  outline-offset: -2px;
+}
+.live-dock button[aria-expanded="true"], .live-drawer [aria-label="Quick questions"] button:enabled:hover {
+  background: var(--live-tint);
+  color: var(--live-ink);
+}
+.live-question:focus-within {
+  border-color: var(--live-ink);
+  box-shadow: 0 0 0 2px var(--live-tint);
+}
+.live-drawer {
+  height: min(42dvh, 24rem);
+  height: min(43cqh, 24rem);
+}
+.live-transcript-label { display: none; }
+@container live (min-width: 740px) {
+  .live-transcript-label { display: inline; }
+}
+@container live (max-width: 624px) {
+  .live-dock {
+    grid-template-columns: minmax(0,1fr) auto;
+    grid-template-areas: "question question" "audio ask";
+    align-items: center;
+  }
+  .live-audio { justify-self: start; }
+  .live-audio [data-audio-meter] { display: none; }
+}
+@container live (max-width: 340px) {
+  .live-ask-toggle > svg { display: none; }
+  .live-dock { gap: 4px; }
+  .live-ask-toggle { padding-inline: 6px; font-size: 12px; }
+}
+@container live (max-width: 288px) {
+  .live-audio > button { padding-inline: 2px; }
+  .live-audio button[aria-label="Stop recording"] { padding-inline: 6px; }
+  .live-ask-toggle { padding-inline: 4px; }
+}
+@container live (max-height: 470px) {
+  .live-drawer [aria-label="Quick questions"] { max-height: 1.75rem; }
+  .live-question-info { max-height: 3.25rem; overflow-y: auto; }
+  .live-drawer .live-chat-heading { display: none; }
+  .live-drawer { height: min(42cqh, max(6rem, 100cqh - 12rem)); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .live-drawer { animation: reveal-live-panel 160ms ease-out; }
+  .live-question, .live-ask-toggle { transition: background-color 140ms, border-color 140ms, box-shadow 140ms; }
+  @keyframes reveal-live-panel {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+}

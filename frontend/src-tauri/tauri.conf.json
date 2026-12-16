@@ -2,7 +2,7 @@
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
     "productName": "Graphite",
     "mainBinaryName": "graphite",
-    "version": "0.9.54",
+    "version": "0.9.55",
     "identifier": "com.graphite.ai",
     "build": {
         "frontendDist": "../out",
@@ -18,7 +18,6 @@
                 "height": 700,
                 "resizable": true,
                 "fullscreen": false,
-                "theme": "Light",
                 "decorations": true
             }
         ],
@@ -60,6 +59,7 @@
                         "core:event:default",
                         "core:window:default",
                         "core:app:default",
+                        "core:app:allow-set-app-theme",
                         "core:resources:default",
                         "core:menu:default",
                         "core:tray:default",

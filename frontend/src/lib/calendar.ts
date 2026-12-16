@@ -50,6 +50,8 @@ export const CALENDAR_ADHOC_CALL_EVENT = 'calendar-adhoc-call';
 export type CalendarRecordMode = 'off' | 'prompt' | 'auto';
 
 // sessionStorage key read by useRecordingStart to name the next recording.
+export const FRESH_START_KEY = 'graphiteFreshStart';
+export const LINK_DISMISSED_KEY = 'graphiteLinkDismissed';
 const CALENDAR_TITLE_KEY = 'calendarMeetingTitle';
 const CALENDAR_TITLE_MAX_AGE_MS = 2 * 60 * 1000;
 
@@ -140,7 +142,15 @@ export function startRecordingWithTitle(
   pathname: string | null,
   navigateHome: () => void
 ): void {
-  sessionStorage.setItem(CALENDAR_TITLE_KEY, JSON.stringify({ title, at: Date.now() }));
+  sessionStorage.removeItem(LINK_DISMISSED_KEY);
+  if (title) {
+    sessionStorage.removeItem(FRESH_START_KEY);
+    sessionStorage.setItem(CALENDAR_TITLE_KEY, JSON.stringify({ title, at: Date.now() }));
+  } else {
+    sessionStorage.setItem(FRESH_START_KEY, String(Date.now()));
+    sessionStorage.removeItem(CALENDAR_TITLE_KEY);
+  }
+  sessionStorage.removeItem('autoStartRecording');
 
   if (pathname === '/') {
     window.dispatchEvent(new CustomEvent('start-recording-from-sidebar'));

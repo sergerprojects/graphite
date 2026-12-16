@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Calendar as CalendarIcon, ChevronDown, Users, Video } from 'lucide-react';
 import { CalendarEvent } from '@/lib/calendar';
 import { openExternal } from '@/lib/chat';
+import { CalendarLink } from '@/components/Calendar/CalendarLink';
 import { FolderChip } from '@/components/Folders/FolderChip';
 
 function initials(name: string) {
@@ -30,7 +31,7 @@ interface Props {
   event: CalendarEvent | null;
   /** Other meetings on the calendar right now: lets you fix a wrong guess. */
   choices?: CalendarEvent[];
-  onPick?: (event: CalendarEvent) => void;
+  onPick?: (event: CalendarEvent) => Promise<void>;
 }
 
 /** Meeting title, direct call access, and calendar details. */
@@ -79,21 +80,23 @@ export function MeetingHeader({ title, onTitleChange, event, choices = [], onPic
             <Video className="h-3.5 w-3.5" /> Join meeting
           </button>
         )}
-        <button className={chip} onClick={() => (event || choices.length > 0) && setOpen(o => !o)} aria-expanded={open}>
+        <button className={chip} disabled={!event && !choices.length} onClick={() => setOpen(o => !o)} aria-expanded={open}>
           <CalendarIcon className="h-3.5 w-3.5" />
-          Today
+          {start ? fmtTime(start) + ' – ' + fmtTime(end!) : 'Today'}
+          {(event || choices.length > 0) && <ChevronDown aria-hidden className={`h-3 w-3 motion-safe:transition-transform ${open ? 'rotate-180' : ''}`} />}
         </button>
         {event && event.attendees.length > 0 && (
-          <button className={chip} onClick={() => setOpen(o => !o)} aria-expanded={open}>
+          <button className={chip} aria-label={`View ${event.attendees.length} invitees`} onClick={() => setOpen(o => !o)} aria-expanded={open}>
             <Users className="h-3.5 w-3.5" />
             {event.attendees.length}
           </button>
         )}
         <FolderChip meetingId={null} />
+        {!event && onPick && <CalendarLink choices={choices} onLink={onPick} />}
       </div>
 
       {open && !event && choices.length > 0 && (
-        <div className="absolute left-0 top-full z-30 mt-2 w-[420px] rounded-2xl border border-gray-200 bg-white p-4 shadow-xl">
+        <div className="mt-2 w-full max-w-[420px] rounded-2xl border border-gray-200 bg-white p-4 shadow-sm">
           <div className="mb-2 text-xs font-medium text-gray-400">Which meeting is this?</div>
           {choices.map(c => (
             <button key={c.id} onClick={() => { onPick?.(c); setOpen(false); }} className="block w-full rounded-lg px-2 py-2 text-left text-sm text-gray-900 hover:bg-gray-50">
@@ -105,7 +108,7 @@ export function MeetingHeader({ title, onTitleChange, event, choices = [], onPic
       )}
 
       {open && event && (
-        <div className="absolute left-0 top-full z-30 mt-2 w-[420px] rounded-2xl border border-gray-200 bg-white p-4 shadow-xl">
+        <div className="mt-2 w-full max-w-[420px] rounded-2xl border border-gray-200 bg-white p-4 shadow-sm">
           <div className="flex items-start gap-3">
             <span className="mt-1.5 h-3 w-3 shrink-0 rounded-sm bg-rose-900" />
             <div className="min-w-0 flex-1">

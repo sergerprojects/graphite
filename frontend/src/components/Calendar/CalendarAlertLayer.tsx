@@ -1,5 +1,6 @@
 'use client';
 
+import { useColorScheme } from '@/lib/appearance';
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Toaster, toast } from 'sonner';
@@ -44,6 +45,7 @@ export function createCalendarAlertHosts() {
 const CalendarAlertHosts = createContext<ReturnType<typeof createCalendarAlertHosts> | null>(null);
 
 export function CalendarAlertLayer({ children }: { children: ReactNode }) {
+  const scheme = useColorScheme();
   const [hosts] = useState(createCalendarAlertHosts);
   const [viewport, setViewport] = useState<HTMLElement | null>(null);
 
@@ -61,7 +63,7 @@ export function CalendarAlertLayer({ children }: { children: ReactNode }) {
       <div ref={hosts.setFallback} />
       {viewport && createPortal(
         <>
-          <Toaster
+          <Toaster theme={scheme}
             id={CALENDAR_TOASTER_ID}
             position="top-right"
             hotkey={CALENDAR_HOTKEY}

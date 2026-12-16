@@ -13,7 +13,7 @@ import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
 
 import { parseSummaryContent, readSummaryMetadata } from '@/lib/summary-content';
-import { buildSummaryTranscriptPayload, fetchSavedSummaryTranscripts, resolveSummaryLanguage } from '@/lib/saved-summary';
+import { savedMeetingPayload, fetchSavedSummaryTranscripts, resolveSummaryLanguage } from '@/lib/saved-summary';
 
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
@@ -31,6 +31,7 @@ interface UseSummaryGenerationProps {
   meeting: {
     id: string;
     created_at: string;
+    folder_path?: string | null;
   };
   transcripts: Transcript[];
   modelConfig: ModelConfig;
@@ -349,15 +350,15 @@ export function useSummaryGeneration({
     updateMeetingTitle,
   ]);
 
-  const fetchAllTranscripts = useCallback(async (meetingId: string): Promise<Transcript[]> => {
+  const fetchPayload = useCallback(async (meetingId: string) => {
     try {
-      return await fetchSavedSummaryTranscripts(meetingId);
+      return await savedMeetingPayload(await fetchSavedSummaryTranscripts(meetingId), meeting.folder_path);
     } catch (error) {
       console.error('Failed to fetch all transcripts:', error);
       toast.error('Failed to fetch transcripts for summary generation');
-      return [];
+      return null;
     }
-  }, []);
+  }, [meeting.folder_path]);
 
   const showPreflightError = useCallback((message: string) => {
     setSummaryError(message);
@@ -370,8 +371,9 @@ export function useSummaryGeneration({
       toast.info('Loading model configuration, please wait...');
       return;
     }
-    const allTranscripts = await fetchAllTranscripts(meeting.id);
-    if (!allTranscripts.length) {
+    const payload = await fetchPayload(meeting.id);
+    if (!payload) return;
+    if (!payload.transcriptText) {
       showPreflightError('No transcripts available for summary');
       return;
     }
@@ -409,12 +411,12 @@ export function useSummaryGeneration({
     }
 
     await processSummary({
-      ...buildSummaryTranscriptPayload(allTranscripts),
+      ...payload,
       customPrompt,
       isRegeneration,
     });
   }, [
-    fetchAllTranscripts,
+    fetchPayload,
     isModelConfigLoading,
     meeting.id,
     modelConfig,
@@ -425,19 +427,20 @@ export function useSummaryGeneration({
 
   // Public API: Regenerate summary from the current saved transcript
   const handleRegenerateSummary = useCallback(async () => {
-    const allTranscripts = await fetchAllTranscripts(meeting.id);
+    const payload = await fetchPayload(meeting.id);
+    if (!payload) return;
 
-    if (!allTranscripts.length) {
+    if (!payload.transcriptText) {
       console.error('No transcripts available for regeneration');
       toast.error('No transcripts available for summary regeneration');
       return;
     }
 
     await processSummary({
-      ...buildSummaryTranscriptPayload(allTranscripts),
+      ...payload,
       isRegeneration: true
     });
-  }, [meeting.id, fetchAllTranscripts, processSummary]);
+  }, [meeting.id, fetchPayload, processSummary]);
 
   // Public API: Stop ongoing summary generation
   const handleStopGeneration = useCallback(async () => {

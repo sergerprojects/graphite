@@ -87,6 +87,7 @@ impl Node {
 pub enum CallApp {
     Zoom,
     Teams,
+    Slack,
     /// Any Chromium browser (Google Meet runs in a tab).
     Chrome,
 }
@@ -107,9 +108,11 @@ impl CallApp {
             return false;
         }
         match self {
+            Self::Slack => path.ends_with("/Slack.app/Contents/MacOS/Slack"),
             Self::Zoom => path.ends_with("/zoom.us.app/Contents/MacOS/zoom.us"),
             Self::Teams => {
                 path.ends_with("/MSTeams.app/Contents/MacOS/MSTeams")
+                    || path.ends_with("/Microsoft Teams.app/Contents/MacOS/MSTeams")
                     || path.ends_with("/Microsoft Teams.app/Contents/MacOS/Teams")
                     || path.ends_with("/Microsoft Teams (work or school).app/Contents/MacOS/MSTeams")
             }
@@ -126,7 +129,7 @@ impl CallApp {
 #[cfg(target_os = "macos")]
 pub use mac::{find_pid, snapshot_app, snapshot_windows, Limits};
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{chrome_tabs, find_pids, ChromeTab};
+pub(crate) use mac::{huddle_windows, chrome_tabs, find_pids, ChromeTab};
 
 /// No accessibility reader off macOS yet: the readers find no call app and the capture
 /// loops idle. (A Windows UI Automation reader would replace this.)
@@ -607,6 +610,55 @@ mod mac {
         Some(())
     }
 
+    // Slack uses the same window title for a DM and its Huddle. Read
+    // structure only, fetching labels exclusively on participant tiles.
+    pub(crate) fn huddle_windows() -> Vec<Node> {
+        let Some(pid) = find_pid(CallApp::Slack) else { return vec![] };
+        // SAFETY: app owns its reference throughout window traversal.
+        let app = Cf(unsafe { AXUIElementCreateApplication(pid) });
+        if app.0.is_null() { return vec![]; }
+        unsafe { AXUIElementSetMessagingTimeout(app.0, 0.10) };
+        let Some(list) = copy_attr(app.0, &cfstr("AXWindows")) else { return vec![] };
+        let attrs = Attrs::new();
+        let start = Instant::now();
+        let mut windows = Vec::new();
+        for w in array_items(&list) {
+            let mut grid = Node::default();
+            let mut budget = 350;
+            scan_huddle(w, &attrs, 0, start, &mut budget, false, &mut grid);
+            if !grid.children.is_empty() { windows.push(grid); }
+        }
+        windows
+    }
+
+    fn scan_huddle(el: CFTypeRef, a: &Attrs, depth: usize, start: Instant, budget: &mut usize, in_call: bool, out: &mut Node) {
+        if depth > 42 || *budget == 0 || start.elapsed() > Duration::from_millis(350) { return; }
+        *budget -= 1;
+        let classes: Vec<_> = copy_attr(el, &a.dom_classes).map(|v| array_items(&v).into_iter()
+            .filter_map(string_of).collect()).unwrap_or_default();
+        let has = |key: &str| classes.iter().any(|c| c == key);
+        if classes.iter().any(|c| c.contains("thread") || c.contains("message") || c.contains("composer")) { return; }
+        let in_call = in_call || has("p-view_contents--huddle") || has("p-huddle_window_content");
+        if !in_call && (depth > 15 || has("p-view_contents")) { return; }
+        if in_call && has("p-huddle_peer_tile") {
+            let get = |key: &Cf| copy_attr(el,key).map(|v| text_of(v.0)).unwrap_or_default();
+            let mut tile = Node { title:get(&a.title), desc:get(&a.desc), dom_classes:classes, ..Default::default() };
+            if let Some(children) = copy_attr(el, &a.children) {
+                for child in array_items(&children) {
+                    scan_huddle(child,a,depth+1,start,budget,true,&mut tile);
+                }
+            }
+            out.children.push(tile);
+            return;
+        }
+        if out.dom_classes.iter().any(|c| c=="p-huddle_peer_tile") { out.dom_classes.extend(classes); }
+        if let Some(children) = copy_attr(el, &a.children) {
+            for child in array_items(&children) {
+                scan_huddle(child,a,depth+1,start,budget,in_call,out);
+            }
+        }
+    }
+
     /// Just the app's windows (no menu bar), one tree per window. Much lighter than
     /// `snapshot_app` for polling.
     pub fn snapshot_windows(pid: i32, wake_browser: bool, lim: &Limits) -> Vec<Node> {
@@ -670,7 +722,12 @@ mod tests {
         assert!(!CallApp::Chrome.matches_exe(
             "/private/var/folders/p7/x/X/com.google.Chrome.code_sign_clone/code_sign_clone.AKbn2u/Google Chrome.app.bundle/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
         ));
+        assert!(CallApp::Teams.matches_exe("/Applications/Microsoft Teams.app/Contents/MacOS/MSTeams"));
         assert!(CallApp::Teams.matches_exe("/Applications/Microsoft Teams.app/Contents/MacOS/Teams"));
+        assert!(CallApp::Teams.matches_exe("/Applications/Microsoft Teams (work or school).app/Contents/MacOS/MSTeams"));
+        assert!(CallApp::Teams.matches_exe("/Applications/MSTeams.app/Contents/MacOS/MSTeams"));
+        assert!(!CallApp::Teams.matches_exe("/Applications/Microsoft Teams.app/Contents/Helpers/MSTeams Helper.app/Contents/MacOS/MSTeams Helper"));
+        assert!(!CallApp::Teams.matches_exe("/Applications/Other.app/Contents/MacOS/MSTeams"));
         assert_eq!(CallApp::parse("Meet"), Some(CallApp::Chrome));
     }
 }

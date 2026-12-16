@@ -4,6 +4,7 @@ if (process.env.NEXT_PUBLIC_MOCK_TAURI && typeof window !== 'undefined') { requi
 
 import { AppShortcuts } from '@/components/AppShortcuts';
 import './globals.css'
+import { useApplyAppearance, useColorScheme } from '@/lib/appearance'
 import Sidebar from '@/components/Sidebar'
 import { SidebarProvider } from '@/components/Sidebar/SidebarProvider'
 import MainContent from '@/components/MainContent'
@@ -25,7 +26,6 @@ import { loadBetaFeatures } from '@/types/betaFeatures'
 import { DownloadProgressToastProvider } from '@/components/shared/DownloadProgressToast'
 import { CalendarMeetingPrompt } from '@/components/Calendar/CalendarMeetingPrompt'
 import { CalendarAlertLayer } from '@/components/Calendar/CalendarAlertLayer'
-import { RecordingChip } from '@/components/RecordingChip'
 import { UpdateNotice } from '@/components/UpdateNotice'
 import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcessingProvider'
 import { ImportAudioDialog, ImportDropOverlay } from '@/components/ImportAudio'
@@ -71,7 +71,9 @@ export default function RootLayout({
 }) {
   const pathname = usePathname()
   // The small floating "recording" window is its own page: no sidebar, no providers.
-  if (pathname?.startsWith('/indicator') || pathname?.startsWith('/meeting-alert')) {
+  const floating = !!(pathname?.startsWith('/indicator') || pathname?.startsWith('/meeting-alert'))
+  useApplyAppearance(!floating)
+  if (floating) {
     return (
       <html lang="en" style={{ background: 'transparent' }}>
         <head>
@@ -251,6 +253,7 @@ function AppShell({
     window.location.reload()
   }
 
+  const scheme = useColorScheme()
   return (
     <html lang="en">
       <head>
@@ -274,7 +277,6 @@ function AppShell({
 
                               {/* Calendar "meeting starting" record prompt (no-op when calendar is off) */}
                               {!showOnboarding && <CalendarMeetingPrompt />}
-                              {!showOnboarding && <RecordingChip />}
 
                               {/* Show onboarding or main app */}
                               {showOnboarding ? (
@@ -307,7 +309,7 @@ function AppShell({
         </AnalyticsProvider>
         </CalendarAlertLayer>
 
-        <Toaster position="bottom-center" richColors closeButton />
+        <Toaster theme={scheme} position="bottom-center" richColors closeButton />
       </body>
     </html>
   )

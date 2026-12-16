@@ -60,6 +60,8 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build the installer
+        env:
+          NEXT_PUBLIC_GRAPHITE_FEEDBACK_URL: ${{ vars.GRAPHITE_FEEDBACK_URL }}
         working-directory: frontend
         shell: bash
         # The installer is finished before Tauri asks for an updater signing key we don't have;

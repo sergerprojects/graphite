@@ -8,6 +8,7 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
+import { finishFreshNote, freshStart, isPlaceholderTitle } from '@/lib/fresh-note';
 import { finishContinuedRecording } from '@/lib/continue-meeting';
 import { applyPendingFolder } from '@/lib/folders';
 import { queueSavedRecordingSummary } from '@/lib/saved-summary';
@@ -257,7 +258,9 @@ export function useRecordingStop(
 
         try {
           const responseData = await storageService.saveMeeting(
-            savedMeetingName || meetingTitle || 'New Meeting',  // PREFER savedMeetingName (backend source)
+            freshStart() && !isPlaceholderTitle(meetingTitle)
+              ? meetingTitle.trim()
+              : savedMeetingName || meetingTitle || 'New Meeting',
             freshTranscripts,
             folderPath
           );
@@ -309,6 +312,7 @@ export function useRecordingStop(
           // list and the page only ever know the one meeting.
           const joinedInto = await finishContinuedRecording(meetingId);
           const openId = joinedInto ?? meetingId;
+          finishFreshNote(meetingId);
 
           // File the final meeting and queue its summary before navigation. The native
           // job keeps running even when the details page never opens.

@@ -9,7 +9,10 @@ export function rememberContinue(meetingId: string) {
   sessionStorage.setItem(KEY, JSON.stringify({ id: meetingId, at: Date.now() }));
 }
 
-/** The meeting the recording in progress will be added to, without consuming the memory. */
+export function clearContinue() {
+  sessionStorage.removeItem(KEY);
+}
+
 export function peekContinue(): string | null {
   try {
     const raw = sessionStorage.getItem(KEY);

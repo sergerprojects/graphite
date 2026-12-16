@@ -1,3 +1,4 @@
+const appearance = require('./appearance.cjs');
 /** @type {import('tailwindcss').Config} */
 module.exports = {
     darkMode: ['class'],
@@ -8,6 +9,7 @@ module.exports = {
   ],
   theme: {
   	extend: {
+      ...appearance.extend,
   		fontFamily: {
   			sans: ['var(--font-ui)'],
   			display: ['var(--font-display)'],
@@ -94,6 +96,7 @@ module.exports = {
   	}
   },
   plugins: [
+    appearance.plugin,
     require("tailwindcss-animate"),
     require("@tailwindcss/typography"),
     require("@tailwindcss/container-queries"),

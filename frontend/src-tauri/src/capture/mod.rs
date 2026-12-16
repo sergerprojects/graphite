@@ -157,7 +157,7 @@ pub async fn capture_speakers_test() -> Result<String, String> {
             std::thread::sleep(std::time::Duration::from_millis(600));
         }
         if !seen_call {
-            return Err("No call found. Open your Google Meet, Zoom or Teams call and try again.".to_string());
+            return Err("No call found. Open your Google Meet, Zoom, Teams or Slack Desktop Huddle window and try again.".to_string());
         }
         Ok(if heard.is_empty() {
             "Found the call, but nobody was marked as speaking in those 5 seconds. Talk, or ask someone to, and try again.".to_string()

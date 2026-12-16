@@ -2,7 +2,7 @@
 //! cloud project) or gcloud Application Default Credentials (Google API).
 //!
 //! - Knows upcoming meetings so the app can prompt to record (see `poller`).
-//! - Matches a finished recording to its calendar event and stores the event
+//! - Links a finished recording only to a chosen calendar event and stores the event
 //!   JSON on the meeting row + metadata.json.
 //!
 //! If credentials are missing/invalid the whole feature is silently off and
@@ -917,9 +917,80 @@ async fn canonicalize_saved_speaker_names(
     transaction.commit().await
 }
 
-/// Called after a meeting row is created. Attaches the prompt-started event
-/// (if recent) or the best window match. Renames the meeting if its title is
-/// still the auto default. Returns the new title when renamed.
+/// Suggestions use the actual recording start, never the later save time.
+#[tauri::command]
+pub async fn calendar_link_choices(
+    state: tauri::State<'_, crate::state::AppState>,
+    meeting_id: String,
+) -> Result<Vec<CalendarEvent>, String> {
+    saved_link_choices(state.db_manager.pool(), &meeting_id).await.map_err(|e| e.to_string())
+}
+
+async fn saved_link_choices(pool: &SqlitePool, meeting_id: &str) -> Result<Vec<CalendarEvent>, sqlx::Error> {
+    let folder: Option<String> = sqlx::query_scalar(
+        "SELECT folder_path FROM meetings WHERE id = ? AND calendar_event_json IS NULL AND folder_path IS NOT NULL",
+    )
+    .bind(meeting_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((started, _)) = folder.as_deref().filter(|p| !p.is_empty())
+        .and_then(|p| recording_window_from_metadata(Path::new(p))) else {
+        return Ok(vec![]);
+    };
+    Ok(STATE.upcoming.read().await.iter()
+        .filter(|e| e.bounds().is_some_and(|(start, end)| start <= started && started < end))
+        .cloned()
+        .collect())
+}
+
+/// Attach an explicitly selected invite to an independent saved note. Never consume
+/// the pending event of another recording, merge notes, or rewrite saved speakers.
+#[tauri::command]
+pub async fn calendar_attach_to_saved(
+    state: tauri::State<'_, crate::state::AppState>,
+    meeting_id: String,
+    event: CalendarEvent,
+) -> Result<String, String> {
+    link_saved_note(state.db_manager.pool(), &meeting_id, &event)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn link_saved_note(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    event: &CalendarEvent,
+) -> anyhow::Result<String> {
+    let event_json = serde_json::to_value(event)?;
+    let mut tx = pool.begin().await?;
+    let (mut title, folder): (String, Option<String>) = sqlx::query_as(
+        "UPDATE meetings SET calendar_event_json = ?, updated_at = ?
+         WHERE id = ? AND calendar_event_json IS NULL RETURNING title, folder_path",
+    )
+    .bind(event_json.to_string())
+    .bind(Utc::now())
+    .bind(meeting_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("This note is already linked or no longer exists."))?;
+    if is_default_title(&title) && !event.summary.trim().is_empty() {
+        title = event.summary.clone();
+        sqlx::query("UPDATE meetings SET title = ? WHERE id = ?")
+            .bind(&title).bind(meeting_id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE transcript_chunks SET meeting_name = ? WHERE meeting_id = ?")
+            .bind(&title).bind(meeting_id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    if let Some(folder) = folder.filter(|path| !path.is_empty()) {
+        if let Err(e) = write_event_to_metadata(Path::new(&folder), &event_json) {
+            log::warn!("Calendar: failed to write calendar_event to metadata.json: {e}");
+        }
+    }
+    Ok(title)
+}
+
+/// Only a chosen event can supply a title, attendees or speaker labels.
+/// Overlap with an invite is a suggestion, never consent to link the note.
 /// Never fails the save: all errors are logged and swallowed.
 pub async fn attach_to_saved_meeting(
     pool: &SqlitePool,
@@ -938,33 +1009,16 @@ pub async fn attach_to_saved_meeting(
     }
     let forced = STATE.attach_running.lock().await.take();
     let pending = STATE.pending.lock().await.take();
-    if forced.is_none() && pending.is_none() && client().await.is_none() {
-        return None;
-    }
-
     let folder = folder_path.map(Path::new);
-    let window = folder.and_then(recording_window_from_metadata);
-
-    let event = match pending {
-        _ if forced.is_some() => forced,
-        Some((event, clicked_at))
-            if window.map_or(true, |(start, _)| {
-                (start - clicked_at).num_seconds().abs() <= PENDING_MAX_AGE.num_seconds()
-            }) =>
-        {
-            Some(event)
+    let event = forced.or_else(|| {
+        let (event, clicked_at) = pending?;
+        if let Some((start, _)) = folder.and_then(recording_window_from_metadata) {
+            if (start - clicked_at).num_seconds().abs() > PENDING_MAX_AGE.num_seconds() {
+                return None;
+            }
         }
-        _ => match window {
-            Some((start, end)) => match fetch_events(start, end).await {
-                Ok(events) => best_match(&events, start, end),
-                Err(e) => {
-                    log::warn!("Calendar: window match failed for {}: {}", meeting_id, e);
-                    None
-                }
-            },
-            None => None,
-        },
-    }?;
+        Some(event)
+    })?;
 
     let event_json = serde_json::to_value(&event).ok()?;
     let event_str = event_json.to_string();
@@ -1402,19 +1456,17 @@ pub async fn calendar_attach_to_running(event: CalendarEvent) {
     *STATE.attach_running.lock().await = Some(event);
 }
 
-/// The calendar event for the recording in progress (the one it was started for,
-/// else the best match for right now), attendee names resolved. None when unsure.
+async fn chosen_recording_event() -> Option<CalendarEvent> {
+    if let Some(event) = STATE.attach_running.lock().await.clone() {
+        return Some(event);
+    }
+    STATE.pending.lock().await.as_ref().map(|(event, _)| event.clone())
+}
+
+/// Only return an explicitly linked event. Agenda suggestions are separate.
 #[tauri::command]
 pub async fn calendar_current_event() -> Option<CalendarEvent> {
-    let picked = STATE.attach_running.lock().await.clone();
-    let mut event = if let Some(e) = picked {
-        e
-    } else if let Some((e, _)) = STATE.pending.lock().await.as_ref() {
-        e.clone()
-    } else {
-        let upcoming = STATE.upcoming.read().await;
-        autorecord::matching_event(&upcoming, Utc::now())?.clone()
-    };
+    let mut event = chosen_recording_event().await?;
     for a in event.attendees.iter_mut() {
         if let Some(name) = people::lookup(&a.email) {
             a.name = name;
@@ -1423,28 +1475,14 @@ pub async fn calendar_current_event() -> Option<CalendarEvent> {
     Some(event)
 }
 
-/// Name to show instead of "Others" while recording a 1:1 (the recording's
-/// calendar event, else the single event happening right now). None when unsure.
+/// A 1:1 attendee is only a valid speaker hint after linking the event.
 #[tauri::command]
 pub async fn calendar_current_other_name() -> Option<String> {
-    if let Some((event, _)) = STATE.pending.lock().await.as_ref() {
-        return one_other_name(event);
-    }
-    let upcoming = STATE.upcoming.read().await;
-    // Same pick as auto-record, so the live label matches the recording's title.
-    autorecord::matching_event(&upcoming, Utc::now()).and_then(one_other_name)
+    one_other_name(&chosen_recording_event().await?)
 }
 
-/// How many other people are on the current meeting (you not counted), when the
-/// calendar event is known and lists you as an attendee. None when unsure.
 pub async fn current_other_count() -> Option<usize> {
-    let event = if let Some((event, _)) = STATE.pending.lock().await.as_ref() {
-        event.clone()
-    } else {
-        let upcoming = STATE.upcoming.read().await;
-        autorecord::matching_event(&upcoming, Utc::now())?.clone()
-    };
-    other_count(&event)
+    other_count(&chosen_recording_event().await?)
 }
 
 pub fn other_count(event: &CalendarEvent) -> Option<usize> {
@@ -1480,6 +1518,7 @@ pub async fn calendar_set_pending_event(event: Option<CalendarEvent>) {
     if let Some(e) = &event {
         STATE.excluded.lock().await.insert(e.id.clone());
     }
+    *STATE.attach_running.lock().await = None;
     *STATE.pending.lock().await = event.map(|e| (e, Utc::now()));
 }
 
@@ -1509,6 +1548,53 @@ mod tests {
             "end": {"dateTime": end},
             "organizer": {"email": "boss@example.com"},
         })
+    }
+
+    #[tokio::test]
+    async fn overlapping_invite_only_becomes_context_by_explicit_choice() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT, updated_at TEXT, folder_path TEXT, calendar_event_json TEXT);
+            CREATE TABLE transcripts (meeting_id TEXT, speaker TEXT);
+            CREATE TABLE transcript_chunks (meeting_id TEXT, meeting_name TEXT);
+            INSERT INTO transcripts VALUES ('note', 'Others')")
+            .execute(&pool).await.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("metadata.json");
+        let start = Utc::now();
+        let mut raw = timed("invite", &start.to_rfc3339(), &(start + Duration::minutes(30)).to_rfc3339());
+        raw["attendees"] = json!([{"email":"me@example.com","self":true},{"email":"iris@example.com","displayName":"Iris"}]);
+        let invite = parse_event(&raw).unwrap();
+        let mut ended = invite.clone();
+        ended.start = (start - Duration::minutes(30)).to_rfc3339();
+        ended.end = start.to_rfc3339();
+        *STATE.upcoming.write().await = vec![ended, invite.clone()];
+        std::fs::write(&path, json!({"created_at":start}).to_string()).unwrap();
+        sqlx::query("INSERT INTO meetings (id,title,folder_path) VALUES ('note','Custom',?),('other','Meeting 01_01_26_11_00_00',NULL)")
+            .bind(folder.path().to_str()).execute(&pool).await.unwrap();
+
+        calendar_set_pending_event(Some(invite.clone())).await;
+        assert_eq!(calendar_current_other_name().await.as_deref(), Some("Iris"));
+        calendar_attach_to_running(invite.clone()).await;
+        calendar_set_pending_event(None).await;
+        assert!(calendar_current_event().await.is_none());
+        assert!(calendar_current_other_name().await.is_none());
+        assert_eq!(current_other_count().await, None);
+        assert_eq!(attach_to_saved_meeting(&pool, "note", "Custom", folder.path().to_str()).await, None);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("calendar_event"));
+        assert_eq!(saved_link_choices(&pool, "note").await.unwrap(), vec![invite.clone()]);
+
+        calendar_attach_to_running(invite.clone()).await;
+        assert_eq!(current_other_count().await, Some(1));
+        assert_eq!(link_saved_note(&pool, "note", &invite).await.unwrap(), "Custom");
+        assert!(link_saved_note(&pool, "note", &invite).await.is_err());
+        assert!(saved_link_choices(&pool, "note").await.unwrap().is_empty());
+        let metadata: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(metadata["calendar_event"]["id"], "invite");
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT speaker FROM transcripts").fetch_one(&pool).await.unwrap(), "Others");
+        assert_eq!(attach_to_saved_meeting(&pool, "other", "Meeting 01_01_26_11_00_00", None).await, Some(invite.summary));
+        STATE.upcoming.write().await.clear();
+        STATE.excluded.lock().await.remove("invite");
     }
 
     fn fictional_week(raw: Vec<Value>) -> FetchedWeek {

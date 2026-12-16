@@ -3,9 +3,11 @@
 import React, { useState, useEffect } from 'react';
 import Image from 'next/image';
 import { getVersion } from '@tauri-apps/api/app';
-import { ChevronDown, ChevronRight, File, Settings, PanelLeftClose, PanelLeftOpen, Calendar, Home, Trash2, Mic, Square, Plus, Pencil, NotebookPen, Upload } from 'lucide-react';
+import { MergeMeetingsDialog, useMergeDrag } from "./MergeMeetingsDialog";
+import { Merge, Ellipsis, FileText, Settings, PanelLeftClose, PanelLeftOpen, Home, Trash2, Mic, AudioLines, Pencil, NotebookPen, Upload } from 'lucide-react';
 import { useRouter, usePathname } from 'next/navigation';
 import { useSidebar } from './SidebarProvider';
+import { FeedbackLink } from './FeedbackLink';
 import { SidebarMeetingSearch } from './SidebarMeetingSearch';
 import { SidebarUpdateBadge } from '@/components/UpdateNotice';
 import type { CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
@@ -20,7 +22,7 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { FolderBar } from '@/components/Folders/FolderBar';
-import { setLiveFocus } from '@/lib/liveView';
+import { setLiveFocus, useLiveFocus } from '@/lib/liveView';
 import { FOLDERS_CHANGED, meetingFolders } from '@/lib/folders';
 
 import {
@@ -54,6 +56,7 @@ const Sidebar: React.FC = () => {
     handleRecordingToggle,
     meetings,
     setMeetings,
+    refetchMeetings,
     serverAddress
   } = useSidebar();
 
@@ -61,7 +64,18 @@ const Sidebar: React.FC = () => {
   const { isRecording } = useRecordingState();
   const { openImportDialog } = useImportDialog();
   const { betaFeatures } = useConfig();
-  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set(['meetings']));
+  const liveFocused = useLiveFocus();
+  const isHomePage = pathname === '/' && !(isRecording && liveFocused);
+  const [actionsFor, setActionsFor] = useState<string | null>(null);
+  const [mergeIds, setMergeIds] = useState<string[] | null>(null);
+  const drag = useMergeDrag(ids => { setActionsFor(null); setMergeIds(ids); });
+  const recordingAction = () => {
+    if (!isRecording) return handleRecordingToggle();
+    setLiveFocus(true);
+    router.push('/');
+  };
+  const recordingLabel = isRecording ? 'Return to live note' : 'Start transcribing';
+  const selection = 'bg-[#86133a]/[0.07] text-[#86133a] dark:bg-[#e48fa6]/10 dark:text-[#e48fa6]';
   const [appVersion, setAppVersion] = useState('');
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => {});
@@ -87,24 +101,6 @@ const Sidebar: React.FC = () => {
     currentTitle: ''
   });
   const [editingTitle, setEditingTitle] = useState<string>('');
-
-  // Ensure 'meetings' folder is always expanded
-  useEffect(() => {
-    if (!expandedFolders.has('meetings')) {
-      const newExpanded = new Set(expandedFolders);
-      newExpanded.add('meetings');
-      setExpandedFolders(newExpanded);
-    }
-  }, [expandedFolders]);
-
-  // useEffect(() => {
-  //   if (settingsSaveSuccess !== null) {
-  //     const timer = setTimeout(() => {
-  //       setSettingsSaveSuccess(null);
-  //     }, 3000);
-  //   }
-  // }, [settingsSaveSuccess]);
-
 
   const [deleteModalState, setDeleteModalState] = useState<{ isOpen: boolean; itemId: string | null }>({ isOpen: false, itemId: null });
 
@@ -343,17 +339,6 @@ const Sidebar: React.FC = () => {
     setEditingTitle('');
   };
 
-  const toggleFolder = (folderId: string) => {
-    // Normal toggle behavior for all folders
-    const newExpanded = new Set(expandedFolders);
-    if (newExpanded.has(folderId)) {
-      newExpanded.delete(folderId);
-    } else {
-      newExpanded.add(folderId);
-    }
-    setExpandedFolders(newExpanded);
-  };
-
   // Expose setShowModelSettings to window for Rust tray to call
   useEffect(() => {
     (window as any).openSettings = () => {
@@ -369,21 +354,21 @@ const Sidebar: React.FC = () => {
   const renderCollapsedIcons = () => {
     if (!isCollapsed) return null;
 
-    const isHomePage = pathname === '/';
     const isMeetingPage = pathname?.includes('/meeting-details');
     const isSettingsPage = pathname === '/settings';
 
     return (
       <TooltipProvider>
-        <div className="flex flex-col items-center space-y-4 mt-4">
+        <div className="flex flex-col items-center gap-2 py-2 overflow-y-auto min-h-0">
           <Tooltip>
             <TooltipTrigger asChild>
               <button
+                aria-label="Home"
                 onClick={() => { setLiveFocus(false); router.push('/'); }}
-                className={`p-2 rounded-lg transition-colors duration-150 ${isHomePage ? 'bg-gray-100' : 'hover:bg-gray-100'
+                className={`p-2 rounded-lg transition-colors duration-150 ${isHomePage ? selection : 'hover:bg-gray-100'
                   }`}
               >
-                <Home className="w-5 h-5 text-gray-600" />
+                <Home className="w-5 h-5" />
               </button>
             </TooltipTrigger>
             <TooltipContent side="right">
@@ -394,19 +379,20 @@ const Sidebar: React.FC = () => {
           <Tooltip>
             <TooltipTrigger asChild>
               <button
-                onClick={handleRecordingToggle}
-                disabled={isRecording}
-                className={`p-2 ${isRecording ? 'bg-red-500 cursor-not-allowed' : 'bg-red-500 hover:bg-red-600'} rounded-full transition-colors duration-150 shadow-sm`}
+                onClick={recordingAction}
+                aria-label={recordingLabel}
+                title={isRecording ? recordingLabel : 'Start a new note without linking a calendar event'}
+                className={`p-2 ${isRecording ? 'bg-red-600 hover:bg-red-700' : 'bg-gray-900 hover:bg-[#86133a]'} rounded-[10px] transition-colors duration-150`}
               >
                 {isRecording ? (
-                  <Square className="w-5 h-5 text-white" />
+                  <AudioLines className="w-5 h-5 text-white" />
                 ) : (
                   <Mic className="w-5 h-5 text-white" />
                 )}
               </button>
             </TooltipTrigger>
             <TooltipContent side="right">
-              <p>{isRecording ? "Recording in progress..." : "Start Recording"}</p>
+              <p>{recordingLabel}</p>
             </TooltipContent>
           </Tooltip>
 
@@ -414,10 +400,11 @@ const Sidebar: React.FC = () => {
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
-                  onClick={() => openImportDialog()}
-                  className="p-2 rounded-lg transition-colors duration-150 hover:bg-blue-100 bg-blue-50"
+                  aria-label="Import audio"
+                onClick={() => openImportDialog()}
+                  className="p-2 rounded-lg transition-colors duration-150 hover:bg-gray-100"
                 >
-                  <Upload className="w-5 h-5 text-blue-600" />
+                  <Upload className="w-5 h-5" />
                 </button>
               </TooltipTrigger>
               <TooltipContent side="right">
@@ -429,14 +416,12 @@ const Sidebar: React.FC = () => {
           <Tooltip>
             <TooltipTrigger asChild>
               <button
-                onClick={() => {
-                  if (isCollapsed) toggleCollapse();
-                  toggleFolder('meetings');
-                }}
-                className={`p-2 rounded-lg transition-colors duration-150 ${isMeetingPage ? 'bg-gray-100' : 'hover:bg-gray-100'
+                aria-label="Meeting notes"
+                onClick={toggleCollapse}
+                className={`p-2 rounded-lg transition-colors duration-150 ${isMeetingPage ? selection : 'hover:bg-gray-100'
                   }`}
               >
-                <NotebookPen className="w-5 h-5 text-gray-600" />
+                <NotebookPen className="w-5 h-5" />
               </button>
             </TooltipTrigger>
             <TooltipContent side="right">
@@ -447,11 +432,12 @@ const Sidebar: React.FC = () => {
           <Tooltip>
             <TooltipTrigger asChild>
               <button
+                aria-label="Settings"
                 onClick={() => router.push('/settings')}
-                className={`p-2 rounded-lg transition-colors duration-150 ${isSettingsPage ? 'bg-gray-100' : 'hover:bg-gray-100'
+                className={`p-2 rounded-lg transition-colors duration-150 ${isSettingsPage ? selection : 'hover:bg-gray-100'
                   }`}
               >
-                <Settings className="w-5 h-5 text-gray-600" />
+                <Settings className="w-5 h-5" />
               </button>
             </TooltipTrigger>
             <TooltipContent side="right">
@@ -477,6 +463,15 @@ const Sidebar: React.FC = () => {
     return () => window.removeEventListener(FOLDERS_CHANGED, load);
   }, []);
 
+  const folderCounts = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const meeting of meetings) {
+      const folder = folderOf[meeting.id];
+      if (folder) counts.set(folder, (counts.get(folder) ?? 0) + 1);
+    }
+    return counts;
+  }, [meetings, folderOf]);
+
   // Meetings grouped by day: a small heading whenever the day changes.
   const dayLabel = (iso?: string): string | null => {
     if (!iso) return null;
@@ -495,7 +490,7 @@ const Sidebar: React.FC = () => {
     return isNaN(d.getTime()) ? null : d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
   };
 
-  const renderChildren = (parent: SidebarItem, depth: number) => {
+  const renderChildren = (parent: SidebarItem) => {
     const group = parent.id === 'meetings';
     let lastDay: string | null = null;
     const visible = (parent.children ?? []).filter(
@@ -509,7 +504,7 @@ const Sidebar: React.FC = () => {
         </div>
       ) : null;
       if (day) lastDay = day;
-      return [header, renderItem(child, depth)];
+      return [header, renderItem(child)];
     });
   };
 
@@ -520,96 +515,58 @@ const Sidebar: React.FC = () => {
     router.push(path);
   };
 
-  const renderItem = (item: SidebarItem, depth = 0) => {
-    const isExpanded = expandedFolders.has(item.id);
-    const paddingLeft = `${depth * 8 + 8}px`;
-    const isActive = item.type === 'file' && currentMeeting?.id === item.id;
-    const isMeetingItem = item.id.includes('-') && !item.id.startsWith('intro-call');
-
-    if (isCollapsed) return null;
-
+  const renderItem = (item: SidebarItem) => {
+    const active = pathname === '/meeting-details' && currentMeeting?.id === item.id;
+    const editable = item.id.includes('-') && !item.id.startsWith('intro-call');
+    const expanded = actionsFor === item.id;
+    const time = timeLabel(item.createdAt);
     return (
-      <div key={item.id}>
-        <div
-          className={`flex items-center transition-all duration-150 group ${item.type === 'folder' && depth === 0
-            ? 'p-3 text-lg font-semibold h-10 mx-3 mt-3 rounded-lg'
-            : `relative px-2 py-2 my-0.5 rounded-md text-sm ${isActive ? 'bg-blue-100 text-blue-700 font-medium' : 'hover:bg-gray-50'} cursor-pointer`
-            }`}
-          style={item.type === 'folder' && depth === 0 ? {} : { paddingLeft }}
-          onClick={() => {
-            if (item.type === 'folder') {
-              toggleFolder(item.id);
-            } else {
-              openMeeting(item);
-            }
-          }}
-        >
-          {item.type === 'folder' ? (
-            <>
-              {item.id === 'meetings' ? (
-                <Calendar className="w-4 h-4 mr-2" />
-              ) : item.id === 'notes' ? (
-                <Calendar className="w-4 h-4 mr-2" />
-              ) : null}
-              <span className={depth === 0 ? "" : "font-medium"}>{item.title}</span>
-              <div className="ml-auto">
-                {isExpanded ? (
-                  <ChevronDown className="w-4 h-4 text-gray-500" />
-                ) : (
-                  <ChevronRight className="w-4 h-4 text-gray-500" />
-                )}
-              </div>
-            </>
-          ) : (
-            <div className="flex flex-col w-full min-w-0">
-              <div className="flex items-center w-full min-w-0">
-                {isMeetingItem ? (
-                  <div className="flex-shrink-0 flex items-center justify-center w-5 h-5 rounded-full mr-2 bg-gray-100">
-                    <File className="w-3.5 h-3.5 text-gray-600" />
-                  </div>
-                ) : (
-                  <div className="flex-shrink-0 flex items-center justify-center w-6 h-6 rounded-full mr-2 bg-blue-100">
-                    <Plus className="w-3.5 h-3.5 text-blue-600" />
-                  </div>
-                )}
-                <span className="flex-1 min-w-0 break-words line-clamp-3 leading-snug">
-                  {item.title}
-                  {isMeetingItem && timeLabel(item.createdAt) && (
-                    <span className="block text-xs font-normal text-gray-500">{timeLabel(item.createdAt)}</span>
-                  )}
-                </span>
-                {isMeetingItem && (
-                  <div className="absolute right-1 top-1 hidden group-hover:flex items-center gap-0.5 rounded-md bg-white/95 shadow-sm border border-gray-100 px-0.5">
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleEditStart(item.id, item.title);
-                      }}
-                      className="hover:text-blue-600 p-1 rounded-md hover:bg-blue-50 flex-shrink-0"
-                      aria-label="Edit meeting title"
-                    >
-                      <Pencil className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setDeleteModalState({ isOpen: true, itemId: item.id });
-                      }}
-                      className="hover:text-red-600 p-1 rounded-md hover:bg-red-50 flex-shrink-0"
-                      aria-label="Delete meeting"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                )}
-              </div>
-
-            </div>
+      <div key={item.id}
+        data-merge-note={editable && !isRecording ? item.id : undefined}
+        onBlur={e => {
+          if (expanded && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setActionsFor(null);
+        }}
+        onKeyDown={e => {
+          if (expanded && e.key === 'Escape') {
+            e.currentTarget.querySelector<HTMLButtonElement>('[aria-expanded]')?.focus();
+            setActionsFor(null);
+          }
+        }}
+        className={`group my-0.5 rounded-[10px] ${drag.target === item.id ? 'ring-2 ring-ring bg-ring/10' : ''} transition-colors duration-150 motion-reduce:transition-none ${active ? selection : 'text-gray-800 hover:bg-stone-100 focus-within:bg-stone-100'}`}>
+        <div className="flex items-start">
+          <button type="button" {...drag.handlers(item.id, editable && !isRecording)} title={item.title} aria-current={active ? 'page' : undefined}
+            className="flex select-none min-w-0 flex-1 items-start gap-2 rounded-[10px] px-2 py-2 text-left"
+            onClick={() => { setActionsFor(null); openMeeting(item); }}>
+            <FileText aria-hidden className="mt-0.5 h-4 w-4 shrink-0 opacity-70" />
+            <span className="min-w-0">
+              <span className={`line-clamp-2 break-words text-sm leading-snug ${active ? 'font-semibold' : ''}`}>{item.title}</span>
+              {time && <span className="mt-0.5 block font-mono text-[11px] tabular-nums text-gray-500">{time}</span>}
+            </span>
+          </button>
+          {editable && (
+            <button type="button" aria-label={`Actions for ${item.title}`} aria-expanded={expanded}
+              onClick={() => setActionsFor(expanded ? null : item.id)}
+              className="mr-1 mt-1 grid h-7 w-7 shrink-0 place-items-center rounded-md text-gray-600 hover:bg-white opacity-60 group-focus-within:opacity-100 group-hover:opacity-100 aria-expanded:opacity-100">
+              <Ellipsis aria-hidden className="h-4 w-4" />
+            </button>
           )}
         </div>
-        {item.type === 'folder' && isExpanded && item.children && (
-          <div className="ml-1">
-            {renderChildren(item, depth + 1)}
+        {expanded && (
+          <div className="grid gap-0.5 px-2 pb-2 pl-7 text-xs">
+            <button type="button" disabled={isRecording || meetings.length < 2}
+              title={isRecording ? 'Wait until the recording has saved' : 'Combine saved notes and transcripts'}
+              className="flex items-center gap-1 rounded-md p-1.5 hover:bg-white disabled:opacity-50"
+              onClick={() => { setActionsFor(null); setMergeIds([item.id]); }}>
+              <Merge className="h-3.5 w-3.5" />Merge meetings…
+            </button>
+            <button type="button" className="flex items-center gap-1 rounded-md p-1.5 hover:bg-white"
+              onClick={() => { setActionsFor(null); handleEditStart(item.id, item.title); }}>
+              <Pencil className="h-3.5 w-3.5" />Rename
+            </button>
+            <button type="button" className="flex items-center gap-1 rounded-md p-1.5 text-red-700 hover:bg-red-50"
+              onClick={() => { setActionsFor(null); setDeleteModalState({ isOpen: true, itemId: item.id }); }}>
+              <Trash2 className="h-3.5 w-3.5" />Delete
+            </button>
           </div>
         )}
       </div>
@@ -619,10 +576,10 @@ const Sidebar: React.FC = () => {
   return (
     <div className="fixed top-0 left-0 h-screen z-40">
       <div
-        className={`h-screen bg-white border-r shadow-sm flex flex-col transition-all duration-300 ${isCollapsed ? 'w-16' : 'w-64'
+        className={`h-screen overflow-hidden bg-[#f3f2ed] dark:bg-[#1f242d] border-r border-stone-200 flex flex-col text-gray-700 motion-safe:transition-[width] duration-150 ease-out ${isCollapsed ? 'w-16' : 'w-64'
           }`}
       >
-        <div role="group" aria-label="Sidebar controls" className={`flex min-h-11 shrink-0 items-center gap-0.5 border-b border-stone-100 px-0.5 py-1.5 ${isCollapsed ? 'flex-wrap' : ''}`}>
+        <div role="group" aria-label="Sidebar controls" className={`flex min-h-11 shrink-0 items-center gap-0.5 border-b border-stone-100 py-2 ${isCollapsed ? 'flex-wrap px-0.5' : 'px-3'}`}>
           <button
             type="button"
             onClick={toggleCollapse}
@@ -640,48 +597,33 @@ const Sidebar: React.FC = () => {
 
         {/* Main content - scrollable area */}
         <div id="sidebar-navigation" className="flex-1 flex flex-col min-h-0">
-          {/* Fixed navigation items */}
-          <div className="flex-shrink-0">
-            {!isCollapsed && (
-              <div
-                onClick={() => { setLiveFocus(false); router.push('/'); }}
-                className={`p-3 text-lg font-semibold items-center h-10 flex mx-3 mt-3 rounded-lg cursor-pointer ${pathname === '/' ? 'bg-gray-100' : 'hover:bg-gray-100'}`}
-              >
-                <Home className="w-4 h-4 mr-2" />
-                <span>Home</span>
-              </div>
-            )}
-          </div>
-
-          {/* Content area */}
-          <div className="flex-1 flex flex-col min-h-0">
+          {!isCollapsed && (
+            <button type="button" aria-current={isHomePage ? 'page' : undefined}
+              onClick={() => { setLiveFocus(false); router.push('/'); }}
+              className={`mx-3 mt-2 flex h-9 shrink-0 items-center gap-2 rounded-[10px] px-2 text-sm font-semibold ${isHomePage ? selection : 'hover:bg-stone-100'}`}>
+              <Home aria-hidden className="h-4 w-4" /> Home
+            </button>
+          )}
+          <div className="flex flex-1 flex-col min-h-0">
             {renderCollapsedIcons()}
-            {/* Meeting Notes folder header - fixed */}
             {!isCollapsed && (
-              <div className="flex-shrink-0">
-                {sidebarItems.filter(item => item.type === 'folder').map(item => (
-                  <div key={item.id}>
-                    <div
-                      className="flex items-center transition-all duration-150 p-3 text-lg font-semibold h-10 mx-3 mt-3 rounded-lg"
-                    >
-                      <NotebookPen className="w-4 h-4 mr-2 text-gray-600" />
-                      <span className="text-gray-700">{item.title}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
+              <h2 className="mx-3 mt-3 flex h-9 shrink-0 items-center gap-2 px-2 text-sm font-semibold text-gray-900">
+                <NotebookPen aria-hidden className="h-4 w-4" /> Meeting notes
+              </h2>
             )}
-
-            {!isCollapsed && <FolderBar active={activeFolder} onChange={setActiveFolder} />}
+            {!isCollapsed && <FolderBar active={activeFolder} onChange={setActiveFolder} counts={folderCounts} total={meetings.length} />}
 
             {/* Scrollable meeting items */}
             {!isCollapsed && (
-              <div className="flex-1 overflow-y-auto custom-scrollbar min-h-0">
+              <div key={activeFolder ?? 'all'} className="flex-1 overflow-y-auto custom-scrollbar min-h-0">
+                {activeFolder && !folderCounts.has(activeFolder) && (
+                  <p className="px-5 py-3 text-xs text-gray-500">No notes in this folder yet.</p>
+                )}
                 {sidebarItems
-                  .filter(item => item.type === 'folder' && expandedFolders.has(item.id) && item.children)
+                  .filter(item => item.type === 'folder' && item.children)
                   .map(item => (
                     <div key={`${item.id}-children`} className="mx-3">
-                      {renderChildren(item, 1)}
+                      {renderChildren(item)}
                     </div>
                   ))}
               </div>
@@ -689,18 +631,19 @@ const Sidebar: React.FC = () => {
           </div>
         </div>
 
-        <footer className="shrink-0 border-t border-gray-100 p-2">
+        <footer className="shrink-0 border-t border-stone-200 p-2">
           {!isCollapsed && (
             <>
               <button
-                onClick={handleRecordingToggle}
-                disabled={isRecording}
-                className={`w-full flex items-center justify-center gap-2 px-3 py-2.5 text-sm font-medium rounded-xl transition-colors ${isRecording ? 'bg-gray-100 text-gray-500 cursor-default' : 'bg-gray-900 text-white hover:bg-gray-700 shadow-sm'}`}
+                onClick={recordingAction}
+                aria-label={recordingLabel}
+                title={isRecording ? recordingLabel : 'Start a new note without linking a calendar event'}
+                className={`w-full flex items-center justify-center gap-2 px-3 py-2.5 text-sm font-medium rounded-xl transition-colors ${isRecording ? 'bg-red-50 text-red-700 hover:bg-red-100' : 'bg-gray-900 text-white hover:bg-[#86133a]'}`}
               >
                 {isRecording ? (
                   <>
-                    <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" aria-hidden />
-                    <span>Transcribing</span>
+                    <span className="h-2 w-2 rounded-full bg-red-500 motion-safe:animate-pulse" aria-hidden />
+                    <span>Return to live note</span>
                   </>
                 ) : (
                   <>
@@ -734,12 +677,23 @@ const Sidebar: React.FC = () => {
               </div>
             </>
           )}
-          <div className={`flex items-center ${isCollapsed ? 'justify-center p-1' : 'justify-between px-2 pb-0.5 pt-1.5'}`}>
+          <div className={`flex items-center ${isCollapsed ? 'flex-col gap-1 p-1' : 'gap-1 px-2 pb-0.5 pt-1.5'}`}>
             <Image src="/icon_32x32@2x.png" alt="Graphite" width={20} height={20} className="rounded-md" />
-            {!isCollapsed && appVersion && <span className="text-xs text-gray-400">v{appVersion}</span>}
+            <FeedbackLink collapsed={isCollapsed} />
+            {!isCollapsed && appVersion && <span className="ml-auto text-xs text-gray-400">v{appVersion}</span>}
           </div>
         </footer>
       </div>
+
+      {mergeIds && <MergeMeetingsDialog meetings={meetings} initial={mergeIds} recording={isRecording}
+        close={() => setMergeIds(null)}
+        onMerged={note => {
+          setMergeIds(null);
+          setActiveFolder(null);
+          setCurrentMeeting(note);
+          void refetchMeetings();
+          router.push(`/meeting-details?id=${encodeURIComponent(note.id)}`);
+        }} />}
 
       {/* Confirmation Modal for Delete */}
       <ConfirmationModal

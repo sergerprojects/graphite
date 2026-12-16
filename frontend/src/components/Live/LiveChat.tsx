@@ -39,8 +39,12 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
   const [open, setOpen] = useState(false);
   // Pop the chat out to the whole window, like a full chat page.
   const [expanded, setExpanded] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
   const visible = dock?.open ?? open;
+  useEffect(() => {
+    if (dock?.open) inputRef.current?.focus({ preventScroll: true });
+  }, [dock?.open]);
   const [prompts, setPrompts] = useState<SavedPrompt[]>([]);
   const { provider, label, loading, connection } = useMeetingAi();
   const canAsk = !busy && provider !== null && connection.status === 'ready';
@@ -120,14 +124,18 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
     dock.onClose();
   } : undefined;
 
+  // Wrap complete pills. Bound the prompt list independently of the messages
+  // and dock so a long custom list cannot push the controls off screen.
+  const promptClass = 'min-h-7 max-w-full shrink-0 snap-start whitespace-normal rounded-full border border-gray-200 px-2.5 py-1 text-xs leading-4 text-gray-700 [overflow-wrap:anywhere] hover:bg-gray-50 disabled:opacity-50';
   const promptActions = (
-    <>
+    <div role="group" aria-label="Quick questions"
+      className={`flex min-w-0 snap-y flex-wrap items-start gap-1.5 overflow-x-hidden overflow-y-auto overscroll-contain custom-scrollbar ${dock ? 'max-h-[3.875rem] [@media(max-height:460px)]:max-h-7' : 'max-h-24 [@media(max-height:460px)]:max-h-[3.875rem]'}`}>
       {prompts.map(q => (
         <button
           key={q.id}
           onClick={() => ask(q.question)}
           disabled={!canAsk}
-          className="rounded-full border border-gray-200 px-2.5 py-1 text-xs text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+          className={promptClass}
         >
           {q.label}
         </button>
@@ -142,28 +150,29 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
         trigger={open => (
           <button
             onClick={open}
-            className="rounded-full border border-gray-200 px-2.5 py-1 text-xs text-gray-700 hover:bg-gray-50"
+            className={promptClass}
           >
             Slack follow-up
           </button>
         )}
       />
-    </>
+    </div>
   );
 
   const placeholder = !visible && turns.length > 0 ? 'Continue chat…' : 'Ask about this meeting…';
 
   const composer = (big: boolean) => (
     <div className={dock
-      ? 'rounded-xl border border-stone-200 bg-white p-1 focus-within:border-stone-400'
+      ? 'live-question min-w-0 rounded-[23px] border border-stone-200 bg-white p-1.5 shadow-sm'
       : `rounded-2xl border border-gray-200 bg-white/95 p-2 shadow-lg backdrop-blur ${big ? 'p-3' : ''}`}>
-      {!dock && <div className="mb-1.5 flex flex-wrap gap-1.5">{promptActions}</div>}
+      {!dock && <div className="mb-1.5 min-w-0">{promptActions}</div>}
       <div className={`flex items-center ${dock ? 'gap-1' : 'gap-2'}`}>
         <input
+          ref={dock ? inputRef : undefined}
           value={input}
           onChange={e => setInput(e.target.value)}
           onClick={() => {
-            if (turns.length > 0 && !visible) showConversation();
+            if ((dock || turns.length > 0) && !visible) showConversation();
           }}
           onKeyDown={e => {
             if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return;
@@ -220,6 +229,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
           <ArrowUp className="h-4 w-4" />
         </button>
       </div>
+      <div className={dock ? 'live-question-info' : undefined}>
       {provider === 'local' && connection.status === 'missing' && (
         <p className="px-2 pb-1 pt-0.5 text-xs text-gray-600">Open the provider settings above to download the local model.</p>
       )}
@@ -234,6 +244,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
           </p>
         </>
       )}
+      </div>
     </div>
   );
 
@@ -241,26 +252,25 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
     return (
       <>
         {dock.open && (
-          <section id="live-chat-panel" aria-label="Meeting chat" className="flex h-[min(42dvh,24rem)] flex-col overflow-hidden rounded-xl border border-stone-200 bg-white">
-            <div className="shrink-0 border-b border-gray-100 px-4 py-2 text-sm font-medium text-gray-700">
-              Meeting chat
+          <section id="live-chat-panel" aria-label="Meeting chat" className="live-drawer flex min-w-0 flex-col overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-sm">
+            <div className="live-chat-heading flex shrink-0 items-center justify-between border-b border-gray-100 px-4 py-2 text-sm font-medium text-gray-700">
+              Ask this meeting
+              <span className="text-xs font-normal text-gray-500">Esc to close</span>
             </div>
             <div ref={messagesRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain break-words px-4 py-3" role="log" aria-label="Chat messages">
               {turns.length > 0 || busy || error ? messages(false) : (
                 <p className="text-sm text-gray-500">Ask about the meeting or choose a prompt.</p>
               )}
             </div>
-            <div className="flex shrink-0 gap-1.5 overflow-x-auto whitespace-nowrap border-t border-gray-100 px-3 py-2">
+            <div className="min-w-0 shrink-0 border-t border-gray-100 px-3 py-2">
               {promptActions}
             </div>
           </section>
         )}
-        <div role="group" aria-label="Live meeting controls" className="relative z-[60] flex min-w-0 flex-wrap items-start gap-2">
+        <div role="group" aria-label="Live meeting controls" className="live-dock relative z-[60] min-w-0">
           {dock.audioControls}
-          <div className="flex min-w-[min(100%,16rem)] flex-1 items-start gap-2">
-            <div className="min-w-0 flex-1">{composer(false)}</div>
-            {dock.askToggle}
-          </div>
+          {composer(false)}
+          {dock.askToggle}
         </div>
       </>
     );

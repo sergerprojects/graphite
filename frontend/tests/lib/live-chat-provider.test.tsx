@@ -134,6 +134,15 @@ describe('meeting chat uses the saved Graphite AI provider', () => {
     }));
   });
 
+  test('clicking an empty live Ask pill opens quick questions without submitting', async () => {
+    const chat = meetingChat(false, false);
+    const onOpen = mock(() => {});
+    await act(async () => { renderer = create(<LiveChat {...chat.props} dock={{ ...chat.props.dock, onOpen }} />); });
+    await act(async () => control('Ask about this meeting').props.onClick());
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(getTranscript).not.toHaveBeenCalled();
+  });
+
   test('closing and reopening the live dock preserves the unsent question and conversation', async () => {
     await render();
     const dock = control('Live meeting controls');
@@ -222,3 +231,30 @@ async function clickButton(label: string) {
   const button = renderer!.root.findAllByType('button').find(node => node.children.join('') === label);
   await act(async () => button!.props.onClick());
 }
+
+describe('quick question layout', () => {
+  for (const finished of [false, true]) {
+    test(`${finished ? 'saved' : 'live'} prompts wrap in a bounded area, separate from the controls`, async () => {
+      preferences.set('graphite.chatPrompts.v1', JSON.stringify([
+        { id: 'long', label: 'A'.repeat(120), question: 'Fictional question' },
+      ]));
+      await render(finished);
+      const group = control('Quick questions');
+      expect(group.props.className).toContain('flex-wrap');
+      expect(group.props.className).toContain('overflow-y-auto');
+      expect(group.props.className).toContain('max-height:460px');
+      const buttons = group.findAllByType('button');
+      expect(buttons.map(button => button.children.join(''))).toEqual(['A'.repeat(120), 'Slack follow-up']);
+      for (const button of buttons) {
+        expect(button.props.className).toContain('shrink-0');
+        expect(button.props.className).toContain('min-h-7');
+        expect(button.props.className).toContain('overflow-wrap:anywhere');
+      }
+      if (!finished) {
+        const controls = control('Live meeting controls');
+        expect(controls.findAllByType('button').map(button => button.children.join(''))).toContain('Stop recording');
+        expect(controls.findAllByType('button').map(button => button.children.join(''))).toContain('Close Ask');
+      }
+    });
+  }
+});

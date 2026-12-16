@@ -28,6 +28,7 @@ mock.module('../../src/lib/analytics', () => ({ default: {
 let startProcess: () => Promise<{ process_id: string }>;
 let getSummary: (meetingId: string) => Promise<SummaryProcessResponse>;
 const invoke = mock(async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
+  if (command === 'read_meeting_notes') return 'Both sets of notes';
   if (command === 'api_get_meetings') return [];
   if (command === 'api_get_summary') return getSummary(args!.meetingId as string);
   if (command === 'api_get_meeting_transcripts') return { transcripts: [{ text: 'Meeting transcript', timestamp: '00:00' }], total_count: 1 };
@@ -57,7 +58,7 @@ function Status({ initialSummary, meetingId = 'meeting-a' }: {
   const [summary, setAiSummary] = useState<MeetingSummary | null>(() => parseSummaryContent(initialSummary.data));
   const [title, updateMeetingTitle] = useState('Original title');
   state = useSummaryGeneration({
-    meeting: { id: meetingId, created_at: '2026-09-01T00:00:00Z' },
+    meeting: { id: meetingId, folder_path: meetingId === 'merged' ? '/fixture/merged-test' : undefined, created_at: '2026-09-01T00:00:00Z' },
     transcripts: [], modelConfig: { provider: 'ollama', model: configuredModel, whisperModel: 'base' },
     isModelConfigLoading: false, selectedTemplate: 'daily_standup',
     setAiSummary, updateMeetingTitle, initialSummary,
@@ -272,4 +273,12 @@ describe('summary state restored when returning to a meeting', () => {
     expect(state.summaryStatus).toBe('completed');
     expect(text()).toContain('Finished summary');
   });
+});
+
+test('retrying a merged summary includes the saved notes as well as the transcript', async () => {
+  await show(response({ meeting_id: 'merged', status: 'failed', start: null }), 'merged');
+  await act(async () => state.handleRegenerateSummary());
+  expect(invoke).toHaveBeenCalledWith('api_process_transcript', expect.objectContaining({
+    meetingId: 'merged', text: '00:00 Meeting transcript\n\nMeeting notes\nBoth sets of notes',
+  }));
 });

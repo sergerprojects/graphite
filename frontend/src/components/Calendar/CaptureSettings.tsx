@@ -109,7 +109,7 @@ export function CaptureSettings() {
           <div className="flex-1 pr-4">
             <div className="font-medium">Names from the call app</div>
             <div className="text-sm text-gray-600">
-              Reads who is on the call and who is speaking from Google Meet (in Chrome), Zoom and Teams, and puts real names on the transcript, live and after. Other call apps still get voice-based labels. Voices you confirm are remembered on this Mac only, so the next meeting can name them sooner. Zoom and Teams are newer and less tested than Meet. Nothing is recorded or sent anywhere.
+              Graphite uses the speaking indicator in Google Meet (Chrome), Zoom, Teams and Slack Desktop Huddles to label the live and saved transcript. For Slack, keep the Huddle window open with participant tiles visible. If Graphite can’t confirm a name, it uses a speaker label. Voices you confirm stay on this Mac.
             </div>
           </div>
           <Switch checked={status?.names ?? true} disabled={!status} onCheckedChange={toggleNames} />

@@ -10,6 +10,7 @@ import { CaptureNotice } from '@/components/Live/CaptureNotice';
 import { getLiveRoster } from '@/lib/capture';
 import { peekContinue } from '@/lib/continue-meeting';
 import type { Transcript } from '@/types';
+import '@/components/Live/live-dock.css';
 import { LiveChat } from '@/components/Live/LiveChat';
 import { ImageStrip } from '@/components/Images/ImageStrip';
 import { NotesBox } from '@/components/Live/NotesBox';
@@ -22,7 +23,8 @@ import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
 import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
-import { getCurrentOtherName, getCurrentEvent, getCalendarAgenda, attachRecordingToEvent, saveLiveNotes, saveSpeakerNames, CalendarEvent } from '@/lib/calendar';
+import { freshStart, isPlaceholderTitle, linkChoices } from '@/lib/fresh-note';
+import { getCurrentOtherName, getCurrentEvent, getCalendarWeek, attachRecordingToEvent, saveLiveNotes, saveSpeakerNames, CalendarEvent } from '@/lib/calendar';
 
 /**
  * TranscriptPanel Component
@@ -159,13 +161,13 @@ export function TranscriptPanel({
     if (!isRecording) return;
     let active = true;
     const refresh = async () => {
-      const [e, agenda] = await Promise.all([getCurrentEvent(), getCalendarAgenda()]);
+      const [e, week] = await Promise.all([getCurrentEvent(), getCalendarWeek()]);
       if (!active) return;
       setEvent(e);
-      const now = Date.now();
-      setChoices(
-        agenda.filter(a => a.id !== e?.id && new Date(a.start).getTime() <= now + 5 * 60_000 && new Date(a.end).getTime() > now)
-      );
+      const start = freshStart();
+      setChoices(e
+        ? linkChoices(week.events, Date.now()).filter(a => a.id !== e.id)
+        : start ? linkChoices(week.events, start) : []);
     };
     refresh();
     const timer = setInterval(refresh, 30_000);
@@ -204,7 +206,7 @@ export function TranscriptPanel({
     saveSpeakerNames(speakerNames).catch(() => {});
   }, [speakerNames, isRecording]);
 
-  const isDefaultTitle = /^(Meeting \d|\+ New Call)/.test(meetingTitle || '');
+  const isDefaultTitle = isPlaceholderTitle(meetingTitle);
   const displayTitle = event && isDefaultTitle ? event.summary : meetingTitle;
   const others = (event?.attendees ?? []).filter(a => !a.is_self);
   const rosterNames = [...new Set([...callRoster, ...others.map(a => a.name)])];
@@ -261,7 +263,7 @@ export function TranscriptPanel({
   }, [earlier, transcripts, otherName, speakerNames, automaticSpeakerNames]);
 
   return (
-    <div className={`flex min-h-0 w-full flex-col border-r border-gray-200 ${showLiveView ? 'bg-[#f7f6f1]' : 'bg-white'}`}>
+    <div className={`flex min-h-0 w-full flex-col border-r border-gray-200 ${showLiveView ? 'live-workspace bg-[#f7f6f1]' : 'bg-white'}`}>
       <div ref={showLiveView ? undefined : transcriptContainerRef} className="min-h-0 flex-1 overflow-y-auto">
         {/* Title area - Sticky header */}
         {!showLiveView && <div className="sticky top-0 z-10 bg-white p-4 border-gray-200">
@@ -334,7 +336,8 @@ export function TranscriptPanel({
                   onPick={async (picked) => {
                     await attachRecordingToEvent(picked);
                     setEvent(picked);
-                    setMeetingTitle(picked.summary);
+                    setChoices(choices.filter(c => c.id !== picked.id));
+                    if (isDefaultTitle || event?.summary === meetingTitle) setMeetingTitle(picked.summary);
                   }}
                 />
               </div>
@@ -370,10 +373,10 @@ export function TranscriptPanel({
 
       {/* One panel above the dock, outside the scrollable notes area. */}
       {isRecording && (
-        <div className="shrink-0 border-t border-stone-200 bg-[#f7f6f1] px-3 py-2 sm:px-4 sm:py-3">
-          <div className="mx-auto grid min-w-0 max-w-[750px] gap-2">
+        <div className="shrink-0 bg-[#f7f6f1] px-2 pb-3 pt-1 sm:px-4">
+          <div className="mx-auto grid min-w-0 max-w-[750px] grid-cols-1 gap-2">
             {showTranscript && (
-              <section id="live-transcript-panel" aria-label="Live transcript" className="flex h-[min(42dvh,24rem)] flex-col overflow-hidden rounded-xl border border-stone-200 bg-white">
+              <section id="live-transcript-panel" aria-label="Live transcript" className="live-drawer flex min-w-0 flex-col overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-sm">
                 <div className="flex shrink-0 items-center justify-between border-b border-gray-100 px-4 py-1.5">
                   <span className="text-sm font-medium text-gray-700">Transcript</span>
                   <div className="flex items-center gap-1">
@@ -405,7 +408,7 @@ export function TranscriptPanel({
                       const selected = speakerNames[label] ?? automaticSpeakerNames[label] ?? '';
                       const options = selected && !rosterNames.includes(selected) ? [...rosterNames, selected] : rosterNames;
                       return (
-                        <label key={label} className="inline-flex items-center gap-1.5">
+                        <label key={label} className="inline-flex max-w-full items-center gap-1.5">
                           <span>{label}</span>
                           {rosterNames.length > 0 ? (
                             <select
@@ -468,19 +471,20 @@ export function TranscriptPanel({
                 onOpen: () => setActivePanel('chat'),
                 onClose: closeChat,
                 audioControls: (
-                  <div className="flex shrink-0 items-center rounded-xl border border-stone-200 bg-white px-1">
+                  <div className="live-audio flex shrink-0 items-center rounded-full border border-stone-200 bg-white px-1 shadow-sm">
                     <button
                       ref={transcriptToggleRef}
                       type="button"
                       onClick={() => setActivePanel(showTranscript ? null : 'transcript')}
-                      className={`flex h-9 items-center gap-1 rounded-lg px-2 hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${showTranscript ? 'bg-stone-100 text-gray-900' : 'text-gray-600'}`}
+                      className={`flex h-9 items-center gap-1 rounded-full px-2 text-xs font-medium hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${showTranscript ? 'bg-stone-100 text-gray-900' : 'text-gray-600'}`}
                       aria-label={showTranscript ? 'Hide transcript' : 'Show transcript'}
                       aria-expanded={showTranscript}
                       aria-controls={showTranscript ? 'live-transcript-panel' : undefined}
                       title={showTranscript ? 'Hide transcript' : 'Show transcript'}
                     >
                       <AudioLines className="h-4 w-4" aria-hidden />
-                      <ChevronUp className={`h-3 w-3 transition-transform ${showTranscript ? 'rotate-180' : ''}`} aria-hidden />
+                      <span className="live-transcript-label">Transcript</span>
+                      <ChevronUp className={`h-3 w-3 motion-safe:transition-transform ${showTranscript ? 'rotate-180' : ''}`} aria-hidden />
                     </button>
                     {recordingControls}
                   </div>
@@ -490,7 +494,7 @@ export function TranscriptPanel({
                     ref={chatToggleRef}
                     type="button"
                     onClick={showChat ? closeChat : () => setActivePanel('chat')}
-                    className={`flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-2.5 text-sm font-medium text-gray-700 hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${showChat ? 'border-stone-300' : ''}`}
+                    className={`live-ask-toggle flex h-[46px] shrink-0 items-center justify-center gap-1.5 rounded-full border border-stone-200 bg-white px-3 shadow-sm text-sm font-medium text-gray-700 hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${showChat ? 'border-stone-300' : ''}`}
                     aria-label={showChat ? 'Close Ask' : 'Open Ask'}
                     aria-expanded={showChat}
                     aria-controls={showChat ? 'live-chat-panel' : undefined}

@@ -1,6 +1,8 @@
 //! Meeting chat and share drafts use the user's selected on-device model or account.
 //! Remote requests use the account the user chose in AI Setup.
 
+pub mod home;
+
 use crate::database::repositories::setting::{SettingsRepository, DEFAULT_AI_MODEL};
 use crate::state::AppState;
 use crate::summary::summary_engine::{client::generate_with_builtin_budget, models};
