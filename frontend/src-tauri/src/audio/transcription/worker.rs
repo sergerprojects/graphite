@@ -103,11 +103,22 @@ async fn label_turn<R: Runtime>(
     turn: &Turn<'_>,
     joined_chunk: bool,
 ) -> String {
+    if matches!(turn.speaker, Speaker::You) && chunk.interval_source(turn.start, turn.end) == IntervalSource::Microphone {
+        names::note_meet_microphone(turn.start, turn.end);
+    }
     let observed = match turn_attribution(chunk, turn, joined_chunk) {
         TurnAttribution::Final(label) => return label.into(),
         TurnAttribution::IdentifyRemote { observed } => observed,
     };
 
+    // Only a clean system interval can use presence in place of a marker.
+    // Emit the name directly so the saved line retains it without learning
+    // a voice from inferred identity.
+    if observed.is_none() {
+        if let Some(remote) = names::meet_pair_remote(turn.start, turn.end) {
+            return remote;
+        }
+    }
     let samples = voice_samples.and_then(|samples| {
         if joined_chunk { remote_clip(samples, chunk, turn) } else { Some(samples) }
     });

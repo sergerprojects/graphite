@@ -36,7 +36,8 @@ const answers: Record<string, unknown> = {
   get_ignored_apps: [],
   get_silence_stop_minutes: 5,
   get_meeting_alert: true,
-  capture_status: { accessibility: true, screen_recording: false, names: true, snapshots: true, own_shares: false },
+  capture_status: { accessibility: true, screen_recording: false, names: true, snapshots: true, own_shares: false, snapshot_cloud_text: false },
+  get_snapshot_status: 'waiting',
   api_get_model_config: { provider: 'claude-code', model: 'sonnet', whisperModel: 'large-v3' },
   meeting_chat: 'Here is a summary:\n\n- **Goal:** scale access to demos.\n- **Next step:** legal sign-off on using real brands.\n\nLet me know if you want action items.',
 };

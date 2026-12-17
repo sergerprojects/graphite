@@ -1,5 +1,4 @@
-//! While a recording runs: notice when someone shares their screen in Google Meet
-//! (Chrome), take a picture of the shared content whenever it changes, read its
+//! While a recording runs: notice when someone shares their screen in a supported call, take a picture of the shared content whenever it changes, read its
 //! text, and save both with the meeting. Needs Accessibility and Screen Recording
 //! and the "Snapshots" switch in Settings.
 
@@ -31,12 +30,22 @@ pub fn overlap_ratio(a: [f64; 4], b: [f64; 4]) -> f64 {
 }
 
 /// Pixel rectangle inside a captured window picture for a stage given in screen points.
-pub fn stage_in_pixels(window: [f64; 4], stage: [f64; 4], pic_w: usize, pic_h: usize) -> (usize, usize, usize, usize) {
+pub fn stage_in_pixels(
+    window: [f64; 4],
+    stage: [f64; 4],
+    pic_w: usize,
+    pic_h: usize,
+) -> (usize, usize, usize, usize) {
     let sx = pic_w as f64 / window[2].max(1.0);
     let sy = pic_h as f64 / window[3].max(1.0);
     let x = ((stage[0] - window[0]) * sx).max(0.0);
     let y = ((stage[1] - window[1]) * sy).max(0.0);
-    (x as usize, y as usize, (stage[2] * sx) as usize, (stage[3] * sy) as usize)
+    (
+        x as usize,
+        y as usize,
+        (stage[2] * sx) as usize,
+        (stage[3] * sy) as usize,
+    )
 }
 
 enum ShareCrop {
@@ -53,14 +62,19 @@ fn largest_clear_stage(stage: [f64; 4], tiles: &[active::Tile]) -> Option<[f64; 
     const MARGIN: f64 = 2.0;
     let [left, top, width, height] = stage;
     let (right, bottom) = (left + width, top + height);
-    let mut blockers: Vec<_> = tiles.iter().filter_map(|tile| {
-        let [x, y, w, h] = tile.rect;
-        let rect = [
-            (x - MARGIN).max(left), (y - MARGIN).max(top),
-            (x + w + MARGIN).min(right), (y + h + MARGIN).min(bottom),
-        ];
-        (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
-    }).collect();
+    let mut blockers: Vec<_> = tiles
+        .iter()
+        .filter_map(|tile| {
+            let [x, y, w, h] = tile.rect;
+            let rect = [
+                (x - MARGIN).max(left),
+                (y - MARGIN).max(top),
+                (x + w + MARGIN).min(right),
+                (y + h + MARGIN).min(bottom),
+            ];
+            (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
+        })
+        .collect();
     blockers.sort_by(|a, b| a[1].total_cmp(&b[1]));
 
     let mut edges: Vec<_> = blockers.iter().flat_map(|r| [r[0], r[2]]).collect();
@@ -107,7 +121,7 @@ fn share_crop(stage: [f64; 4], tiles: &[active::Tile], controls_top: Option<f64>
     let strip_removed = active::without_tile_strip(stage, tiles);
     let region = trim_controls(active::without_tiles(strip_removed, tiles));
     let coverage = active::tile_coverage(region, tiles);
-    if region[2] > 0.0 && region[3] > 0.0 && coverage < 0.2 {
+    if region[2] > 0.0 && region[3] > 0.0 && coverage == 0.0 {
         return ShareCrop::Clear(region);
     }
 
@@ -118,191 +132,312 @@ fn share_crop(stage: [f64; 4], tiles: &[active::Tile], controls_top: Option<f64>
             return ShareCrop::Recovered(clear);
         }
     }
-    if coverage >= 0.5 { ShareCrop::NoShare } else { ShareCrop::TileOverlap }
+    if coverage >= 0.5 {
+        ShareCrop::NoShare
+    } else {
+        ShareCrop::TileOverlap
+    }
+}
+
+use crate::audio::recording_commands as recording;
+use std::sync::{Mutex, OnceLock};
+use tokio::sync::{mpsc, oneshot};
+#[path = "share_detector.rs"]
+pub(crate) mod detector;
+use detector::Share;
+
+static STATUS: Mutex<&'static str> = Mutex::new("off");
+pub fn status() -> String {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).to_string()
+}
+fn publish(app: &AppHandle<Wry>, next: &'static str) {
+    let mut saved = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    if *saved != next {
+        *saved = next;
+        drop(saved);
+        let _ = app.emit("snapshot-status", next);
+        super::trace::note("snapshots", next);
+    }
+}
+
+type Epoch = (i64, usize);
+type Reply = oneshot::Sender<Result<String, String>>;
+static REQUEST: OnceLock<mpsc::Sender<(Epoch, Reply)>> = OnceLock::new();
+
+pub async fn manual(app: AppHandle<Wry>) -> Result<String, String> {
+    let Some(session) = clock::snapshot_epoch() else {
+        publish(&app, "off");
+        return Err(NO_SESSION.1.into());
+    };
+    if let Err((state, msg)) = ready(&app, session).await {
+        publish(&app, state);
+        return Err(msg.into());
+    }
+    let (tx, rx) = oneshot::channel();
+    REQUEST
+        .get()
+        .ok_or("The snapshot watcher is unavailable.")?
+        .try_send((session, tx))
+        .map_err(|_| "A snapshot request is already in progress.")?;
+    rx.await.map_err(|_| "The snapshot watcher stopped.")?
 }
 
 pub fn start(app: AppHandle<Wry>) {
-    // Apple objects are not Send, so everything lives on one dedicated thread.
+    let (tx, rx) = mpsc::channel(1);
+    if REQUEST.set(tx).is_err() {
+        return;
+    }
+    // A single owner serializes manual requests, automatic captures and writes.
     let _ = std::thread::Builder::new()
         .name("snapshots".into())
-        .spawn(move || tauri::async_runtime::block_on(run(app)));
+        .spawn(move || tauri::async_runtime::block_on(run(app, rx)));
 }
 
-async fn run(app: AppHandle<Wry>) {
-    let mut keeper = Keeper::new(KeepRules::default());
-    let mut was_recording = false;
-    let mut folder: Option<PathBuf> = None;
-    let mut sharing = false;
+#[derive(Default)]
+struct Watcher {
+    session: Option<(i64, PathBuf)>,
+    share: Option<Share>,
+    keeper: Keeper,
+}
+
+type Failure = (&'static str, &'static str);
+const NO_SESSION: Failure = ("off", "Start recording before taking a snapshot.");
+const BLOCKED: Failure = (
+    "blocked",
+    "Couldn’t isolate the shared screen safely. Keep one presentation visible and close overlapping panels.",
+);
+const WAITING: Failure = (
+    "waiting",
+    "No supported screen share is visible. Show a presentation and try again.",
+);
+
+async fn ready(app: &AppHandle<Wry>, id: Epoch) -> Result<PathBuf, Failure> {
+    if !recording::is_recording().await || clock::snapshot_epoch() != Some(id) {
+        return Err(NO_SESSION);
+    }
+    if !super::snapshots_enabled(app) {
+        return Err(("off", "Enable snapshots in Settings first."));
+    }
+    if recording::is_recording_paused().await {
+        return Err(("paused", "Resume recording before taking a snapshot."));
+    }
+    if !perms::screen_granted() || !perms::accessibility_granted() {
+        return Err((
+            "permission",
+            "Allow Screen Recording and Accessibility in macOS Settings.",
+        ));
+    }
+    recording::get_meeting_folder_path()
+        .await
+        .ok()
+        .flatten()
+        .map(PathBuf::from)
+        .ok_or((
+            "waiting",
+            "The meeting is still starting. Try again in a moment.",
+        ))
+}
+
+async fn run(app: AppHandle<Wry>, mut rx: mpsc::Receiver<(Epoch, Reply)>) {
+    let mut watcher = Watcher::default();
     loop {
-        tokio::time::sleep(if sharing { ACTIVE } else { IDLE }).await;
-        let recording = crate::audio::recording_commands::is_recording().await;
-        if !recording {
-            was_recording = false;
-            sharing = false;
-            continue;
-        }
-        if !was_recording {
-            was_recording = true;
-            keeper = Keeper::new(KeepRules::default());
-            folder = None;
-            sharing = false;
-        }
-        if !super::snapshots_enabled(&app) {
-            super::trace::note("snapshots", "off in Settings");
-            continue;
-        }
-        if !perms::screen_granted() {
-            super::trace::note("snapshots", "Screen Recording is not allowed for Graphite, so shared screens cannot be captured");
-        } else if !perms::accessibility_granted() {
-            super::trace::note("snapshots", "Accessibility is not allowed for Graphite");
-        }
-        if crate::audio::recording_commands::is_recording_paused().await
-            || !perms::screen_granted()
-            || !perms::accessibility_granted()
-        {
-            sharing = false;
-            continue;
-        }
-        if folder.is_none() {
-            folder = crate::audio::recording_commands::get_meeting_folder_path()
-                .await
-                .ok()
-                .flatten()
-                .map(PathBuf::from);
-            if let Some(f) = &folder {
-                keeper.set_kept(store::count(f));
-            }
-        }
-        let Some(dir) = folder.clone() else { continue };
-        match tick(&app, &dir, &mut keeper).await {
-            Ok(active) => {
-                sharing = active;
-                super::trace::note("snapshots", if active { "someone is sharing; watching for changes" } else { "no screen share on screen" });
-            }
-            Err(e) => {
-                log::debug!("snapshots: {e}");
-                super::trace::note("snapshots", &format!("could not take a picture: {e}"));
-                sharing = false;
-            }
-        }
-    }
-}
-
-/// One look at Chrome. Returns whether someone is currently sharing.
-async fn tick(app: &AppHandle<Wry>, dir: &Path, keeper: &mut Keeper) -> Result<bool, String> {
-    let Some(pid) = ax::find_pid(CallApp::Chrome) else { return Ok(false) };
-    let windows = ax::snapshot_windows(pid, true, &Limits::poll());
-    let own_ok = super::own_shares_enabled(app);
-    let found = windows.iter().find_map(|w| meet::detect(w).filter(|s| own_ok || !s.own).map(|s| (w, s)));
-    let Some((win, share)) = found else {
-        keeper.reset_picture();
-        return Ok(false);
-    };
-    let wf = win.frame.ok_or("window has no frame")?;
-    let sc_windows = screen::windows_of_pid(pid).await?;
-    // The capture list's window that best matches the one the tree described.
-    let target = sc_windows
-        .iter()
-        .filter(|s| s.on_screen && s.frame[2] > 300.0)
-        .map(|s| (overlap_ratio(s.frame, wf) * (s.frame[2] * s.frame[3]).min(wf[2] * wf[3]) / (s.frame[2] * s.frame[3]).max(wf[2] * wf[3]), s))
-        .filter(|(score, _)| *score > 0.8)
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, s)| s)
-        .ok_or("window not found")?;
-    let scale = (2560.0 / wf[2].max(1.0)).min(2.0);
-    let pic = screen::capture_window(target.id, (wf[2] * scale) as usize, (wf[3] * scale) as usize).await?;
-    // Meet's page is dark with the shared content as one big light block (plus its own
-    // buttons around it). Take the whole page and keep that block, so a few points of
-    // error in the page's reported positions cannot cut the content off. If the page has
-    // no clear block (a dark share), fall back to the reported stage rectangle.
-    // The strip of people's tiles beside or under the share moves constantly and is not
-    // the shared content: cut it off before looking for the content.
-    let tiles = meet::meet_page(win).map(active::meet_tiles).unwrap_or_default();
-    let region = match share_crop(share.stage, &tiles, meet::controls_top(win)) {
-        ShareCrop::Clear(region) => {
-            super::trace::note("snapshot-crop", "standard crop clear");
-            region
-        }
-        ShareCrop::Recovered(region) => {
-            super::trace::note("snapshot-crop", "found tile-free presentation area");
-            region
-        }
-        ShareCrop::NoShare => {
-            super::trace::note("snapshot-crop", "no substantial area outside participant tiles");
-            keeper.reset_picture();
-            return Ok(false);
-        }
-        ShareCrop::TileOverlap => {
-            super::trace::note("snapshot-crop", "participant tiles overlap presentation; skipped");
-            return Ok(true);
-        }
-    };
-    let (px, py, pw, ph) = stage_in_pixels(wf, region, pic.w, pic.h);
-    let page_pic = pic.crop(px, py, pw, ph);
-    let from_page = page_pic.as_ref().and_then(|p| {
-        // Pixel bounds only fine-tune the reported area (a few points of slack). A dark slide
-        // reads as "empty" to them, so a big cut is ignored rather than trusted.
-        let block = match p.dense_bounds(40.0, 0.4) {
-            Some((x, y, w, h)) if w * 100 >= p.w * 85 && h * 100 >= p.h * 85 => p.crop(x, y, w, h)?,
-            _ => p.clone(),
+        let delay = if watcher.share.is_some() {
+            ACTIVE
+        } else {
+            IDLE
         };
-        // Whatever the layout, tiles beside or under the share are separated from it by black
-        // gutters: keep the big piece.
-        let (bx, by, bw, bh) = block.main_block();
-        block.crop(bx, by, bw, bh)
-    });
-    let shared = match from_page {
-        Some(f) => f,
-        None => {
-            let (x, y, w, h) = stage_in_pixels(wf, region, pic.w, pic.h);
-            let Some(f) = pic.crop(x, y, w, h) else { return Ok(true) };
-            f
-        }
-    };
-    if shared.is_blank() {
-        return Ok(true);
-    }
-    let t = clock::stream_now().unwrap_or(0.0);
-    if keeper.offer(shared.ahash(), t) {
-        let png = shared.to_png()?;
-        let text = ocr_bytes(dir, &png);
-        // The same slide cut a little differently reads the same: keep one.
-        if let Some(t) = text.as_deref() {
-            if keeper.text_is_repeat(t) {
-                keeper.undo_keep();
-                super::trace::note("snapshots", "same words as a picture already kept; skipped");
-                return Ok(true);
+        let request = tokio::time::timeout(delay, rx.recv()).await.ok().flatten();
+        let Some(id) = clock::snapshot_epoch() else {
+            watcher = Watcher::default();
+            publish(&app, "off");
+            if let Some((_, reply)) = request {
+                let _ = reply.send(Err(NO_SESSION.1.into()));
             }
-            keeper.remember_text(t);
+            continue;
+        };
+        if request.as_ref().is_some_and(|(old, _)| *old != id) {
+            if let Some((_, reply)) = request {
+                let _ = reply.send(Err("The recording changed. Try again.".into()));
+            }
+            continue;
         }
-        let name = store::save(dir, &png, text.as_deref(), t, (shared.w, shared.h))?;
-        // How this picture was cut, kept small and hidden, so a bad one can be explained.
-        let diag = serde_json::json!({
-            "window": wf, "stage": share.stage, "page": share.page, "region": region, "controls_top": meet::controls_top(win),
-            "tiles": tiles.iter().map(|t| serde_json::json!({"name": t.name, "rect": t.rect})).collect::<Vec<_>>(),
-            "picture_px": [pic.w, pic.h], "kept_px": [shared.w, shared.h], "presenter": share.presenter,
-        });
-        if let (Ok(j), Ok(p)) = (serde_json::to_vec_pretty(&diag), pic.scaled_to_width(1100).to_png()) {
-            store::save_diag(dir, name.trim_end_matches(".png"), &j, &p);
+        let result = watcher.tick(&app, id, request.is_some()).await;
+        let answer = match result {
+            Ok(saved) => {
+                publish(&app, "sharing");
+                saved.ok_or_else(|| "No snapshot was saved.".to_string())
+            }
+            Err((state, msg)) => {
+                watcher.share = None;
+                watcher.keeper.reset_picture();
+                publish(&app, state);
+                Err(msg.to_string())
+            }
+        };
+        if let Some((_, reply)) = request {
+            let _ = reply.send(answer);
         }
-        super::trace::note("snapshots", &format!("saved {name}"));
-        log::info!("snapshots: saved {name} ({} shared by {})", if share.own { "own screen" } else { "screen" }, share.presenter);
-        let _ = app.emit("snapshot-added", name);
     }
-    Ok(true)
 }
 
-/// Text in a PNG, via a short-lived file inside the meeting's screens folder.
-fn ocr_bytes(dir: &Path, png: &[u8]) -> Option<String> {
-    let screens = store::screens_dir(dir);
-    std::fs::create_dir_all(&screens).ok()?;
-    let tmp = screens.join(".ocr.png");
-    std::fs::write(&tmp, png).ok()?;
-    let text = screen::ocr_png(&tmp);
-    let _ = std::fs::remove_file(&tmp);
-    text
+fn scan(app: CallApp, pid: i32) -> Result<Option<Share>, Failure> {
+    let windows = ax::snapshot_windows(pid, app != CallApp::Zoom, &Limits::poll());
+    let mut found = None;
+    for window in windows {
+        if let Some(view) = detector::detect(app, pid, &window).map_err(|_| BLOCKED)? {
+            if found.replace(view).is_some() {
+                return Err(BLOCKED);
+            }
+        }
+    }
+    Ok(found)
 }
 
+fn discover() -> Result<Share, Failure> {
+    let mut found = None;
+    for app in [
+        CallApp::Slack,
+        CallApp::Zoom,
+        CallApp::Teams,
+        CallApp::Chrome,
+    ] {
+        for pid in ax::find_pids(app) {
+            if let Some(view) = scan(app, pid)? {
+                if found.replace(view).is_some() {
+                    return Err(BLOCKED);
+                }
+            }
+        }
+    }
+    found.ok_or(WAITING)
+}
+
+async fn check(app: &AppHandle<Wry>, id: Epoch, dir: &Path, view: &Share) -> Result<(), Failure> {
+    if ready(app, id).await? != dir {
+        return Err(NO_SESSION);
+    }
+    if view.own && !super::own_shares_enabled(app) {
+        return Err(("own", "Capturing your own share is disabled."));
+    }
+    if clock::snapshot_epoch() != Some(id) {
+        return Err(NO_SESSION);
+    }
+    Ok(())
+}
+
+impl Watcher {
+    async fn tick(
+        &mut self,
+        app: &AppHandle<Wry>,
+        id: Epoch,
+        manual: bool,
+    ) -> Result<Option<String>, Failure> {
+        let dir = ready(app, id).await?;
+        if self.session.as_ref() != Some(&(id.0, dir.clone())) {
+            *self = Self {
+                session: Some((id.0, dir.clone())),
+                ..Self::default()
+            };
+        }
+        self.keeper.set_kept(store::count(&dir));
+        if self.keeper.kept() >= KeepRules::default().max_images {
+            return Err(("limit", "This meeting has reached the snapshot limit."));
+        }
+        let view = discover()?;
+        check(app, id, &dir, &view).await?;
+        if self.share.as_ref() != Some(&view) {
+            self.keeper.reset_picture();
+            self.share = Some(view.clone());
+        }
+        let windows = screen::windows_of_pid(view.pid)
+            .await
+            .map_err(|_| BLOCKED)?;
+        let target = view.bind(&windows).ok_or(BLOCKED)?;
+        // Re-read the presenting surface immediately around capture. Never
+        // save a stale crop if a tab, presenter, overlay or window changes.
+        if scan(view.app, view.pid)?.as_ref() != Some(&view) {
+            return Err(BLOCKED);
+        }
+        check(app, id, &dir, &view).await?;
+        let at = clock::stream_now().ok_or(NO_SESSION)?;
+        let pic = screen::capture_verified(target)
+            .await
+            .map_err(|_| BLOCKED)?;
+        let after = screen::windows_of_pid(view.pid)
+            .await
+            .map_err(|_| BLOCKED)?;
+        if view.bind(&after).map(|w| w.id) != Some(target.id)
+            || scan(view.app, view.pid)?.as_ref() != Some(&view)
+        {
+            return Err(BLOCKED);
+        }
+        check(app, id, &dir, &view).await?;
+        let shared = cropped(&pic, target.frame, view.crop).ok_or(BLOCKED)?;
+        drop(pic);
+        if shared.is_blank() {
+            return Err((
+                "waiting",
+                "The presentation is blank. Try again when content is visible.",
+            ));
+        }
+        let mut candidate = self.keeper.clone();
+        if !candidate.offer_frame(&shared, at, manual) {
+            self.keeper = candidate;
+            return Ok(None);
+        }
+        let text = screen::ocr_frame(&shared);
+        if !manual && text.as_deref().is_some_and(|t| candidate.text_is_repeat(t)) {
+            // Remember the checked pixels so a tiny animation doesn't cause
+            // OCR every poll. Do not count it against the meeting limit.
+            candidate.undo_keep();
+            self.keeper = candidate;
+            return Ok(None);
+        }
+        let png = shared.to_png().map_err(|_| BLOCKED)?;
+        // Text recognition may outlast the share or a presenter handoff.
+        if scan(view.app, view.pid)?.as_ref() != Some(&view) {
+            return Err(BLOCKED);
+        }
+        check(app, id, &dir, &view).await?;
+        let name =
+            store::save(&dir, &png, text.as_deref(), at, (shared.w, shared.h)).map_err(|_| {
+                (
+                    "storage",
+                    "Couldn’t save this snapshot. Check free space and try again.",
+                )
+            })?;
+        if let Some(t) = text {
+            candidate.remember_text(&t);
+        }
+        self.keeper = candidate;
+        let _ = app.emit("snapshot-added", &name);
+        Ok(Some(name))
+    }
+}
+
+pub(super) fn cropped(
+    pic: &super::frame::Frame,
+    wf: [f64; 4],
+    region: [f64; 4],
+) -> Option<super::frame::Frame> {
+    // Round inward, including a guard for AX/window geometry differences.
+    let sx = pic.w as f64 / wf[2];
+    let sy = pic.h as f64 / wf[3];
+    if !sx.is_finite() || !sy.is_finite() || (sx - sy).abs() > 0.02 {
+        return None;
+    }
+    let x = ((region[0] - wf[0] + 3.) * sx).ceil() as usize;
+    let y = ((region[1] - wf[1] + 3.) * sy).ceil() as usize;
+    let right = ((region[0] + region[2] - wf[0] - 3.) * sx).floor() as usize;
+    let bottom = ((region[1] + region[3] - wf[1] - 3.) * sy).floor() as usize;
+    let block = pic.crop(x, y, right.checked_sub(x)?, bottom.checked_sub(y)?)?;
+    let (x, y, w, h) = block.main_block();
+    if w * 100 >= block.w * 85 && h * 100 >= block.h * 85 {
+        block.crop(x, y, w, h)
+    } else {
+        Some(block)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,9 +455,18 @@ mod tests {
     #[test]
     fn recovers_a_slide_above_a_deep_gallery_with_a_side_tile() {
         let stage = [0.0, 0.0, 1500.0, 1000.0];
-        let mut tiles: Vec<_> = (0..6).flat_map(|column| {
-            (0..3).map(move |row| tile([250.0 * f64::from(column), 468.0 + 177.0 * f64::from(row), 244.0, 171.0]))
-        }).collect();
+        let mut tiles: Vec<_> = (0..6)
+            .flat_map(|column| {
+                (0..3).map(move |row| {
+                    tile([
+                        250.0 * f64::from(column),
+                        468.0 + 177.0 * f64::from(row),
+                        244.0,
+                        171.0,
+                    ])
+                })
+            })
+            .collect();
         tiles.push(tile([1240.0, 0.0, 185.0, 462.0]));
         let legacy = active::without_tiles(active::without_tile_strip(stage, &tiles), &tiles);
         assert!(active::tile_coverage(legacy, &tiles) >= 0.5);
@@ -337,17 +481,31 @@ mod tests {
     #[test]
     fn does_not_capture_a_full_gallery_or_its_thin_edge_gaps() {
         let stage = [0.0, 0.0, 1200.0, 900.0];
-        let tiles: Vec<_> = (0..4).flat_map(|column| {
-            (0..4).map(move |row| tile([300.0 * f64::from(column), 225.0 * f64::from(row), 294.0, 219.0]))
-        }).collect();
-        assert!(matches!(share_crop(stage, &tiles, None), ShareCrop::NoShare));
+        let tiles: Vec<_> = (0..4)
+            .flat_map(|column| {
+                (0..4).map(move |row| {
+                    tile([
+                        300.0 * f64::from(column),
+                        225.0 * f64::from(row),
+                        294.0,
+                        219.0,
+                    ])
+                })
+            })
+            .collect();
+        assert!(matches!(
+            share_crop(stage, &tiles, None),
+            ShareCrop::NoShare
+        ));
         assert!(largest_clear_stage(stage, &tiles).is_none());
     }
 
     #[test]
     fn standard_presentation_crop_still_clears_the_bottom_row() {
         let stage = [0.0, 0.0, 1200.0, 900.0];
-        let tiles: Vec<_> = (0..5).map(|i| tile([240.0 * f64::from(i), 724.0, 234.0, 170.0])).collect();
+        let tiles: Vec<_> = (0..5)
+            .map(|i| tile([240.0 * f64::from(i), 724.0, 234.0, 170.0]))
+            .collect();
         let ShareCrop::Clear(region) = share_crop(stage, &tiles, None) else {
             panic!("the ordinary presentation crop should still work");
         };
@@ -382,52 +540,12 @@ mod tests {
 
     #[test]
     fn stage_left_of_the_window_clamps_to_zero() {
-        let (x, y, _, _) = stage_in_pixels([100.0, 100.0, 800.0, 600.0], [50.0, 90.0, 100.0, 100.0], 800, 600);
+        let (x, y, _, _) = stage_in_pixels(
+            [100.0, 100.0, 800.0, 600.0],
+            [50.0, 90.0, 100.0, 100.0],
+            800,
+            600,
+        );
         assert_eq!((x, y), (0, 0));
-    }
-}
-
-/// Manual check against a live share (needs Screen Recording and Accessibility for the terminal):
-/// `cargo test --lib live_snapshot_probe -- --ignored --nocapture`
-#[cfg(test)]
-mod live_probe {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn live_snapshot_probe() {
-        tauri::async_runtime::block_on(async {
-            let pid = ax::find_pid(CallApp::Chrome).expect("chrome");
-            let windows = ax::snapshot_windows(pid, true, &Limits::poll());
-            let found = windows.iter().find_map(|w| meet::detect(w).map(|s| (w, s)));
-            let Some((win, share)) = found else { println!("no share found"); return };
-            let wf = win.frame.expect("frame");
-            println!("window {wf:?} share {share:?}");
-            let tiles = active::meet_tiles(win);
-            for t in &tiles { println!("tile {:?} {:?}", t.name, t.rect); }
-            println!("region {:?} controls_top {:?}", active::without_tile_strip(share.stage, &tiles), meet::controls_top(win));
-            let sc = screen::windows_of_pid(pid).await.expect("sc windows");
-            println!("sc windows: {:?}", sc.iter().map(|s| (s.id, s.frame, s.on_screen)).collect::<Vec<_>>());
-            let target = sc.iter().find(|s| same_window(s.frame, wf));
-            println!("target: {:?}", target.map(|t| t.id));
-            let Some(target) = target else { return };
-            let scale = (2560.0 / wf[2].max(1.0)).min(2.0);
-            let pic = screen::capture_window(target.id, (wf[2] * scale) as usize, (wf[3] * scale) as usize).await;
-            match pic {
-                Err(e) => println!("capture failed: {e}"),
-                Ok(pic) => {
-                    println!("picture {}x{} blank={}", pic.w, pic.h, pic.is_blank());
-                    let (px, py, pw, ph) = stage_in_pixels(wf, share.page, pic.w, pic.h);
-                    let page = pic.crop(px, py, pw, ph);
-                    let b = page.as_ref().and_then(|p| p.dense_bounds(40.0, 0.4));
-                    println!("page crop {:?}, dense bounds {:?}", page.as_ref().map(|p| (p.w, p.h)), b);
-                    if let Some(p) = page {
-                        let out = std::env::temp_dir().join("graphite-probe-page.png");
-                        std::fs::write(&out, p.to_png().unwrap()).unwrap();
-                        println!("saved {}", out.display());
-                    }
-                }
-            }
-        });
     }
 }

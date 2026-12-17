@@ -9,7 +9,7 @@ Private-first meeting notes for Mac. Graphite listens to your calls, writes the 
 - **Summary when it ends.** Choose Claude, ChatGPT, or a local summary model.
 - **Stops when you leave.** In Google Meet the meeting ends about 10 seconds after you hit Leave. It also stops on sleep, after a long silence, or when the calendar slot is over.
 - **Calendar aware.** Meeting titles and attendees on your notes, a pop-up before each call with one button to join and start notes, and a menu-bar countdown.
-- **Screen-share snapshots** (Google Meet, opt-in): pictures of what others share, saved with the meeting, with their text read on-device.
+- **Screen-share snapshots** on Mac. In Settings → Capture, enable snapshots for Google Meet in Chrome and the Slack Huddles, Microsoft Teams and Zoom desktop apps. Graphite looks for a visible presentation during recording. In live notes, use the camera or press **⌘⇧S** to save the current share. Click a snapshot timestamp to find the corresponding transcript passage.
 
 ## Install
 

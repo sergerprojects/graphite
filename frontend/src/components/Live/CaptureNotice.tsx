@@ -25,7 +25,8 @@ export function CaptureNotice() {
 
   // Names and snapshots read the call app through macOS Accessibility; only the Mac has them for now.
   if (!s || platform !== 'macos') return null;
-  const needAccess = s.names && !s.accessibility;
+  const needAccess = (s.names || s.snapshots) && !s.accessibility;
+  const features = s.names && needAccess ? (s.snapshots ? 'Speaker names and snapshots' : 'Speaker names') : 'Snapshots';
   const needScreen = s.snapshots && !s.screen_recording;
   if (!needAccess && !needScreen) return null;
 
@@ -42,11 +43,7 @@ export function CaptureNotice() {
   return (
     <div className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
       <span>
-        {needAccess && needScreen
-          ? 'Speaker names and screen snapshots are off: macOS has not allowed Accessibility and Screen Recording for Graphite.'
-          : needAccess
-            ? 'Speaker names are off: macOS has not allowed Accessibility for Graphite.'
-            : 'Screen snapshots are off: macOS has not allowed Screen Recording for Graphite.'}
+        {features} need {needAccess && needScreen ? 'Accessibility and Screen Recording' : needAccess ? 'Accessibility' : 'Screen Recording'} access in macOS.
       </span>
       <button onClick={fix} className="shrink-0 rounded-md bg-amber-900 px-2.5 py-1 text-xs text-white hover:bg-amber-800">
         Fix

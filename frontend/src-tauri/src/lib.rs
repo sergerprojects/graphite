@@ -56,6 +56,7 @@ pub mod anthropic;
 pub mod groq;
 pub mod folders;
 pub mod meeting_merge;
+mod email_draft;
 pub mod indicator;
 pub mod meeting_alert;
 pub mod platform;
@@ -468,6 +469,8 @@ pub fn run() {
         builder = builder.menu(tray::build_app_menu).on_menu_event(|app, event| {
             if event.id().as_ref() == tray::APP_CHECK_UPDATES {
                 tray::check_updates_handler(app);
+            } else {
+                tray::apply_zoom(app, event.id().as_ref());
             }
         });
     }
@@ -504,6 +507,8 @@ pub fn run() {
         .manage(audio::init_system_audio_state())
         .manage(summary::summary_engine::ModelManagerState(Arc::new(tokio::sync::Mutex::new(None))))
         .setup(|_app| {
+            #[cfg(target_os = "macos")]
+            tray::apply_zoom(_app.handle(), "restore");
             #[cfg(target_os = "windows")]
             match _app.path().resolve(
                 "onnxruntime.dll",
@@ -922,6 +927,7 @@ pub fn run() {
             slack::slack_compose,
             slack::slack_post,
             chat::open_external,
+            email_draft::open_email_draft,
             calendar::calendar_current_event,
             calendar::calendar_attach_to_running,
             calendar::calendar_current_other_name,
@@ -958,14 +964,15 @@ pub fn run() {
             capture::capture_request_screen,
             capture::set_capture_names,
             capture::set_capture_snapshots,
+            capture::set_capture_snapshot_cloud_text,
             capture::set_capture_own_shares,
             capture::files::list_meeting_images,
             capture::files::read_meeting_image,
             capture::files::delete_meeting_image,
             capture::files::export_meeting_image,
             capture::files::read_meeting_notes,
-            capture::capture_ax_probe,
-            capture::capture_window_test,
+            capture::get_snapshot_status,
+            capture::capture_snapshot_now,
             capture::capture_speakers_test,
             capture::forget_saved_voices,
             capture::capture_live_roster,

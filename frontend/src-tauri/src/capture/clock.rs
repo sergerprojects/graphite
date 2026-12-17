@@ -40,6 +40,12 @@ impl Clock {
         self.pauses.clear();
     }
 
+    // A pause invalidates any pending snapshot even if recording has
+    // resumed by the time the window or OCR request finishes.
+    fn snapshot_epoch(&self) -> Option<(i64, usize)> {
+        self.start_ms.map(|start| (start, self.pauses.len()))
+    }
+
     pub fn is_running(&self) -> bool {
         self.start_ms.is_some()
     }
@@ -90,6 +96,10 @@ pub fn note_start() {
     CLOCK.lock().unwrap().start(now_ms());
 }
 
+pub(super) fn snapshot_epoch() -> Option<(i64, usize)> {
+    CLOCK.lock().unwrap().snapshot_epoch()
+}
+
 pub fn session_start() -> Option<i64> {
     CLOCK.lock().unwrap().start_ms
 }
@@ -120,6 +130,21 @@ pub fn stream_secs(wall_ms: i64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_snapshot_expires_across_pause_resume_and_restart() {
+        let mut c = Clock::default();
+        assert_eq!(c.snapshot_epoch(), None);
+        c.start(10);
+        let pending = c.snapshot_epoch();
+        c.pause(20);
+        c.resume(21);
+        assert_ne!(pending, c.snapshot_epoch());
+        c.stop();
+        assert_eq!(c.snapshot_epoch(), None);
+        c.start(25);
+        assert_ne!(pending, c.snapshot_epoch());
+    }
 
     #[test]
     fn transcript_wall_time_tracks_audio_through_pauses() {

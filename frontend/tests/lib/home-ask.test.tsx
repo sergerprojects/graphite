@@ -11,7 +11,7 @@ const { HomeAsk, bounds } = await import('../../src/components/Home/HomeAsk');
 const event = {summary:'Orchid review',start:new Date(Date.now()+3600000).toISOString(),attendees:[{name:'Pat'}]} as CalendarEvent;
 const source = { id:'a', title:'Orchid', date:'2026-12-11', excerpt:'Private fictional excerpt' };
 let empty = false;
-const invoke = mock(async (command:string, args:any) => {
+const invoke = mock(async (command:string, args:any): Promise<unknown> => {
   if(command === 'folders_list') return [{id:'f',name:'Trees'}];
   if(command === 'home_sources') return { searched:2, sources: empty ? [] : [source] };
   if(command === 'home_answer') return 'Draft summary [1]';
@@ -84,4 +84,65 @@ test('collapse and reopen keeps the answer and draft without another model reque
   expect(renderer.root.findByType('input').props.value).toBe('What changed?');
   expect(renderer.root.findAllByType('article')).toHaveLength(1);
   expect(invoke.mock.calls.filter(([c])=>c==='home_answer')).toHaveLength(1);
+});
+
+const { RecipeLibrary } = await import('../../src/components/Home/RecipeLibrary');
+const { splitEmail } = await import('../../src/components/Home/EmailComposer');
+
+test('a personal email recipe respects folder and time filters and opens an editable draft only after review',async()=>{
+  provider='claude';
+  await click('Ask across');
+  await act(async()=>renderer.root.findByProps({'aria-label':'Folder'}).props.onChange({target:{value:'f'}}));
+  await act(async()=>renderer.root.findByProps({'aria-label':'Date range'}).props.onChange({target:{value:'seven'}}));
+  const recipe = {id:'mine-orchid',name:'Orchid recap',prompt:'Write a recap for Pat',output:'email'};
+  await act(async()=>renderer.root.findByType(RecipeLibrary).props.onRun(recipe));
+  expect(invoke.mock.calls.at(-1)?.[0]).toBe('home_sources');
+  const scope = invoke.mock.calls.at(-1)?.[1];
+  expect(scope.folder).toBe('f');
+  expect(scope.since).toEqual(bounds('seven',new Date(scope.until)).since);
+  expect(renderer.root.findAllByType('textarea')).toHaveLength(0);
+  invoke.mockImplementationOnce(async()=> 'Subject: Orchid update\n\nHi Pat,\nHere are the next steps.');
+  await click('Send to claude');
+  expect(invoke.mock.calls.at(-1)?.[1].question).toContain('Begin with Subject:');
+  const field = (name:string) => renderer.root.findByProps({'aria-label':name});
+  expect(field('To').props.value).toBe('');
+  expect(field('Email body').props.value).toContain('Hi Pat');
+  await act(async()=>field('Email body').props.onChange({target:{value:'Revised draft'}}));
+  await click('Close Ask'); await click('Continue chat');
+  expect(field('Email body').props.value).toBe('Revised draft');
+  invoke.mockImplementationOnce(async()=>({attendees:[
+    {email:'user@example.org',is_self:true},{email:'declined@example.org',response_status:'declined'},
+    {email:'pat@example.org'},{email:'Pat@example.org'}]}));
+  await click('Choose from meeting invitees');
+  expect(field('To').props.value).toBe('');
+  expect(JSON.stringify(renderer.toJSON())).not.toContain('declined@example.org');
+  await click('pat@example.org');
+  expect(field('To').props.value).toBe('pat@example.org');
+  expect(invoke.mock.calls.some(([c])=>c==='open_email_draft')).toBe(false);
+  invoke.mockImplementationOnce(async()=>{throw 'Copy the message instead.';});
+  await click('Open in Mail');
+  expect(invoke.mock.calls.at(-1)).toEqual(['open_email_draft',{to:'pat@example.org',cc:'',bcc:'',subject:'Orchid update',body:'Revised draft'}]);
+  expect(field('Email body').props.value).toBe('Revised draft');
+  expect(saved).not.toContain('Revised draft');
+  expect(saved).not.toContain('pat@example.org');
+  await click('Discard draft'); await click('Discard edits');
+  expect(renderer.root.findAllByType('textarea')).toHaveLength(0);
+});
+test('plain text and markdown email subjects do not populate address headers',()=>{
+  expect(splitEmail('**Subject:** Project news\r\n\r\nHi!')).toMatchObject({subject:'Project news',body:'Hi!'});
+  expect(splitEmail('To: stranger@example.org\nBody')).toMatchObject({to:'',body:'To: stranger@example.org\nBody'});
+});
+test('a recipe that changes scope leaves old answers out of the new request',async()=>{
+  await click('Ask across');
+  await click('Summarize recent meetings');
+  await act(async()=>renderer.root.findByType(RecipeLibrary).props.onRun({action:'todos',prompt:'This week'}));
+  expect(invoke.mock.calls.at(-1)?.[1].history).toEqual([]);
+});
+test('a typed prompt can produce a draft without opening the mail app',async()=>{
+  await click('Ask across');
+  await act(async()=>renderer.root.findByType('input').props.onChange({target:{value:'Thank the design team'}}));
+  await click('Use prompt for email');
+  expect(invoke.mock.calls.at(-1)?.[1].question).toContain('Thank the design team');
+  expect(renderer.root.findByProps({'aria-label':'Email body'}).props.value).toBe('Draft summary [1]');
+  expect(invoke.mock.calls.some(([c])=>c==='open_email_draft')).toBe(false);
 });

@@ -26,6 +26,7 @@ import {
 import { hasVisibleSummaryContent } from '@/lib/summary-content';
 
 interface SummaryPanelProps {
+  onSnapshotJump?: (at: number) => void;
   meeting: {
     id: string;
     title: string;
@@ -61,6 +62,7 @@ interface SummaryPanelProps {
 }
 
 export function SummaryPanel({
+  onSnapshotJump,
   meeting,
   meetingTitle,
   isSummaryDirty,
@@ -262,6 +264,7 @@ export function SummaryPanel({
             <div className="ml-auto flex items-center gap-3">
               <SaveStatus dirty={isSummaryDirty} />
               <SummaryShareButtons
+                snapshotFolder={meeting.folder_path}
                 onCopy={onCopySummary}
                 slackTitle={meetingTitle}
                 getSlackBody={async () => {
@@ -298,6 +301,9 @@ export function SummaryPanel({
         </DialogContent>
       </Dialog>
 
+      <div className="max-h-[32vh] shrink-0 overflow-y-auto px-5">
+        <ImageStrip folder={meeting.folder_path} onJump={onSnapshotJump} />
+      </div>
       {isSummaryLoading ? (
         <div className="flex items-center justify-center flex-1">
           <div className="text-center">
@@ -336,7 +342,7 @@ export function SummaryPanel({
                 created_at: meeting.created_at
               }}
             />
-            <ImageStrip folder={meeting.folder_path} />
+
           </div>
           {summaryStatus !== 'idle' && (
             <div className={`mt-4 p-4 rounded-lg ${summaryStatus === 'error' ? 'bg-red-100 text-red-700' :

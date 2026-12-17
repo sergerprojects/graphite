@@ -6,6 +6,7 @@ export interface CaptureStatus {
   names: boolean;
   snapshots: boolean;
   own_shares: boolean;
+  snapshot_cloud_text: boolean;
 }
 
 export interface MeetingImage {
@@ -36,10 +37,6 @@ export const readMeetingNotes = (folder: string) => invoke<string>('read_meeting
 export const openPrivacyPane = (pane: 'Privacy_Accessibility' | 'Privacy_ScreenCapture') =>
   invoke<void>('open_system_settings', { preferencePane: pane });
 
-/** Saves the accessibility tree of a running call app; returns the file path. */
-export const probeCallApp = (app: 'zoom' | 'teams' | 'chrome') =>
-  invoke<string>('capture_ax_probe', { app });
-
 /** Copy one snapshot into Downloads; resolves to the new file's path. */
 export const exportMeetingImage = (folder: string, name: string) =>
   invoke<string>('export_meeting_image', { folder, name });
@@ -51,10 +48,11 @@ export const deleteTranscriptSegment = (meetingId: string, segmentId: string) =>
 export const relabelSpeaker = (meetingId: string, from: string, to: string) =>
   invoke<number>('relabel_speaker', { meetingId, from, to });
 
-/** Captures a call app's window and reads its text; resolves to a one-line report. */
-export const testWindowCapture = (app: 'zoom' | 'teams' | 'chrome') =>
-  invoke<string>('capture_window_test', { app });
+export type SnapshotStatus = 'waiting' | 'sharing' | 'off' | 'paused' | 'blocked' | 'permission' | 'own' | 'limit' | 'storage';
+export const getSnapshotStatus = () => invoke<SnapshotStatus>('get_snapshot_status');
+export const captureSnapshotNow = () => invoke<string>('capture_snapshot_now');
 
+export const setSnapshotCloudText = (enabled: boolean) => invoke<void>('set_capture_snapshot_cloud_text', { enabled });
 export const setCaptureOwnShares = (enabled: boolean) => invoke<void>('set_capture_own_shares', { enabled });
 
 /** Watches the call app for a few seconds and reports who it marks as speaking. */

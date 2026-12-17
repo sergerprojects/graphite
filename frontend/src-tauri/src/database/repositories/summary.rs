@@ -40,7 +40,18 @@ impl SummaryProcessesRepository {
             return Ok(false);
         }
 
-        let result_json = serde_json::to_string(summary);
+        // An editor can submit only markdown. Preserve the provenance through
+        // edits so a later cloud search cannot silently reuse private OCR.
+        let previous = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT result FROM summary_processes WHERE meeting_id = ?")
+            .bind(meeting_id).fetch_optional(&mut *transaction).await?.flatten();
+        let mut summary = summary.clone();
+        if previous.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| v["used_snapshot_text"] == true) && summary.is_object()
+        {
+            summary["used_snapshot_text"] = Value::Bool(true);
+        }
+        let result_json = serde_json::to_string(&summary);
         if result_json.is_err() {
             error!("Can't convert the json to string for saving to Database");
             transaction.rollback().await?;
@@ -226,6 +237,18 @@ impl SummaryProcessesRepository {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn edited_summary_keeps_snapshot_provenance() {
+        let pool = test_pool().await;
+        sqlx::query(r#"CREATE TABLE meetings(id TEXT, updated_at TEXT);
+            INSERT INTO meetings(id) VALUES ('demo');
+            INSERT INTO summary_processes(meeting_id,status,result) VALUES ('demo','completed','{"used_snapshot_text":true}')"#)
+            .execute(&pool).await.unwrap();
+        SummaryProcessesRepository::update_meeting_summary(&pool,"demo",&json!({"markdown":"Edited"})).await.unwrap();
+        let result:String=sqlx::query_scalar("SELECT result FROM summary_processes").fetch_one(&pool).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["used_snapshot_text"],true);
+    }
 
     async fn test_pool() -> SqlitePool {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();

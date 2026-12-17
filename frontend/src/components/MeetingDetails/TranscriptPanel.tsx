@@ -9,7 +9,10 @@ import { useMemo } from 'react';
 import { toast } from 'sonner';
 import { deleteTranscriptSegment, relabelSpeaker } from '@/lib/capture';
 
+import type { SnapshotJump } from '@/lib/snapshot-jump';
+
 interface TranscriptPanelProps {
+  snapshotJump?: SnapshotJump;
   transcripts: Transcript[];
   customPrompt: string;
   onPromptChange: (value: string) => void;
@@ -35,6 +38,7 @@ interface TranscriptPanelProps {
 }
 
 export function TranscriptPanel({
+  snapshotJump,
   transcripts,
   customPrompt,
   onPromptChange,
@@ -87,6 +91,7 @@ export function TranscriptPanel({
       {/* Transcript content - use virtualized view for better performance */}
       <div className="flex-1 overflow-hidden pb-4">
         <VirtualizedTranscriptView
+          snapshotJump={snapshotJump}
           segments={convertedSegments}
           isRecording={isRecording}
           isPaused={false}

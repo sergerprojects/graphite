@@ -1,4 +1,5 @@
 "use client";
+import type { SnapshotJump } from '@/lib/snapshot-jump';
 import { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { MeetingSummary, SummaryProcessResponse } from '@/types';
@@ -56,6 +57,7 @@ export default function PageContent({
   // State
   const [customPrompt, setCustomPrompt] = useState<string>('');
   const isRecording = false;
+  const [snapshotJump, setSnapshotJump] = useState<SnapshotJump & { meetingId: string }>();
   const [activeTab, setActiveTab] = useState<MeetingDetailsTab>('transcript');
 
   // Ref to store the modal open function from SummaryGeneratorButtonGroup
@@ -158,6 +160,7 @@ export default function PageContent({
           }}
           transcript={
             <TranscriptPanel
+              snapshotJump={snapshotJump?.meetingId === meeting.id ? snapshotJump : undefined}
               transcripts={meetingData.transcripts}
               customPrompt={customPrompt}
               onPromptChange={setCustomPrompt}
@@ -180,6 +183,11 @@ export default function PageContent({
           }
           summary={
             <SummaryPanel
+              onSnapshotJump={at => {
+                manuallySelectedTabMeetingIdsRef.current.add(meeting.id);
+                setActiveTab('transcript');
+                setSnapshotJump({ at, meetingId: meeting.id, done: () => setSnapshotJump(undefined) });
+              }}
               meeting={meeting}
               meetingTitle={meetingData.meetingTitle}
               summaryRef={meetingData.blockNoteSummaryRef}

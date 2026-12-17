@@ -24,9 +24,10 @@ use tauri_plugin_store::StoreExt;
 
 const NAMES_KEY: &str = "capture_names";
 const SNAPSHOTS_KEY: &str = "capture_snapshots";
+const SNAPSHOT_CLOUD_TEXT_KEY: &str = "capture_snapshot_cloud_text";
 const OWN_SHARES_KEY: &str = "capture_own_shares";
 
-fn store_bool(app: &AppHandle<Wry>, key: &str, default: bool) -> bool {
+fn store_bool(app: &AppHandle<impl tauri::Runtime>, key: &str, default: bool) -> bool {
     app.store(crate::calendar::ical::STORE_FILE)
         .ok()
         .and_then(|st| st.get(key))
@@ -59,6 +60,7 @@ pub fn own_shares_enabled(app: &AppHandle<Wry>) -> bool {
 
 #[derive(Serialize)]
 pub struct CaptureStatus {
+    pub snapshot_cloud_text: bool,
     pub own_shares: bool,
     pub accessibility: bool,
     pub screen_recording: bool,
@@ -69,6 +71,7 @@ pub struct CaptureStatus {
 #[tauri::command]
 pub async fn capture_status(app: AppHandle<Wry>) -> CaptureStatus {
     CaptureStatus {
+        snapshot_cloud_text: snapshot_ai_allowed(&app, false),
         own_shares: own_shares_enabled(&app),
         accessibility: perms::accessibility_granted(),
         screen_recording: perms::screen_granted(),
@@ -98,39 +101,30 @@ pub async fn set_capture_snapshots(app: AppHandle<Wry>, enabled: bool) -> Result
     set_store_bool(&app, SNAPSHOTS_KEY, enabled)
 }
 
+/// Reading a screen share does not grant permission to send its text to a provider.
+/// Recheck the preference on each request. A missing or unreadable store fails closed.
+pub fn snapshot_ai_allowed(app: &AppHandle<impl tauri::Runtime>, local: bool) -> bool {
+    local || store_bool(app, SNAPSHOT_CLOUD_TEXT_KEY, false)
+}
+
+#[tauri::command]
+pub async fn set_capture_snapshot_cloud_text(app: AppHandle<Wry>, enabled: bool) -> Result<(), String> {
+    set_store_bool(&app, SNAPSHOT_CLOUD_TEXT_KEY, enabled)
+}
+
 pub mod active;
 pub mod ax;
 
-/// Save the accessibility tree of a running call app to a text file so we can
-/// see how it marks participants, the active speaker and shared screens.
-/// `app` is "zoom", "teams" or "chrome" (Google Meet).
-#[cfg(target_os = "macos")]
+/// Both automatic and manual captures must pass the same recording,
+/// permission, share and crop checks. The UI cannot select a window.
 #[tauri::command]
-pub async fn capture_ax_probe(app: String) -> Result<String, String> {
-    if !perms::accessibility_granted() {
-        return Err("Accessibility is not allowed yet (Settings, Capture).".into());
-    }
-    let which = ax::CallApp::parse(&app).ok_or("app must be zoom, teams or chrome")?;
-    let path = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let pid = ax::find_pid(which).ok_or_else(|| format!("{app} is not running"))?;
-        let tree = ax::snapshot_app(pid, which == ax::CallApp::Chrome, &ax::Limits::probe())
-            .ok_or("could not read the app's windows")?;
-        let dir = dirs::data_dir().ok_or("no data dir")?.join("com.graphite.ai").join("ax-probes");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let file = dir.join(format!("{}-{}.txt", app, chrono::Local::now().format("%Y%m%d-%H%M%S")));
-        let body = format!("{} nodes\n\n{}", tree.count(), tree.dump());
-        std::fs::write(&file, body).map_err(|e| e.to_string())?;
-        Ok(file.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    Ok(path)
+pub async fn capture_snapshot_now(app: AppHandle<Wry>) -> Result<String, String> {
+    snapshots::manual(app).await
 }
 
-#[cfg(not(target_os = "macos"))]
 #[tauri::command]
-pub async fn capture_ax_probe(_app: String) -> Result<String, String> {
-    Err("only on macOS".into())
+pub fn get_snapshot_status() -> String {
+    if cfg!(target_os = "macos") { snapshots::status() } else { "off".into() }
 }
 
 /// Self-test for speaker names: watch the call app for a few seconds and report the
@@ -175,56 +169,6 @@ pub async fn capture_speakers_test() -> Result<String, String> {
     Err("only on macOS".into())
 }
 
-/// Self-test for snapshots: capture the biggest on-screen window of a call app,
-/// read its text, and save both next to the accessibility dumps.
-/// Returns the picture's path and the first lines of text found.
-#[cfg(target_os = "macos")]
-#[tauri::command]
-pub async fn capture_window_test(app: String) -> Result<String, String> {
-    // Apple objects are not Send, so the whole capture lives on one blocking thread.
-    tauri::async_runtime::spawn_blocking(move || tauri::async_runtime::block_on(run_capture_test(app)))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[cfg(target_os = "macos")]
-async fn run_capture_test(app: String) -> Result<String, String> {
-    if !perms::screen_granted() {
-        return Err("Screen Recording is not allowed yet (Settings, Capture).".into());
-    }
-    let which = ax::CallApp::parse(&app).ok_or("app must be zoom, teams or chrome")?;
-    let pid = ax::find_pid(which).ok_or_else(|| format!("{app} is not running"))?;
-    let windows = screen::windows_of_pid(pid).await?;
-    let win = windows
-        .into_iter()
-        .filter(|w| w.on_screen && w.frame[2] > 200.0 && w.frame[3] > 150.0)
-        .max_by(|a, b| (a.frame[2] * a.frame[3]).total_cmp(&(b.frame[2] * b.frame[3])))
-        .ok_or("no visible window to capture")?;
-    let scale = 2.0;
-    let frame = screen::capture_window(win.id, (win.frame[2] * scale) as usize, (win.frame[3] * scale) as usize).await?;
-    let dir = dirs::data_dir().ok_or("no data dir")?.join("com.graphite.ai").join("ax-probes");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join(format!("{}-capture-{}.png", app, chrono::Local::now().format("%Y%m%d-%H%M%S")));
-    std::fs::write(&file, frame.to_png()?).map_err(|e| e.to_string())?;
-    let text = screen::ocr_png(&file).unwrap_or_default();
-    let head: String = text.lines().take(6).collect::<Vec<_>>().join(" | ");
-    Ok(format!(
-        "{} ({}x{}, window \"{}\", blank: {}) text: {}",
-        file.display(),
-        frame.w,
-        frame.h,
-        win.title,
-        frame.is_blank(),
-        if head.is_empty() { "(none found)".into() } else { head }
-    ))
-}
-
-#[cfg(not(target_os = "macos"))]
-#[tauri::command]
-pub async fn capture_window_test(_app: String) -> Result<String, String> {
-    Err("only on macOS".into())
-}
-
 /// People the call app lists on screen right now.
 #[tauri::command]
 pub async fn capture_live_roster() -> Vec<String> {
@@ -246,3 +190,6 @@ pub async fn forget_saved_voices() -> Result<(), String> {
 pub async fn set_capture_own_shares(app: AppHandle<Wry>, enabled: bool) -> Result<(), String> {
     set_store_bool(&app, OWN_SHARES_KEY, enabled)
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod snapshot_replay;

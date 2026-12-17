@@ -20,6 +20,7 @@ export async function askMeeting(args: {
   provider: MeetingAiProvider;
   /** True once the meeting is over: answers look back at the whole call. */
   finished?: boolean;
+  snapshotFolder?: string | null;
 }): Promise<string> {
   return invoke<string>('meeting_chat', args);
 }

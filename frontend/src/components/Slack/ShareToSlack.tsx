@@ -13,6 +13,8 @@ import { meetingAiLabel, meetingAiProvider } from '@/lib/ai-provider';
 interface Props {
   title: string;
   attendees?: string[];
+  snapshotFolder?: string | null;
+  fromSummary?: boolean;
   /** The notes to turn into a post (summary, or notes and transcript while live). */
   getBody: () => Promise<string>;
   /** Which kinds of post make sense here; the first is the starting one. */
@@ -31,6 +33,8 @@ interface Props {
 export function ShareToSlack({
   title,
   attendees = [],
+  snapshotFolder,
+  fromSummary,
   getBody,
   kinds = ['short', 'full', 'followup'],
   label = 'Slack',
@@ -61,7 +65,7 @@ export function ShareToSlack({
     setError(null);
     try {
       if (!bodyRef.current) bodyRef.current = await getBody();
-      const text = await composeSlack({ kind: k, title, attendees, body: bodyRef.current, provider: provider ?? undefined });
+      const text = await composeSlack({ snapshotFolder, fromSummary, kind: k, title, attendees, body: bodyRef.current, provider: provider ?? undefined });
       if (mine === seq.current) setMessage(text);
     } catch (e) {
       if (mine === seq.current) setError(String(e));

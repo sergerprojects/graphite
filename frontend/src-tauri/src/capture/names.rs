@@ -32,6 +32,7 @@ const LINE_COVERAGE: f64 = 0.65;
 #[derive(Default)]
 struct Live {
     history: VecDeque<Sample>,
+    pair: MeetPair,
     per_voice: HashMap<String, HashMap<String, u32>>,
     /// Everyone the call app lists, as it last said.
     roster: Vec<String>,
@@ -118,8 +119,113 @@ fn remote_name(live: &Live, label: &str) -> Option<String> {
     }
 }
 
-fn live_publish(t: f64, speaking: &[String], self_labels: &[String], roster: &[String]) -> Vec<String> {
+// Separate from the active-speaker timeline. A roster is evidence of presence,
+// never evidence of speech, and must not train a voice or populate the sidecar.
+#[derive(Default)]
+struct MeetPair {
+    people: Vec<String>,
+    samples: VecDeque<Sample>,
+    explicit_self: Option<String>,
+    mic: HashMap<String, (usize, f64)>,
+    mic_until: f64,
+    group: bool,
+}
+
+impl MeetPair {
+    fn observe(&mut self, t: f64, speaking: &[String], own: &[String], roster: &[String], meet: bool) {
+        self.group |= meet && roster.len() > 2;
+        if !meet || self.group || roster.len() != 2 || own.len() > 1
+            || roster.iter().any(|n| identity_key(n).is_empty() || is_placeholder(n))
+            || identity_key(&roster[0]) == identity_key(&roster[1])
+        {
+            self.samples.clear();
+            return;
+        }
+        let mut people = roster.to_vec();
+        people.sort();
+        // A rotating two-tile layout can hide a larger call. A third
+        // distinct participant invalidates this shortcut for the session.
+        if !self.people.is_empty() && self.people != people {
+            self.group = true;
+            self.samples.clear();
+            return;
+        }
+        if self.people.is_empty() || self.samples.back().is_some_and(|last| t <= last.t) {
+            *self = Self { people, ..Self::default() };
+        }
+        if let Some(name) = own.first() {
+            if !roster.contains(name) || self.explicit_self.as_ref().is_some_and(|n| n != name) {
+                self.samples.clear();
+                return;
+            }
+            self.explicit_self = Some(name.clone());
+        }
+        self.samples.push_back(Sample { t, speaking: speaking.to_vec() });
+        while self.samples.front().is_some_and(|s| t - s.t > HISTORY_SECONDS) {
+            self.samples.pop_front();
+        }
+    }
+
+    // Require continuous observations bracketing the audio. Never fill a gap
+    // in the roster itself, even if the same names eventually reappear.
+    fn covered(&self, start: f64, end: f64) -> Option<impl Iterator<Item = &Sample>> {
+        let first = self.samples.iter().rposition(|s| s.t <= start)?;
+        let last = self.samples.iter().position(|s| s.t >= end)?;
+        if start >= end || first >= last || start - self.samples[first].t > TURN_MARKER_REACH
+            || self.samples[last].t - end > TURN_MARKER_REACH
+            || (first..last).any(|i| self.samples[i+1].t - self.samples[i].t > MAX_FLICKER_SPAN)
+        {
+            return None;
+        }
+        Some(self.samples.range(first..=last))
+    }
+
+    fn microphone(&mut self, start: f64, end: f64) {
+        if start < self.mic_until || end - start < 0.5 {
+            return;
+        }
+        let Some(samples) = self.covered(start, end) else { return };
+        let TurnMarker::Name(name) = turn_marker(samples, start, end) else { return };
+        if self.people.contains(&name) {
+            let evidence = self.mic.entry(name).or_default();
+            evidence.0 += 1;
+            evidence.1 += (end - start).min(3.0);
+            self.mic_until = end;
+        }
+    }
+
+    fn remote(&self, start: f64, end: f64) -> Option<&str> {
+        let mut samples = self.covered(start, end)?;
+        // Prefer Meet's explicit self marker. Otherwise require sustained
+        // independent microphone evidence with a 3:1 margin over bleed.
+        let own = self.explicit_self.as_ref().or_else(|| {
+            self.people.iter().find(|name| {
+                let (turns, seconds) = self.mic.get(*name).copied().unwrap_or_default();
+                turns >= 2 && seconds >= 5.0 && self.mic.iter()
+                    .all(|(other, (_, rival))| other == *name || seconds >= 3.0 * rival)
+            })
+        })?;
+        let remote = self.people.iter().find(|name| *name != own)?;
+        samples.all(|s| s.speaking.is_empty() || s.speaking.as_slice() == std::slice::from_ref(remote))
+            .then_some(remote.as_str())
+    }
+}
+
+pub(crate) fn note_meet_microphone(start: f64, end: f64) {
+    with_live(|l| l.pair.microphone(start, end));
+}
+
+pub(crate) fn meet_pair_remote(start: f64, end: f64) -> Option<String> {
     with_live(|l| {
+        // Invitees may veto a partial gallery, never supply the missing person.
+        if l.attendees.len() > 2 { return None; }
+        remote_name(l, l.pair.remote(start, end)?)
+    })
+}
+
+fn live_publish(t: f64, speaking: &[String], self_labels: &[String], roster: &[String], meet: bool) -> Vec<String> {
+    with_live(|l| {
+        l.pair.observe(t, speaking, self_labels, roster, meet);
         l.self_labels.extend(self_labels.iter().map(|name| identity_key(name)));
         l.observed_labels.extend(roster.iter().cloned());
         let mut names: Vec<String> = speaking.iter().filter_map(|name| {
@@ -311,6 +417,7 @@ async fn run(app: AppHandle<Wry>) {
             attendee_refresh = Some(Instant::now());
         }
         let Some(observed) = read_speaker_observation(&mut observer) else {
+            with_live(|l| l.pair.samples.clear());
             super::trace::note("names", "no supported call found on screen");
             continue;
         };
@@ -318,7 +425,10 @@ async fn run(app: AppHandle<Wry>) {
             continue;
         }
         let Some(t) = clock::stream_now() else { continue };
-        let speaking = live_publish(t, &observed.speaking, &observed.self_labels, &observed.roster);
+        if observed.group {
+            with_live(|l| l.pair.group = true);
+        }
+        let speaking = live_publish(t, &observed.speaking, &observed.self_labels, &observed.roster, observed.meet);
         let listed: Vec<String> = with_live(|l| observed.roster.iter().filter_map(|n| remote_name(l, n)).collect());
         super::trace::note("names", &format!("watching a call: {} listed, {} speaking now", roster.len().max(listed.len()), speaking.len()));
         for n in listed {
@@ -348,6 +458,8 @@ pub(crate) fn read_speaking(observer: &mut SpeakerObserver) -> Option<(Vec<Strin
 
 #[derive(Default)]
 struct Observation {
+    meet: bool,
+    group: bool,
     speaking: Vec<String>,
     roster: Vec<String>,
     self_labels: Vec<String>,
@@ -394,7 +506,7 @@ fn read_speaker_observation(observer: &mut SpeakerObserver) -> Option<Observatio
     #[cfg(target_os = "macos")]
     if let Some(call) = ax::huddle_windows().iter().filter_map(|window| {
         let (speaking, roster, self_labels) = active::slack_observation(window);
-        (!roster.is_empty()).then_some(Observation { speaking, roster, self_labels })
+        (!roster.is_empty()).then_some(Observation { speaking, roster, self_labels, ..Observation::default() })
     }).max_by_key(|o| (!o.speaking.is_empty(), o.roster.len())) {
         return Some(call);
     }
@@ -411,6 +523,8 @@ fn read_speaker_observation(observer: &mut SpeakerObserver) -> Option<Observatio
             who = meet::speaking(&window); // label-style marker, if Meet ever adds one
         }
         return Some(Observation {
+            meet: super::leave::live_meet_page(page),
+            group: active::meet_has_group_count(page),
             speaking: who,
             self_labels: tiles.iter().filter(|tile| tile.is_self).map(|tile| tile.name.clone()).collect(),
             roster: tiles.into_iter().map(|tile| tile.name).collect(),
@@ -440,7 +554,7 @@ fn read_speaker_observation(observer: &mut SpeakerObserver) -> Option<Observatio
             .iter()
             .filter_map(|window| {
                 let (speaking, roster, self_labels) = active::teams_observation(window);
-                (!roster.is_empty()).then_some(Observation { speaking, roster, self_labels })
+                (!roster.is_empty()).then_some(Observation { speaking, roster, self_labels, ..Observation::default() })
             })
             .max_by_key(|o| (!o.speaking.is_empty(), o.roster.len()));
     }
@@ -688,6 +802,81 @@ mod live_tests {
     // The live state is one shared global: tests that touch it run one at a time.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+    #[test]
+    fn meet_pair_fills_only_fresh_blank_intervals_without_learning_a_voice() {
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        live_reset();
+        let pair = ["Alex Morgan".to_string(), "Ana Park".to_string()];
+        for i in 0..=12 {
+            live_publish(i as f64 / 2.0, &pair[..1], &[], &pair, true);
+        }
+        for i in 13..=20 {
+            live_publish(i as f64 / 2.0, &[], &[], &pair, true);
+        }
+        assert_eq!(meet_pair_remote(7.0, 9.0), None);
+        note_meet_microphone(0.0, 3.0);
+        note_meet_microphone(0.0, 3.0);
+        assert_eq!(meet_pair_remote(7.0, 9.0), None);
+        note_meet_microphone(3.0, 6.0);
+        assert_eq!(meet_pair_remote(7.0, 9.0).as_deref(), Some("Ana Park"));
+        assert_eq!(meet_pair_remote(5.0, 7.0), None);
+        assert_eq!(meet_pair_remote(9.0, 11.0), None);
+        assert_eq!(live_turn_marker(7.0, 9.0), TurnMarker::Unobserved);
+        assert!(with_live(|l| l.per_voice.is_empty()));
+        live_reset();
+        assert_eq!(meet_pair_remote(7.0, 9.0), None);
+    }
+
+    #[test]
+    fn meet_pair_requires_dominant_mic_evidence_unless_self_is_explicit() {
+        let roster = ["Alex Morgan".to_string(), "Ana Park".to_string()];
+        let mut pair = MeetPair::default();
+        for i in 0..=4 {
+            pair.observe(i as f64 / 2.0, &[], &[], &roster, true);
+        }
+        pair.mic.insert(roster[0].clone(), (12, 24.0));
+        pair.mic.insert(roster[1].clone(), (9, 8.0));
+        assert_eq!(pair.remote(0.2, 1.9), Some("Ana Park"));
+        for seconds in [8.1, 24.0] {
+            pair.mic.insert(roster[1].clone(), (9, seconds));
+            assert_eq!(pair.remote(0.2, 1.9), None);
+        }
+        pair.observe(2.5, &[], &roster[..1], &roster, true);
+        assert_eq!(pair.remote(2.0, 2.5), Some("Ana Park"));
+    }
+
+    #[test]
+    fn meet_pair_rejects_rotating_two_tile_gallery() {
+        let mut pair = MeetPair::default();
+        for (i, guest) in ["Ana Park", "Ben Cho", "Ben Cho", "Ben Cho"].iter().enumerate() {
+            let roster = ["Alex Morgan".to_string(), guest.to_string()];
+            pair.observe(i as f64 / 2.0, &[], &roster[..1], &roster, true);
+        }
+        assert_eq!(pair.remote(0.6, 1.4), None);
+    }
+
+    #[test]
+    fn meet_pair_respects_self_conflicts_group_switches_and_stale_samples() {
+        let roster = ["Alex Morgan".to_string(), "Ana Park".to_string(), "Ben Cho".to_string()];
+        let mut pair = MeetPair::default();
+        for i in 0..=4 {
+            pair.observe(i as f64 / 2.0, &[], &roster[..1], &roster[..2], true);
+        }
+        assert_eq!(pair.remote(0.2, 1.9), Some("Ana Park"));
+        pair.observe(2.5, &roster[..2], &roster[..1], &roster[..2], true);
+        assert_eq!(pair.remote(1.9, 2.5), None);
+        pair.observe(5.0, &[], &roster[..1], &roster[..2], true);
+        pair.observe(5.5, &[], &roster[..1], &roster[..2], true);
+        assert_eq!(pair.remote(2.9, 5.4), None);
+        pair.observe(6.0, &[], &roster[..1], &roster[..2], false);
+        assert_eq!(pair.remote(5.2, 6.0), None);
+        pair.observe(6.5, &[], &roster[..1], &roster, true);
+        for i in 14..=20 {
+            pair.observe(i as f64 / 2.0, &[], &roster[..1], &roster[..2], true);
+        }
+        assert_eq!(pair.remote(7.1, 9.9), None);
+    }
+
     fn chrome_window(title: &str) -> ax::Node {
         ax::Node {
             role: "AXWindow".into(),
@@ -733,7 +922,7 @@ mod live_tests {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         live_reset();
         for (t, name) in [(1.0, "Ana Park"), (1.5, "Ana Park"), (2.0, "Ana Park"), (3.0, "Ben Cho"), (3.5, "Ben Cho"), (4.0, "Ben Cho")] {
-            live_publish(t, &[name.to_string()], &[], &[]);
+            live_publish(t, &[name.to_string()], &[], &[], false);
         }
         assert_eq!(live_turn_marker(1.1, 1.8), TurnMarker::Name("Ana Park".into()));
         assert_eq!(live_turn_marker(3.1, 3.8), TurnMarker::Name("Ben Cho".into()));
@@ -760,8 +949,8 @@ mod live_tests {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         live_reset();
         let roster = ["Ana Park".to_string(), "Alex Morgan".to_string()];
-        assert_eq!(live_publish(1.0, &["ana.park".into()], &["Alex Morgan".into()], &roster), vec!["Ana Park"]);
-        assert_eq!(live_publish(1.5, &["alex.morgan".into()], &[], &roster), vec!["You"]);
+        assert_eq!(live_publish(1.0, &["ana.park".into()], &["Alex Morgan".into()], &roster, false), vec!["Ana Park"]);
+        assert_eq!(live_publish(1.5, &["alex.morgan".into()], &[], &roster, false), vec!["You"]);
         assert_eq!(roster_display_name("a.park", roster.iter().map(String::as_str)), None);
         assert_eq!(roster_display_name("ana.park@other.example", roster.iter().map(String::as_str)), None);
         assert_eq!(roster_display_name("ana.park", ["Ana Park", "An Apark"]), None);
@@ -780,8 +969,8 @@ mod live_tests {
             attendee("Ben Cho", "ben.cho@example.com", false),
             attendee("Other guest", "ben.cho@example.org", false),
         ]);
-        assert_eq!(live_publish(1.0, &["alex.morgan".into(), "Device owner".into()], &["Device owner".into()], &[]), vec!["You".to_string()]);
-        assert_eq!(live_publish(2.0, &["ana.park".into(), "Ana Park".into(), "ben.cho".into()], &[], &[]), vec!["Ana Park".to_string()]);
+        assert_eq!(live_publish(1.0, &["alex.morgan".into(), "Device owner".into()], &["Device owner".into()], &[], false), vec!["You".to_string()]);
+        assert_eq!(live_publish(2.0, &["ana.park".into(), "Ana Park".into(), "ben.cho".into()], &[], &[], false), vec!["Ana Park".to_string()]);
         assert_eq!(known_remote_name("ANA.PARK@example.com").as_deref(), Some("Ana Park"));
         assert_eq!(known_remote_name("Alex Morgan"), None);
     }

@@ -190,12 +190,30 @@ pub fn without_tiles(region: [f64; 4], tiles: &[Tile]) -> [f64; 4] {
     out
 }
 
+/// A positive group count overrides a partial two-tile gallery. Never
+/// interpret arbitrary numbers from a presentation or chat as attendance.
+pub(super) fn meet_has_group_count(page: &Node) -> bool {
+    let mut group = false;
+    page.walk(&mut |node| {
+        if node.role != "AXButton" { return; }
+        for text in [&node.title, &node.desc, &node.value] {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("show everyone") || lower.contains("participants") || lower.contains("people in") {
+                group |= lower.split(|c: char| !c.is_ascii_digit())
+                    .any(|n| n.parse::<usize>().is_ok_and(|count| count > 2));
+            }
+        }
+    });
+    group
+}
+
 /// Participant tiles of a Meet page: the smallest tile-shaped box around each name label.
 pub fn meet_tiles(page: &Node) -> Vec<Tile> {
     // (tile frame key, label, label y, tile node)
     let mut found: Vec<([i64; 4], String, f64, &Node)> = Vec::new();
     fn visit<'a>(n: &'a Node, path: &mut Vec<&'a Node>, found: &mut Vec<([i64; 4], String, f64, &'a Node)>) {
-        if n.role == "AXStaticText" && looks_like_a_name(&plain_name(&n.value)) {
+        if n.role == "AXStaticText" && !matches!(n.value.trim(), "Very bad" | "Very good" | "Bad" | "Good" | "Fair")
+            && looks_like_a_name(&plain_name(&n.value)) {
             if let Some(tf) = n.frame {
                 // nearest ancestor that looks like a tile and contains this label...
                 let near = path.iter().rposition(|a| a.frame.map(|f| rect_ok(&f) && contains(&f, &tf)).unwrap_or(false));
@@ -560,6 +578,22 @@ mod tests {
 
     fn page(tiles: Vec<Node>) -> Node {
         n("AXWebArea", "", Some([0.0, 0.0, 1700.0, 1200.0]), &[], tiles)
+    }
+
+    #[test]
+    fn meet_pair_detects_a_larger_call_from_the_people_button() {
+        let mut p = page(vec![n("AXButton", "Show everyone (2)", None, &[], vec![])]);
+        assert!(!meet_has_group_count(&p));
+        p.children[0].desc = "12 participants".into();
+        assert!(meet_has_group_count(&p));
+        p.children[0].role = "AXStaticText".into();
+        assert!(!meet_has_group_count(&p));
+    }
+
+    #[test]
+    fn meet_pair_ignores_post_call_ratings() {
+        let p = page(vec![tile(50.0, 80.0, "Very bad", &[]), tile(510.0, 80.0, "Very good", &[])]);
+        assert!(meet_tiles(&p).is_empty());
     }
 
     #[test]

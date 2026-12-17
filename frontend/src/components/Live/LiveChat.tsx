@@ -20,6 +20,7 @@ interface Props {
   attendees: string[];
   /** The meeting is over: answer about the whole call, and the placeholder says so. */
   finished?: boolean;
+  snapshotFolder?: string | null;
   /** Live workspace owns which panel is visible so chat and transcript cannot overlap. */
   dock?: {
     open: boolean;
@@ -31,7 +32,7 @@ interface Props {
 }
 
 /** Ask about a meeting while it happens or after. */
-export function LiveChat({ getTranscript, notes, title, attendees, finished = false, dock }: Props) {
+export function LiveChat({ getTranscript, notes, title, attendees, finished = false, snapshotFolder, dock }: Props) {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -83,7 +84,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
     setTurns([...history, { role: 'user', text: q }]);
     setBusy(true);
     try {
-      const answer = await askMeeting({ question: q, transcript: await getTranscript(), notes, title, attendees, history, provider, finished });
+      const answer = await askMeeting({ question: q, transcript: await getTranscript(), notes, title, attendees, history, provider, finished, snapshotFolder });
       setTurns(t => [...t, { role: 'assistant', text: answer }]);
     } catch (e) {
       setTurns(history);
@@ -141,6 +142,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
         </button>
       ))}
       <ShareToSlack
+        snapshotFolder={snapshotFolder}
         title={title}
         attendees={attendees}
         kinds={['followup', 'short']}
@@ -240,7 +242,7 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
         <>
           <ChatProviderConnection provider={provider} connection={connection} />
           <p className="px-2 pb-1 pt-0.5 text-xs text-gray-600">
-            Sending shares your question, transcript, notes, meeting details and this chat history with {label}.
+            Sending shares your question, transcript, notes, meeting details and this chat history with {label}. Screen text is included only if enabled in Settings.
           </p>
         </>
       )}

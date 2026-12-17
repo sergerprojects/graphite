@@ -15,7 +15,11 @@ import {
     type TranscriptDisplaySegment,
 } from "@/lib/transcript-display-blocks";
 
+import { toast } from 'sonner';
+import { snapshotTarget, type SnapshotJump } from '@/lib/snapshot-jump';
+
 export interface VirtualizedTranscriptViewProps {
+    snapshotJump?: SnapshotJump;
     /** Transcript segments to display */
     segments: TranscriptDisplaySegment[];
     /** Join nearby live fragments into readable paragraphs. */
@@ -243,6 +247,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
 
 export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps> = ({
     segments,
+    snapshotJump,
     groupSpeakerRows = false,
     isRecording = false,
     isPaused = false,
@@ -288,7 +293,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     });
 
     // Custom hook for auto-scrolling (supports both virtualized and non-virtualized)
-    useAutoScroll({
+    const { setAutoScroll } = useAutoScroll({
         scrollRef,
         segments,
         isRecording,
@@ -296,8 +301,45 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         virtualizer,
         // Follow incoming raw rows even when they grow an existing paragraph.
         virtualizationThreshold: useVirtualization ? 0 : Infinity,
-        disableAutoScroll,
+        disableAutoScroll: disableAutoScroll || !!snapshotJump,
     });
+
+    const pageAttempt = useRef<{ request: SnapshotJump; count: number }>();
+    useEffect(() => {
+        if (!snapshotJump || isLoadingMore) return;
+        const target = snapshotTarget(blocks, snapshotJump.at, hasMore);
+        if (target === 'load' && onLoadMore) {
+            // The pagination hook debounces for 100 ms. Stop on errors or stalled pages.
+            if (pageAttempt.current?.request !== snapshotJump || pageAttempt.current.count !== segments.length) {
+                const timer = setTimeout(() => {
+                    pageAttempt.current = { request: snapshotJump, count: segments.length };
+                    onLoadMore();
+                }, 120);
+                return () => clearTimeout(timer);
+            }
+        }
+        if (!target || target === 'load') {
+            toast.info('No transcript available at this time.');
+            snapshotJump.done();
+            return;
+        }
+        setAutoScroll(false);
+        if (useVirtualization) virtualizer.scrollToIndex(target.index, { align: 'center' });
+        let attempts = 0;
+        const center = () => {
+            const line = document.getElementById(`segment-${target.id}`);
+            if (line && scrollRef.current?.contains(line)) {
+                line.scrollIntoView({ block: 'center' });
+                line.animate?.([{ backgroundColor: 'rgba(230, 177, 56, .45)' }, { backgroundColor: 'transparent' }], 2200);
+            } else if (++attempts < 12) {
+                frame = requestAnimationFrame(center);
+                return;
+            }
+            snapshotJump.done();
+        };
+        let frame = requestAnimationFrame(center);
+        return () => cancelAnimationFrame(frame);
+    }, [snapshotJump, blocks, hasMore, isLoadingMore, onLoadMore, segments.length, setAutoScroll, useVirtualization, virtualizer]);
 
     // Streaming text effect hook (typewriter animation for new transcripts)
     const { streamingSegmentId, getDisplayText } = useTranscriptStreaming(

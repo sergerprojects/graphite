@@ -78,6 +78,7 @@ function meetingChat(finished = false, chatOpen = true) {
       attendees={['Example Person']}
       getTranscript={getTranscript}
       notes="Fictional notes"
+      snapshotFolder={finished ? 'saved-fiction' : 'live-fiction'}
       finished={finished}
       dock={finished ? undefined : {
         open: chatOpen,
@@ -115,7 +116,7 @@ describe('meeting chat uses the saved Graphite AI provider', () => {
     await change('Ask about this meeting', 'First question');
     await send();
     expect(invoke).toHaveBeenLastCalledWith('meeting_chat', expect.objectContaining({
-      provider: 'local', question: 'First question', finished: false,
+      provider: 'local', question: 'First question', finished: false, snapshotFolder: 'live-fiction',
     }));
     expect(invoke.mock.lastCall?.[1]).not.toHaveProperty('model');
 
@@ -192,7 +193,7 @@ describe('meeting chat uses the saved Graphite AI provider', () => {
     expect(getTranscript).not.toHaveBeenCalled();
     await send();
     expect(invoke).toHaveBeenLastCalledWith('meeting_chat', expect.objectContaining({
-      provider: 'chatgpt', question: 'Saved meeting question', finished: true,
+      provider: 'chatgpt', question: 'Saved meeting question', finished: true, snapshotFolder: 'saved-fiction',
     }));
   });
 

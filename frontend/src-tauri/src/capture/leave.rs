@@ -252,6 +252,10 @@ fn is_scoped_end_panel(panel: &Node) -> bool {
         })
 }
 
+pub(super) fn live_meet_page(page: &Node) -> bool {
+    matches!(classify_page(page, false), PageState::Live)
+}
+
 fn classify_page(page: &Node, home: bool) -> PageState {
     let mut controls = false;
     let mut reconnecting = false;

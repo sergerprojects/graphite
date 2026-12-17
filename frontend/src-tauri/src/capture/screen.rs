@@ -2,10 +2,9 @@
 //!
 //! - list a process's windows and capture one as a `Frame` (ScreenCaptureKit, needs
 //!   Screen Recording permission),
-//! - read the text out of a saved PNG (Apple Vision, on-device).
+//! - read the text out of a cropped frame (Apple Vision, on-device).
 
 use super::frame::Frame;
-use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
@@ -20,7 +19,9 @@ pub struct WindowInfo {
 #[cfg(target_os = "macos")]
 pub async fn windows_of_pid(pid: i32) -> Result<Vec<WindowInfo>, String> {
     use cidre::sc;
-    let content = sc::ShareableContent::current().await.map_err(|e| format!("{e:?}"))?;
+    let content = sc::ShareableContent::current()
+        .await
+        .map_err(|e| format!("{e:?}"))?;
     let mut out = Vec::new();
     for w in content.windows().iter() {
         let Some(app) = w.owning_app() else { continue };
@@ -41,20 +42,30 @@ pub async fn windows_of_pid(pid: i32) -> Result<Vec<WindowInfo>, String> {
 
 /// Picture of one window at its pixel size. The window must be on screen.
 #[cfg(target_os = "macos")]
-pub async fn capture_window(id: u32, width_px: usize, height_px: usize) -> Result<Frame, String> {
+pub async fn capture_verified(target: &WindowInfo) -> Result<Frame, String> {
     use cidre::{cv, sc};
-    let content = sc::ShareableContent::current().await.map_err(|e| format!("{e:?}"))?;
+    let content = sc::ShareableContent::current()
+        .await
+        .map_err(|e| format!("{e:?}"))?;
     let window = content
         .windows()
         .iter()
-        .find(|w| w.id() == id)
+        .find(|w| {
+            let f = w.frame();
+            w.id() == target.id
+                && w.is_on_screen()
+                && w.owning_app()
+                    .is_some_and(|app| app.process_id() == target.pid)
+                && w.title().map(|t| t.to_string()).unwrap_or_default() == target.title
+                && [f.origin.x, f.origin.y, f.size.width, f.size.height] == target.frame
+        })
         .ok_or_else(|| "window is gone".to_string())?
         .retained();
     let filter = sc::ContentFilter::with_desktop_independent_window(&window);
     // The window's real pixel size: its size in points times the display's scale (1 on a plain
     // monitor, 2 on a Retina one). Asking for more does not enlarge it, it pads the picture with
     // black, and then every position worked out from the picture's size is off.
-    let (mut w, mut h) = (width_px, height_px);
+    let (mut w, mut h) = (target.frame[2] as usize, target.frame[3] as usize);
     let info = sc::ShareableContent::info_for_filter(&filter);
     let (scale, rect) = (info.point_pixel_scale() as f64, info.content_rect());
     if scale > 0.0 && rect.size.width > 0.0 && rect.size.height > 0.0 {
@@ -67,7 +78,9 @@ pub async fn capture_window(id: u32, width_px: usize, height_px: usize) -> Resul
     cfg.set_scales_to_fit(true);
     cfg.set_pixel_format(cv::PixelFormat::_32_BGRA);
     cfg.set_shows_cursor(false);
-    let buf = sc::ScreenshotManager::capture_sample_buf(&filter, &cfg).await.map_err(|e| format!("{e:?}"))?;
+    let buf = sc::ScreenshotManager::capture_sample_buf(&filter, &cfg)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
     let image = buf.image_buf().ok_or("no image in capture")?;
     // SAFETY: the sample buffer of a screenshot holds a pixel buffer.
     let pixels: &cv::PixelBuf = unsafe { &*(image as *const cv::ImageBuf as *const cv::PixelBuf) };
@@ -111,13 +124,36 @@ fn pixel_buf_to_frame(pb: &cidre::cv::PixelBuf) -> Result<Frame, String> {
     }
 }
 
-/// Text found in a PNG, top to bottom, one line per recognised line. None when
-/// nothing readable or Vision fails.
+/// Vision receives only the verified presentation crop, never a temporary file.
 #[cfg(target_os = "macos")]
-pub fn ocr_png(path: &Path) -> Option<String> {
-    use cidre::{ns, vn};
-    let url = ns::Url::with_fs_path_str(path.to_str()?, false);
-    let handler = vn::ImageRequestHandler::with_url(&url, None);
+pub fn ocr_frame(frame: &Frame) -> Option<String> {
+    use cidre::{cv, ns, vn};
+    let pb = cv::PixelBuf::new(frame.w, frame.h, cv::PixelFormat::_32_BGRA, None).ok()?;
+    let raw = &*pb as *const cv::PixelBuf as *const std::ffi::c_void;
+    let width = frame.w.checked_mul(4)?;
+    if frame.bgra.len() != width.checked_mul(frame.h)? {
+        return None;
+    }
+    // SAFETY: a newly allocated, uniquely held BGRA pixel buffer is write
+    // locked until every row has been copied within its checked stride.
+    unsafe {
+        if CVPixelBufferLockBaseAddress(raw, 0) != 0 {
+            return None;
+        }
+        let stride = CVPixelBufferGetBytesPerRow(raw);
+        let dst = CVPixelBufferGetBaseAddress(raw).cast_mut();
+        if dst.is_null() || stride < width {
+            CVPixelBufferUnlockBaseAddress(raw, 0);
+            return None;
+        }
+        for (i, row) in frame.bgra.chunks_exact(width).enumerate() {
+            std::ptr::copy_nonoverlapping(row.as_ptr(), dst.add(i * stride), width);
+        }
+        if CVPixelBufferUnlockBaseAddress(raw, 0) != 0 {
+            return None;
+        }
+    }
+    let handler = vn::ImageRequestHandler::with_cv_pixel_buf(&pb, None)?;
     let mut req = vn::RecognizeTextRequest::new();
     req.set_recognition_level(vn::RequestTextRecognitionLevel::Accurate);
     req.set_uses_lang_correction(true);
@@ -141,10 +177,10 @@ pub async fn windows_of_pid(_pid: i32) -> Result<Vec<WindowInfo>, String> {
     Err("only on macOS".into())
 }
 #[cfg(not(target_os = "macos"))]
-pub async fn capture_window(_id: u32, _w: usize, _h: usize) -> Result<Frame, String> {
+pub async fn capture_verified(_target: &WindowInfo) -> Result<Frame, String> {
     Err("only on macOS".into())
 }
 #[cfg(not(target_os = "macos"))]
-pub fn ocr_png(_path: &Path) -> Option<String> {
+pub fn ocr_frame(_frame: &Frame) -> Option<String> {
     None
 }

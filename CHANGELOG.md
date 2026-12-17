@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.56
+- On Mac, use View → Zoom In, Zoom Out or Actual Size. Graphite remembers the main window zoom level between launches.
+- On Mac, capture shared presentations in Google Meet in Chrome, Slack Desktop Huddles, Teams Desktop and Zoom. Capture depends on detecting a separate, visible shared area. These layouts have been tested in simulation and still need live-call verification.
+- Save a snapshot manually with Command-Shift-S, see capture status and jump from a saved image to the transcript. Improved detection of small changes and repeated slides.
+- Use locally recognized slide text in summaries, action items and Ask. Sharing extracted text with cloud models requires a separate opt-in.
+- Create reusable recipes from Home and prepare editable email drafts. Improve speaker labels in confirmed one-on-one calls.
+
 ## 0.9.55
 - Merge saved meetings into a new note and generate a combined summary while preserving the originals.
 - Ask across saved meetings on Home, expand folders, and choose Light, Dark or System. Update failures offer recovery steps and a download link.

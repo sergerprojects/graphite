@@ -6,7 +6,7 @@ import { toast } from 'sonner';
 import { ChevronLeft, ChevronRight, Copy, Download, Trash2, X } from 'lucide-react';
 import { MeetingImage, deleteMeetingImage, exportMeetingImage, readMeetingImage } from '@/lib/capture';
 
-function clock(sec: number | null): string {
+export function clock(sec: number | null): string {
   if (sec == null) return '';
   const s = Math.max(0, Math.floor(sec));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -18,11 +18,12 @@ interface Props {
   index: number;
   onIndex: (i: number) => void;
   onClose: () => void;
+  onJump?: (at: number) => void;
   onDeleted: () => void;
 }
 
 /** Full-size view of one snapshot: previous / next, copy, download, remove, close. */
-export function ImageViewer({ folder, images, index, onIndex, onClose, onDeleted }: Props) {
+export function ImageViewer({ folder, images, index, onIndex, onClose, onDeleted, onJump }: Props) {
   const img = images[index];
   const [showText, setShowText] = useState(false);
 
@@ -89,7 +90,11 @@ export function ImageViewer({ folder, images, index, onIndex, onClose, onDeleted
       <div className="flex items-center justify-between p-4 text-white" onClick={e => e.stopPropagation()}>
         <div className="text-sm">
           {index + 1} of {images.length}
-          {img.at != null && <span className="ml-3 text-white/70">{clock(img.at)} into the meeting</span>}
+          {img.at != null && (onJump ? (
+            <button className="ml-3 underline underline-offset-4" onClick={() => { onClose(); onJump(img.at!); }}>
+              Transcript at {clock(img.at)}
+            </button>
+          ) : <span className="ml-3 text-white/70">{clock(img.at)} into the meeting</span>)}
         </div>
         <div className="flex items-center gap-2">
           <button className={btn} onClick={copy} aria-label="Copy image" title="Copy">

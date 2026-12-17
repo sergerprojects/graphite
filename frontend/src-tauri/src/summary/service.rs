@@ -529,6 +529,24 @@ impl SummaryService {
             if words.is_empty() { custom_prompt } else { format!("{}\n\n{}", custom_prompt.trim(), words).trim().to_string() }
         };
 
+        // Bounded source evidence only in this generation. Never write OCR into
+        // the saved transcript or the user prompt. The cache hashes these inputs.
+        let mut text = text;
+        let mut used_screens = false;
+        let local = provider == LLMProvider::BuiltInAI;
+        if (local || matches!(provider, LLMProvider::ClaudeCode | LLMProvider::ChatgptAccount))
+            && crate::capture::snapshot_ai_allowed(&_app, local)
+        {
+            let folder = MeetingsRepository::get_meeting_metadata(&pool, &meeting_id).await
+                .ok().flatten().and_then(|m| m.folder_path);
+            let screens = crate::chat::visual::excerpts(folder.as_deref(), &custom_prompt, 6000);
+            if !screens.is_empty() {
+                text.push_str("\n\nShared screens (OCR evidence):\n");
+                text.push_str(&screens);
+                used_screens = true;
+            }
+        }
+
         let cache_source = build_summary_cache_source(
             &text,
             &custom_prompt,
@@ -603,7 +621,7 @@ impl SummaryService {
                     "✓ Successfully processed {} chunks for meeting_id: {}. Duration: {:.2}s",
                     generated.successful_chunk_count, meeting_id, duration
                 );
-                let result_json = match build_summary_result_json(
+                let mut result_json = match build_summary_result_json(
                     &generated.final_markdown,
                     &generated.english_markdown,
                     cache_source,
@@ -619,6 +637,9 @@ impl SummaryService {
                     }
                 };
 
+                if used_screens {
+                    result_json["used_snapshot_text"] = serde_json::json!(true);
+                }
                 match SummaryProcessesRepository::update_process_completed(
                     &pool,
                     &meeting_id,

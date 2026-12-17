@@ -20,6 +20,9 @@ pub struct Node {
     /// Used in memory by the Meet watcher to correlate a selected page.
     #[serde(skip)]
     pub url: String,
+    /// A partial tree cannot prove the absence of a chat panel or local share control.
+    #[serde(skip)]
+    pub truncated: bool,
     /// x, y, width, height in screen points.
     pub frame: Option<[f64; 4]>,
     pub children: Vec<Node>,
@@ -429,11 +432,16 @@ mod mac {
             if let Some(kids) = copy_attr(el, &a.children) {
                 for k in array_items(&kids) {
                     if *count >= lim.max_nodes || started.elapsed() > lim.max_time {
+                        node.truncated = true;
                         break;
                     }
-                    node.children.push(read(k, a, depth + 1, started, count, lim));
+                    let child = read(k, a, depth + 1, started, count, lim);
+                    node.truncated |= child.truncated;
+                    node.children.push(child);
                 }
             }
+        } else {
+            node.truncated = true;
         }
         node
     }

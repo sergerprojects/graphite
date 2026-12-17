@@ -208,7 +208,7 @@ export function PermissionsStep({ onContinue }: { onContinue: () => void }) {
             compact
             icon={<MonitorPlay className="w-5 h-5" />}
             title="Screen Recording"
-            description="Saves pictures of slides people share. If macOS says to quit and reopen, do that."
+            description="With Accessibility, saves shared content in Meet (Chrome), Slack Huddles, Teams and Zoom. Restart only after recording has finished."
             status={screenRecording}
             onAction={handleScreenRecording}
           />

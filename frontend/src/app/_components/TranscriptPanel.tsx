@@ -12,6 +12,7 @@ import { peekContinue } from '@/lib/continue-meeting';
 import type { Transcript } from '@/types';
 import '@/components/Live/live-dock.css';
 import { LiveChat } from '@/components/Live/LiveChat';
+import type { SnapshotJump } from '@/lib/snapshot-jump';
 import { ImageStrip } from '@/components/Images/ImageStrip';
 import { NotesBox } from '@/components/Live/NotesBox';
 import { invoke } from '@tauri-apps/api/core';
@@ -92,6 +93,7 @@ export function TranscriptPanel({
     };
   }, [isRecording]);
   const [notes, setNotes] = useState('');
+  const [snapshotJump, setSnapshotJump] = useState<SnapshotJump>();
   const [activePanel, setActivePanel] = useState<'transcript' | 'chat' | null>(null);
   const showTranscript = activePanel === 'transcript';
   const showChat = activePanel === 'chat';
@@ -128,6 +130,7 @@ export function TranscriptPanel({
   const [liveFolder, setLiveFolder] = useState<string | null>(null);
   useEffect(() => {
     if (!isRecording) {
+      setSnapshotJump(undefined);
       setLiveFolder(null);
       return;
     }
@@ -344,8 +347,12 @@ export function TranscriptPanel({
             </div>
             <div className="flex justify-center px-4 pb-6 pt-4">
               <div className="w-full max-w-[750px]">
+                <ImageStrip folder={liveFolder} live={isRecording} paused={isPaused} onJump={at => {
+                  const shift = earlier.length ? Math.max(0, ...earlier.map(t => t.audio_end_time ?? t.audio_start_time ?? 0)) + 1 : 0;
+                  setActivePanel('transcript');
+                  setSnapshotJump({ at: at + shift, done: () => setSnapshotJump(undefined) });
+                }} />
                 <NotesBox value={notes} onChange={setNotes} />
-                <ImageStrip folder={liveFolder} live />
               </div>
             </div>
           </>
@@ -440,6 +447,7 @@ export function TranscriptPanel({
                 )}
                 <div className="min-h-0 flex-1 px-5 py-3">
                   <VirtualizedTranscriptView
+                    snapshotJump={snapshotJump}
                     segments={segments}
                     isRecording={isRecording}
                     isPaused={isPaused}
@@ -453,6 +461,7 @@ export function TranscriptPanel({
               </section>
             )}
             <LiveChat
+              snapshotFolder={liveFolder}
               getTranscript={() =>
                 segments
                   .map(seg => {

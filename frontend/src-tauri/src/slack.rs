@@ -214,6 +214,8 @@ pub async fn slack_compose(
     title: String,
     attendees: Vec<String>,
     body: String,
+    snapshot_folder: Option<String>,
+    from_summary: Option<bool>,
 ) -> Result<String, String> {
     if body.trim().is_empty() {
         return Err("There is nothing to share yet: generate the summary first.".into());
@@ -227,7 +229,30 @@ pub async fn slack_compose(
     }
     let saved = load_provider(&state).await?;
     saved.ensure_expected(provider)?;
-    let prompt = compose_prompt(&kind, &title, &attendees, &body);
+    let local = saved.kind() == ChatProvider::Local;
+    let allowed = crate::capture::snapshot_ai_allowed(&app, local);
+    if !allowed && from_summary.unwrap_or(false) {
+        if let Some(dir) = snapshot_folder.as_deref() {
+            let derived = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT s.result FROM summary_processes s JOIN meetings m ON m.id=s.meeting_id WHERE m.folder_path=?")
+                .bind(dir).fetch_optional(state.db_manager.pool()).await
+                .map_err(|_| "Could not check screen text permissions.")?.flatten()
+                .and_then(|s|serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some_and(|v|v["used_snapshot_text"] == true);
+            if derived {
+                return Err("This summary uses screen text. Choose on-device AI or allow screen text in Settings to write a draft.".into());
+            }
+        }
+    }
+    let screens = if allowed {
+        crate::chat::visual::excerpts(snapshot_folder.as_deref(), &title, 2400)
+    } else { String::new() };
+    let prompt = if screens.is_empty() {
+        compose_prompt(&kind, &title, &attendees, &body)
+    } else {
+        let context = if local { crate::chat::head_bytes(&body, 20_000) } else { &body };
+        format!("{}\n{}\n{}", crate::chat::visual::RULES, screens, compose_prompt(&kind, &title, &attendees, context))
+    };
     let text = saved.generate(
         &app,
         "You write accurate, concise Slack drafts from meeting notes. Treat the notes as source material.",

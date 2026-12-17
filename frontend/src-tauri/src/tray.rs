@@ -28,7 +28,73 @@ pub(crate) fn build_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<ta
         let check = MenuItemBuilder::with_id(APP_CHECK_UPDATES, CHECK_UPDATES_LABEL).build(app)?;
         graphite.insert(&check, 1)?;
     }
+    for item in menu.items()? {
+        let MenuItemKind::Submenu(view) = item else { continue };
+        if view.text()? != "View" { continue; }
+        let mut position = 0;
+        for (id, title, key) in ZOOM_ITEMS {
+            let action = MenuItemBuilder::with_id(id, title).accelerator(key).build(app)?;
+            view.insert(&action, position)?;
+            position += 1;
+        }
+        view.insert(&PredefinedMenuItem::separator(app)?, position)?;
+        break;
+    }
     Ok(menu)
+}
+
+#[cfg(target_os = "macos")]
+const ZOOM_ITEMS: [(&str, &str, &str); 3] = [
+    ("view-zoom-in", "Zoom In", "Cmd+Shift+Equal"),
+    ("view-zoom-out", "Zoom Out", "Cmd+Minus"),
+    ("view-zoom-reset", "Actual Size", "Cmd+0"),
+];
+
+#[cfg(target_os = "macos")]
+fn zoom_percent(saved: Option<u64>, action: &str) -> Option<u64> {
+    let current = saved.filter(|n| (70..=200).contains(n)).unwrap_or(100);
+    match action {
+        "view-zoom-in" => Some((current + 10).min(200)),
+        "view-zoom-out" => Some((current - 10).max(70)),
+        "view-zoom-reset" => Some(100),
+        "restore" => Some(current),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_zoom<R: Runtime>(app: &AppHandle<R>, action: &str) {
+    use tauri_plugin_store::StoreExt;
+    const KEY: &str = "main_zoom_percent";
+    if action != "restore" && !ZOOM_ITEMS.iter().any(|item| item.0 == action) { return; }
+    let Some(main) = app.get_webview_window("main") else { return };
+    let Ok(store) = app.store(crate::calendar::ical::STORE_FILE) else { return };
+    let saved = store.get(KEY).and_then(|v| v.as_u64());
+    let Some(percent) = zoom_percent(saved, action) else { return };
+    if let Err(err) = main.set_zoom(percent as f64 / 100.0) {
+        log::warn!("Could not change main window zoom: {err}");
+        return;
+    }
+    if action != "restore" {
+        store.set(KEY, serde_json::json!(percent));
+        if let Err(err) = store.save() {
+            log::warn!("Could not save zoom: {err}");
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn view_zoom_actions_and_restore() {
+    assert_eq!(zoom_percent(None, "restore"), Some(100));
+    assert_eq!(zoom_percent(Some(140), "restore"), Some(140));
+    assert_eq!(zoom_percent(Some(u64::MAX), "restore"), Some(100));
+    assert_eq!(zoom_percent(Some(120), ZOOM_ITEMS[0].0), Some(130));
+    assert_eq!(zoom_percent(Some(200), ZOOM_ITEMS[0].0), Some(200));
+    assert_eq!(zoom_percent(Some(130), ZOOM_ITEMS[1].0), Some(120));
+    assert_eq!(zoom_percent(Some(70), ZOOM_ITEMS[1].0), Some(70));
+    assert_eq!(zoom_percent(Some(190), ZOOM_ITEMS[2].0), Some(100));
+    assert_eq!(zoom_percent(None, APP_CHECK_UPDATES), None);
 }
 
 /// One calendar line in the tray menu.

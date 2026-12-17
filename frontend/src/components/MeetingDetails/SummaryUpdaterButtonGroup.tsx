@@ -10,11 +10,12 @@ import { ShareToSlack } from '@/components/Slack/ShareToSlack';
 interface Props {
   onCopy: () => Promise<void>;
   slackTitle: string;
+  snapshotFolder?: string | null;
   getSlackBody: () => Promise<string>;
 }
 
 /** Getting the summary out of Graphite: copy it, or share it to Slack. */
-export function SummaryShareButtons({ onCopy, slackTitle, getSlackBody }: Props) {
+export function SummaryShareButtons({ onCopy, slackTitle, getSlackBody, snapshotFolder }: Props) {
   return (
     <ButtonGroup>
       <Button
@@ -31,6 +32,8 @@ export function SummaryShareButtons({ onCopy, slackTitle, getSlackBody }: Props)
       </Button>
       <ShareToSlack
         title={slackTitle}
+        snapshotFolder={snapshotFolder}
+        fromSummary
         kinds={['short', 'full', 'followup']}
         getBody={getSlackBody}
         trigger={open => (

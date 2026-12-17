@@ -5,8 +5,6 @@ import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
 import { Button } from '@/components/ui/button';
 import {
-  probeCallApp,
-  testWindowCapture,
   testSpeakers,
   forgetSavedVoices,
   CaptureStatus,
@@ -17,6 +15,7 @@ import {
   setCaptureNames,
   setCaptureSnapshots,
   setCaptureOwnShares,
+  setSnapshotCloudText,
 } from '@/lib/capture';
 
 function PermissionRow({
@@ -78,6 +77,15 @@ export function CaptureSettings() {
     }
   };
 
+  const toggleCloudText = async (on: boolean) => {
+    try {
+      await setSnapshotCloudText(on);
+      setStatus(s => s ? { ...s, snapshot_cloud_text: on } : s);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
   const toggleOwnShares = async (on: boolean) => {
     try {
       await setCaptureOwnShares(on);
@@ -92,7 +100,7 @@ export function CaptureSettings() {
       await setCaptureSnapshots(on);
       setStatus(s => (s ? { ...s, snapshots: on } : s));
       if (on) {
-        toast.info('Snapshots keep pictures of what other people share, on this Mac only. Make sure everyone on the call is fine with that.');
+        toast.info('Snapshots save shared content on this Mac. Make sure everyone on the call is fine with that.');
         if (status && !status.screen_recording) await setUpScreen();
         if (status && !status.accessibility) await setUpAccessibility();
       }
@@ -124,36 +132,35 @@ export function CaptureSettings() {
           <div className="flex-1 pr-4">
             <div className="font-medium">Snapshots of shared screens</div>
             <div className="text-sm text-gray-600">
-              On Google Meet, when someone shares their screen, saves pictures of the slides and documents with the meeting. Pictures stay on this Mac. Only other people&apos;s shares are captured, never yours.
+              During recording, Graphite saves changes to shared content in Google Meet (Chrome), Slack desktop Huddles, Teams and Zoom on this Mac. Keep the presentation visible. Use the camera in live notes or press ⌘⇧S to save a snapshot. Pause recording to pause snapshots.
             </div>
           </div>
-          <Switch checked={status?.snapshots ?? false} disabled={!status} onCheckedChange={toggleSnapshots} />
+          <Switch aria-label="Snapshots of shared screens" checked={status?.snapshots ?? false} disabled={!status} onCheckedChange={toggleSnapshots} />
         </div>
         {status && status.snapshots && (
           <div className="space-y-2">
             <PermissionRow granted={status.screen_recording} label="Screen Recording" onSetUp={setUpScreen} />
             <PermissionRow granted={status.accessibility} label="Accessibility" onSetUp={setUpAccessibility} />
             <div className="flex items-center justify-between gap-3 pt-1 text-sm text-gray-600">
-              <span>Also capture my own shared screen (to try it out alone)</span>
-              <Switch checked={status.own_shares} onCheckedChange={toggleOwnShares} />
+              <span>Include my own presentations when supported</span>
+              <Switch aria-label="Include my own presentations" checked={status.own_shares} onCheckedChange={toggleOwnShares} />
             </div>
           </div>
         )}
+        <div className="flex items-center justify-between gap-3 border-t pt-3">
+          <div>
+            <div className="font-medium">Share snapshot text with cloud AI</div>
+            <p className="text-sm text-gray-600">Allow Graphite to include text read from saved snapshots when using Claude or ChatGPT. On-device AI keeps this text local. Images stay on this Mac.</p>
+          </div>
+          <Switch aria-label="Share snapshot text with cloud AI" checked={status?.snapshot_cloud_text ?? false}
+            disabled={!status} onCheckedChange={toggleCloudText} />
+        </div>
       </div>
     </div>
   );
 }
 
-/** Developer tools: save what Graphite can read from a call app, to tune detection. */
 export function CaptureDiagnostics() {
-  const testCapture = async () => {
-    try {
-      toast.success(await testWindowCapture('chrome'), { duration: 15000 });
-    } catch (e) {
-      toast.error(String(e));
-    }
-  };
-
   const forgetVoices = async () => {
     try {
       await forgetSavedVoices();
@@ -171,27 +178,14 @@ export function CaptureDiagnostics() {
     }
   };
 
-  const probe = async (app: 'zoom' | 'teams' | 'chrome') => {
-    try {
-      const path = await probeCallApp(app);
-      toast.success(`Saved: `);
-    } catch (e) {
-      toast.error(String(e));
-    }
-  };
-
   return (
     <div className="space-y-3">
       <div className="p-4 border rounded-lg space-y-2">
         <div className="font-medium">Call-app diagnostics</div>
         <div className="text-sm text-gray-600">
-          While you are in a call, save what Graphite can read from the call app. Used to tune name and screen-share detection. Contains participant names, so keep it private.
+          Check speaker detection during a call or clear saved voices from this Mac.
         </div>
-        <div className="flex gap-2">
-          <Button size="sm" variant="outline" onClick={() => probe('zoom')}>Zoom</Button>
-          <Button size="sm" variant="outline" onClick={() => probe('teams')}>Teams</Button>
-          <Button size="sm" variant="outline" onClick={() => probe('chrome')}>Google Meet (Chrome)</Button>
-          <Button size="sm" variant="outline" onClick={testCapture}>Test picture + text (Chrome)</Button>
+        <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={checkSpeakers}>Who is speaking now?</Button>
           <Button size="sm" variant="outline" onClick={forgetVoices}>Forget remembered voices</Button>
         </div>

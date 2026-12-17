@@ -40,5 +40,5 @@ export function MeetingChat({ meetingId, title, folder }: Props) {
       .join('\n');
   }, [meetingId]);
 
-  return <LiveChat finished getTranscript={getTranscript} notes={notes} title={title} attendees={[]} />;
+  return <LiveChat finished snapshotFolder={folder} getTranscript={getTranscript} notes={notes} title={title} attendees={[]} />;
 }

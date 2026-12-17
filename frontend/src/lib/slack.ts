@@ -54,7 +54,7 @@ export function matchRecentTargets(query: string): SlackTarget[] {
 }
 
 /** Draft the message text for Slack. */
-export function composeSlack(args: { kind: SlackKind; title: string; attendees: string[]; body: string; provider?: MeetingAiProvider }): Promise<string> {
+export function composeSlack(args: { snapshotFolder?: string | null; fromSummary?: boolean; kind: SlackKind; title: string; attendees: string[]; body: string; provider?: MeetingAiProvider }): Promise<string> {
   return invoke<string>('slack_compose', args);
 }
 
