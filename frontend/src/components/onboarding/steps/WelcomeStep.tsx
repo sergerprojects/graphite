@@ -29,8 +29,8 @@ export function WelcomeStep() {
     },
     {
       icon: CalendarDays,
-      title: 'Connect your calendar',
-      detail: 'Optional. Use calendar events to name meetings and see who was invited.',
+      title: 'Connect your work apps',
+      detail: 'Optional. See upcoming meetings and look up job titles in Slack.',
     },
   ];
 

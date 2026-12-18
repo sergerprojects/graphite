@@ -203,7 +203,7 @@ export function HomeView() {
         <HomeAsk events={week?.events ?? []} />
         {week && !week.enabled && (
           <p className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-            Your calendar isn’t connected. <button className="underline" onClick={() => router.push('/settings#calendar')}>Open Calendar settings</button>
+            Your calendar isn’t connected. <button className="underline" onClick={() => router.push('/settings#connections')}>Open Connections</button>
           </p>
         )}
         {(refreshFailed || (week?.enabled && week.error)) && (

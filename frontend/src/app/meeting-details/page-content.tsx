@@ -7,10 +7,12 @@ import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import Analytics from '@/lib/analytics';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
+import { MeetingChat } from '@/components/MeetingDetails/MeetingChat';
+import { TranscriptButtonGroup } from '@/components/MeetingDetails/TranscriptButtonGroup';
 import { TranscriptPanel } from '@/components/MeetingDetails/TranscriptPanel';
 import { SavedCalendarLink } from '@/components/Calendar/CalendarLink';
 import { SummaryPanel } from '@/components/MeetingDetails/SummaryPanel';
-import { MeetingDetailsSplitView, type MeetingDetailsTab } from '@/components/MeetingDetails/MeetingDetailsSplitView';
+import { MeetingDetailsView, type MeetingDetailsTab } from '@/components/MeetingDetails/MeetingDetailsView';
 
 // Custom hooks
 import { useMeetingData } from '@/hooks/meeting-details/useMeetingData';
@@ -136,7 +138,7 @@ export default function PageContent({
       && !manuallySelectedTabMeetingIdsRef.current.has(meeting.id)
     ) {
       autoSwitchedSummaryMeetingIdsRef.current.add(meeting.id);
-      setActiveTab('summary');
+      setActiveTab('notes');
     }
   }, [meeting.id, meetingData.aiSummary, summaryGeneration.summaryStatus]);
 
@@ -147,25 +149,45 @@ export default function PageContent({
       transition={{ duration: 0.3, ease: 'easeOut' }}
       className="flex flex-col h-screen min-w-0 bg-gray-50"
     >
-      <SavedCalendarLink key={meeting.id} meetingId={meeting.id} onLinked={title => {
-        meetingData.updateMeetingTitle(title);
-        toast.success('Linked to calendar event');
-      }} />
-      <div className="flex flex-1 min-w-0 overflow-hidden">
-        <MeetingDetailsSplitView
+      <div className="mx-auto flex min-h-0 w-full max-w-[1000px] flex-1 flex-col bg-white sm:px-4">
+        <header className="flex shrink-0 flex-wrap items-center gap-x-3 px-4 pt-5 pb-1">
+          <h1 className="min-w-0 flex-1 truncate font-serif text-2xl font-semibold" title={meetingData.meetingTitle}>
+            {meetingData.meetingTitle}
+          </h1>
+          <SavedCalendarLink key={meeting.id} meetingId={meeting.id} onLinked={title => {
+            meetingData.updateMeetingTitle(title);
+            toast.success('Linked to calendar event');
+          }} />
+        </header>
+        <MeetingDetailsView
           activeTab={activeTab}
           onTabChange={(tab) => {
             manuallySelectedTabMeetingIdsRef.current.add(meeting.id);
             setActiveTab(tab);
           }}
+          transcriptActions={
+            <TranscriptButtonGroup
+              transcriptCount={totalCount ?? segments?.length ?? meetingData.transcripts.length}
+              onCopyTranscript={copyOperations.handleCopyTranscript}
+              onOpenMeetingFolder={meetingOperations.handleOpenMeetingFolder}
+              meetingId={meeting.id}
+              meetingFolderPath={meeting.folder_path}
+              onRefetchTranscripts={onRefetchTranscripts}
+            />
+          }
+          notesActions={(totalCount ?? meetingData.transcripts.length) > 0 && (
+            <details className="relative text-sm">
+              <summary className="cursor-pointer text-muted-foreground">Summary instructions{customPrompt.trim() ? ' •' : ''}</summary>
+              <textarea aria-label="Summary instructions"
+                placeholder="Add context for the next summary…"
+                className="block mt-2 h-20 w-80 max-w-full resize-none rounded-lg border bg-white p-2 shadow-lg"
+                value={customPrompt} onChange={e => setCustomPrompt(e.target.value)} />
+            </details>
+          )}
           transcript={
             <TranscriptPanel
               snapshotJump={snapshotJump?.meetingId === meeting.id ? snapshotJump : undefined}
               transcripts={meetingData.transcripts}
-              customPrompt={customPrompt}
-              onPromptChange={setCustomPrompt}
-              onCopyTranscript={copyOperations.handleCopyTranscript}
-              onOpenMeetingFolder={meetingOperations.handleOpenMeetingFolder}
               isRecording={isRecording}
               disableAutoScroll={true}
               usePagination={true}
@@ -176,8 +198,6 @@ export default function PageContent({
               loadedCount={loadedCount}
               onLoadMore={onLoadMore}
               meetingId={meeting.id}
-              meetingFolderPath={meeting.folder_path}
-              meetingTitle={meetingData.meetingTitle}
               onRefetchTranscripts={onRefetchTranscripts}
             />
           }
@@ -217,6 +237,11 @@ export default function PageContent({
             />
           }
         />
+        {(segments?.length || meetingData.transcripts.length) > 0 && (
+          <div className="relative flex shrink-0 border-t border-gray-200 px-3 py-2">
+            <MeetingChat meetingId={meeting.id} title={meetingData.meetingTitle} folder={meeting.folder_path} />
+          </div>
+        )}
       </div>
     </motion.div>
   );

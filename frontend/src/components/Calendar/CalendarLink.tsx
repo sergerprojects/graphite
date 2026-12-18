@@ -1,9 +1,10 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { CalendarPlus, Check, ChevronDown, X } from 'lucide-react';
+import { Invitees } from './Invitees';
+import { Users, CalendarPlus, Check, ChevronDown, X } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
-import { formatEventTime, type CalendarEvent } from '@/lib/calendar';
+import { getEventForMeeting, formatEventTime, type CalendarEvent } from '@/lib/calendar';
 import { dismissLink, linkDismissed } from '@/lib/fresh-note';
 
 interface Props {
@@ -79,21 +80,39 @@ export function CalendarLink({ choices, onLink, meetingId }: Props) {
 
 export function SavedCalendarLink({ meetingId, onLinked }: { meetingId: string; onLinked: (title: string) => void }) {
   const [choices, setChoices] = useState<CalendarEvent[]>([]);
+  const [linked, setLinked] = useState<CalendarEvent | null>(null);
+  const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     let active = true;
-    if (!linkDismissed(meetingId)) {
-      invoke<CalendarEvent[]>('calendar_link_choices', { meetingId })
-        .then(events => { if (active) setChoices(events); })
-        .catch(() => {}); // Calendar suggestions must never block a saved note.
-    }
+    setExpanded(false);
+    setLinked(null);
+    setChoices([]);
+    getEventForMeeting(meetingId).then(async event => {
+      if (!active) return;
+      if (event) setLinked(event);
+      else if (!linkDismissed(meetingId)) {
+        const events = await invoke<CalendarEvent[]>('calendar_link_choices', { meetingId });
+        if (active) setChoices(events);
+      }
+    }).catch(() => {});
     return () => { active = false; };
   }, [meetingId]);
+  if (linked?.attendees.length) return (
+    <div className="shrink-0 self-start px-5 pt-3">
+      <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
+        className="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs hover:bg-muted">
+        <Users className="h-3.5 w-3.5" /> Invitees · {linked.attendees.length}
+      </button>
+      {expanded && <Invitees attendees={linked.attendees} />}
+    </div>
+  );
   if (!choices.length) return null;
   return (
     <div className="shrink-0 self-start px-5 pt-3">
       <CalendarLink meetingId={meetingId} choices={choices} onLink={async event => {
         const title = await invoke<string>('calendar_attach_to_saved', { meetingId, event });
         setChoices([]);
+        setLinked(event);
         onLinked(title);
       }} />
     </div>

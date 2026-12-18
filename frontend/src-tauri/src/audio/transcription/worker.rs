@@ -115,7 +115,8 @@ async fn label_turn<R: Runtime>(
     // Emit the name directly so the saved line retains it without learning
     // a voice from inferred identity.
     if observed.is_none() {
-        if let Some(remote) = names::meet_pair_remote(turn.start, turn.end) {
+        if let Some(remote) = names::meet_pair_remote(turn.start, turn.end)
+            .or_else(|| names::webinar_remote(turn.start, turn.end)) {
             return remote;
         }
     }
@@ -308,7 +309,11 @@ pub fn start_transcription_task<R: Runtime>(
                                                 chunk.interval_source(start, end),
                                                 || names::live_turn_marker(start, end),
                                             ));
+                                        // Keep the original split flag so inferred spans never train a voice.
                                         let joined_chunk = turns.len() > 1;
+                                        let turns = super::continuity::continuous_turns(
+                                            &transcript, turns, &chunk, names::live_turn_marker,
+                                        );
                                         crate::calendar::silence::note_speech();
                                         for turn in turns {
                                             let speaker = label_turn(&app_clone, &chunk, voice_samples.as_deref(), &turn, joined_chunk).await;
@@ -723,6 +728,33 @@ mod speaker_attribution_tests {
                 source_window(0.25, 1.0, 0.0, 0.1),
             ],
         }
+    }
+
+    #[test]
+    fn isolated_mic_frame_does_not_break_remote_speech_but_short_reply_survives() {
+        let mut chunk = fictional_chunk();
+        chunk.source_windows = vec![
+            source_window(0.0, 0.4, 0.0, 0.1),
+            source_window(0.4, 0.48, 0.1, 0.0),
+            source_window(0.48, 1.0, 0.0, 0.1),
+        ];
+        let text = "Please do this";
+        let tokens = vec!["Please".to_owned(), " do".to_owned(), " this".to_owned()];
+        let times = [0.1, 0.4, 0.6];
+        let marker = |_: f64, _: f64| TurnMarker::Name("Fixture".into());
+        let parts = split_turns(text, Some((&tokens, &times)), 0., 1., |start,end|
+            speaker_for_interval(chunk.interval_source(start,end), || marker(start,end)));
+        assert_eq!(parts[1].speaker, Speaker::You);
+        let out = super::super::continuity::continuous_turns(text, parts, &chunk, marker);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text, text);
+        assert_eq!(out[0].speaker, Speaker::Remote(Some("Fixture".into())));
+        let reply = "Please yeah this";
+        let tokens = vec!["Please".to_owned(), " yeah".to_owned(), " this".to_owned()];
+        let parts = split_turns(reply, Some((&tokens, &times)), 0., 1., |start,end|
+            speaker_for_interval(chunk.interval_source(start,end), || marker(start,end)));
+        let out = super::super::continuity::continuous_turns(reply, parts, &chunk, marker);
+        assert_eq!(out[1].speaker, Speaker::You);
     }
 
     #[test]

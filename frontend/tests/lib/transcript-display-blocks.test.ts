@@ -29,16 +29,17 @@ describe('live transcript display blocks', () => {
         expect(transcriptDisplayBlocks(rows, false).every(block => block.segments.length === 1)).toBe(true);
     });
 
-    test('keeps a named turn visible between unidentified fragments without reassigning any row', () => {
+    test('keeps mixed fragments together without reassigning any row', () => {
         const rows = [
             row('a', 20, 20.32, 'Unknown speaker', 'that might'),
             row('b', 20.35, 20.54, 'Ada Park', 'be'),
             row('c', 20.6, 21.4, 'Unknown speaker', 'worth a look.'),
         ];
         const blocks = transcriptDisplayBlocks(rows, true);
-        expect(blocks.map(block => block.speaker)).toEqual(['Unknown speaker', 'Ada Park', 'Unknown speaker']);
-        expect(blocks.map(block => block.segments)).toEqual([[rows[0]], [rows[1]], [rows[2]]]);
-        expect(blocks[1].segments[0]).toBe(rows[1]);
+        expect(blocks.map(block => block.speaker)).toEqual(['Speaker uncertain']);
+        expect(blocks[0].mixedAttribution).toBe(true);
+        expect(blocks.map(block => block.segments)).toEqual([rows]);
+        expect(blocks[0].segments[1]).toBe(rows[1]);
         expect(ids(rows, false)).toEqual([['a'], ['b'], ['c']]);
     });
 
@@ -92,7 +93,7 @@ describe('live transcript display blocks', () => {
     });
 });
 
-test('the live transcript shows a known speaker next to unidentified turns', async () => {
+test('the live transcript renders one neutral paragraph for ambiguous fragments', async () => {
     const { createElement } = await import('react');
     const { renderToStaticMarkup } = await import('react-dom/server');
     const { TooltipProvider } = await import('@/components/ui/tooltip');
@@ -109,7 +110,73 @@ test('the live transcript shows a known speaker next to unidentified turns', asy
         createElement(VirtualizedTranscriptView, { segments, groupSpeakerRows: true }),
     ));
     const paragraphs = [...html.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/g)].map(match => match[1]);
-    expect(html).toContain('>Ada<');
-    expect(html).not.toContain('Speaker uncertain');
-    expect(paragraphs).toEqual(['that might', 'be', 'worth a look.', 'Agreed.']);
+    expect(html).toContain('Ada');
+    expect(html).toContain('Speaker unclear for underlined words');
+    expect(html.match(/decoration-dotted/g)).toHaveLength(2);
+    expect(paragraphs.map(text => text.replace(/<[^>]*>/g, ''))).toEqual(['that might be worth a look.', 'Agreed.']);
+});
+
+test('a trailing interim grows in place while a short reply stays separate', () => {
+    const first = row('a', 0, 0.4, 'Ana', 'We can');
+    for (const text of ['take', 'take it offline.']) {
+        expect(ids([first, { ...row('b', 0.45, 1, 'Ana', text), isPartial: true }])).toEqual([['a','b']]);
+    }
+    expect(ids([first, row('b', 0.41, 0.6, 'Unknown speaker', 'Yeah.')])).toEqual([['a'], ['b']]);
+    expect(ids([first, row('b', 0.39, 0.6, 'Ana', 'take')])).toEqual([['a'], ['b']]);
+});
+
+test('only a confirmed remote gap earns a display name, original labels survive', () => {
+    const left = row('a', 0, 0.4, 'Ana', 'We can');
+    const right = row('c', 0.8, 1.4, 'Ana', 'it offline.');
+    for (const speaker of ['Others', 'Unknown speaker', 'You']) {
+        const middle = row('b', 0.5, 0.7, speaker, 'take');
+        const blocks = transcriptDisplayBlocks([left, middle, right], true);
+        expect(blocks.map(b => b.speaker)).toEqual(speaker === 'You' ? ['Ana','You','Ana']
+            : [speaker === 'Others' ? 'Ana' : 'Speaker uncertain']);
+        expect(middle.speaker).toBe(speaker);
+    }
+});
+
+test('isolated mic frames inside a phrase render neutrally without swallowing replies', () => {
+    const rows = [
+        row('a', 0, 0.6, 'Unknown speaker', 'The files'),
+        row('b', 0.68, 0.76, 'You', 'are'),
+        row('c', 0.92, 1.6, 'Others', 'ready.'),
+        row('d', 1.7, 1.78, 'You', 'Yeah.'),
+        row('e', 2, 2.6, 'Others', 'We did'),
+        row('f', 2.6, 2.76, 'You', 'it.'),
+    ];
+    expect(ids(rows)).toEqual([['a','b','c'], ['d'], ['e','f']]);
+    expect(transcriptDisplayBlocks(rows,true).map(b => b.speaker)).toEqual(['Speaker uncertain','You','Speaker uncertain']);
+    expect(rows[1].speaker).toBe('You');
+    expect(ids([rows[0], {...rows[1], startsNewBlock:true}, rows[2]])).toEqual([['a'],['b'],['c']]);
+});
+
+test('mixed paragraphs retain only an identified remote name and keep raw attribution', () => {
+    const left = row('a', 0, 0.56, 'Ana Park', 'The project');
+    const middle = row('b', 0.56, 1.36, 'Unknown speaker', 'is on');
+    const right = row('c', 1.36, 1.60, 'Ana Park', 'schedule.');
+    const [block] = transcriptDisplayBlocks([left, middle, right], true);
+    expect(block.partialSpeaker).toBe('Ana Park');
+    expect(block.segments.map(s => s.speaker)).toEqual(['Ana Park','Unknown speaker','Ana Park']);
+    for (const speaker of ['Others','Speaker 1','You']) {
+        const rows = [{ ...left, speaker }, middle, { ...right, speaker }];
+        expect(transcriptDisplayBlocks(rows,true).every(b => !b.partialSpeaker)).toBe(true);
+    }
+});
+
+test('a sustained name, frame-sized interruption and weak edges stay readable', () => {
+    const rows = [
+        row('a', 0, 0.08, 'Unknown speaker', 'product'),
+        row('b', 0.72, 1.04, 'Sam', 'research'),
+        row('c', 1.44, 1.52, 'You', 'to'),
+        row('d', 1.68, 2.56, 'Sam', 'guide our'),
+        row('e', 2.64, 3.12, 'Unknown speaker', 'work.'),
+    ];
+    expect(ids(rows)).toEqual([['a','b','c','d','e']]);
+    expect(rows[2].speaker).toBe('You');
+    for (const text of ['Yep.', 'No', 'uh', 'Wait']) {
+        const changed = rows.map(r => r.id === 'c' ? {...r,text} : r);
+        expect(ids(changed)).toContainEqual(['c']);
+    }
 });

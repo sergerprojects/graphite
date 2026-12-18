@@ -59,13 +59,18 @@ test('manual capture and hotkey, live events, pause, blocked and disabled', asyn
   expect(onJump).toHaveBeenCalledWith(83.5);
   await act(async () => { shortcut(); });
   expect(captures).toBe(2);
-  for (const payload of ['paused', 'blocked', 'permission', 'own', 'limit', 'storage', 'off']) {
+  await act(async () => { events.get('snapshot-status')!({ payload: 'blocked' }); });
+  expect(status()).toContain('Retrying automatically');
+  expect(button('Take snapshot').props.disabled).toBe(false);
+  await act(async () => { shortcut(); });
+  expect(captures).toBe(3);
+  for (const payload of ['paused', 'permission', 'own', 'limit', 'storage', 'off']) {
     await act(async () => { events.get('snapshot-status')!({ payload }); });
     if (payload !== 'off') expect(button('Take snapshot').props.disabled).toBe(true);
     else expect(gallery!.root.findAllByProps({ 'aria-label': 'Take snapshot' })).toHaveLength(0);
     shortcut();
   }
-  expect(captures).toBe(2);
+  expect(captures).toBe(3);
 });
 
 test('saved gallery jumps and never registers capture actions', async () => {

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { usePlatform } from '@/hooks/usePlatform';
-import { chatProviderStatus, openExternal, signInChatProvider, type ChatProvider, type MeetingAiProvider, type ChatProviderStatus } from '@/lib/chat';
+import { chatProviderStatus, openExternal, signInChatProvider, verifyChatProvider, type ChatProvider, type MeetingAiProvider, type ChatProviderStatus } from '@/lib/chat';
 
 const PROVIDERS = {
   claude: { name: 'Claude', app: 'the Claude desktop app', install: 'Get Claude', url: 'https://claude.com/download' },
@@ -38,6 +38,7 @@ export function useChatProviderConnection(provider: MeetingAiProvider | null, mo
     try {
       await signInChatProvider(provider);
       recheck();
+      return true;
     } catch {
       setSignInError(provider);
     } finally {
@@ -48,16 +49,59 @@ export function useChatProviderConnection(provider: MeetingAiProvider | null, mo
   return { status, signingIn, signInError: provider !== null && signInError === provider, recheck, signIn };
 }
 
-export function ChatProviderConnection({
-  provider, connection,
-}: {
+type ConnectionProps = {
+  provider: ChatProvider;
+  connection?: ReturnType<typeof useChatProviderConnection>;
+  showVerification?: boolean;
+};
+
+export function ChatProviderConnection({ provider, connection, showVerification = !connection }: ConnectionProps) {
+  const own = useChatProviderConnection(connection ? null : provider);
+  return <ConnectionActions key={provider} provider={provider} connection={connection ?? own} showVerification={showVerification} />;
+}
+
+function ConnectionActions({ provider, connection, showVerification }: {
+  showVerification: boolean;
   provider: ChatProvider;
   connection: ReturnType<typeof useChatProviderConnection>;
 }) {
   const { name, app, install, url } = PROVIDERS[provider];
   const { status, signingIn, signInError, recheck, signIn } = connection;
   const platform = usePlatform();
-  if (status === 'ready') return null;
+  const [verification, setVerification] = useState<'idle' | 'pending' | 'verified' | 'failed'>('idle');
+
+  async function verify() {
+    setVerification('pending');
+    try {
+      await verifyChatProvider(provider);
+      setVerification('verified');
+    } catch {
+      setVerification('failed');
+      recheck();
+    }
+  }
+
+  async function connect() {
+    setVerification('idle');
+    if (await signIn() && showVerification) await verify();
+  }
+
+  if (status === 'ready' && !showVerification) return null;
+  if (verification === 'pending') return <p role="status" className="px-2 py-1 text-xs text-gray-600">
+    Waiting for {name} to answer a fictional question…
+  </p>;
+  if (status === 'ready') return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2 py-1 text-xs text-gray-700">
+      {verification === 'verified'
+        ? <span role="status" className="font-medium text-green-700">Verified · {name} answered</span>
+        : verification === 'failed'
+          ? <span role="alert">{name} didn’t return the expected answer. Check your work account and network.</span>
+          : <span>Signed in. Verify with one fictional question.</span>}
+      <button type="button" className="font-medium underline" onClick={() => void verify()}>
+        {verification === 'verified' ? 'Verify again' : verification === 'failed' ? 'Retry verification' : 'Verify'}
+      </button>
+    </div>
+  );
   if (status === 'checking' || signingIn) {
     return <p role="status" className="px-2 py-1 text-xs text-gray-600">
       {signingIn ? `Finish signing in to ${name} in your browser. Choose your work account if you use Graphite for work.` : `Checking your ${name} connection…`}
@@ -70,7 +114,7 @@ export function ChatProviderConnection({
         : status === 'missing'
           ? `Install ${app} to connect your account.`
           : `Couldn’t check your ${name} connection.`}</span>
-      {status === 'signed_out' && <button type="button" className="font-medium underline" onClick={() => void signIn()}>
+      {status === 'signed_out' && <button type="button" className="font-medium underline" onClick={() => void connect()}>
         Sign in to {name}
       </button>}
       {status === 'missing' && <button type="button" className="font-medium underline" onClick={() => void openExternal(url)}>{install}</button>}
@@ -78,6 +122,7 @@ export function ChatProviderConnection({
       {status === 'missing' && provider === 'claude' && platform === 'macos' && (
         <p className="w-full">Open the Code tab in Claude to finish setup.</p>
       )}
+      {showVerification && status === 'signed_out' && <p className="w-full">After browser sign-in, Graphite asks one fictional question to verify access.</p>}
       {signInError && <p role="alert" className="w-full text-red-700">Couldn’t finish signing in. Try again.</p>}
     </div>
   );

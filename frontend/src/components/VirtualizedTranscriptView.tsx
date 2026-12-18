@@ -1,13 +1,12 @@
 'use client';
 
-import { useCallback, useRef, useReducer, startTransition, useEffect, useMemo, useState, memo, type ReactElement } from "react";
+import { useRef, useReducer, startTransition, useEffect, useMemo, useState, memo, type ReactElement } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useAutoScroll } from "@/hooks/useAutoScroll";
-import { useTranscriptStreaming } from "@/hooks/useTranscriptStreaming";
+import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel } from "./ui/dropdown-menu";
 import { ConfidenceIndicator } from "./ConfidenceIndicator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
-import { RecordingStatusBar } from "./RecordingStatusBar";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion } from "framer-motion";
 import { Copy, Trash2 } from "lucide-react";
 import {
     transcriptDisplayBlocks,
@@ -22,7 +21,7 @@ export interface VirtualizedTranscriptViewProps {
     snapshotJump?: SnapshotJump;
     /** Transcript segments to display */
     segments: TranscriptDisplaySegment[];
-    /** Join nearby live fragments into readable paragraphs. */
+    /** Join nearby transcript fragments into readable paragraphs. */
     groupSpeakerRows?: boolean;
     /** Whether recording is in progress */
     isRecording?: boolean;
@@ -32,7 +31,7 @@ export interface VirtualizedTranscriptViewProps {
     isProcessing?: boolean;
     /** Whether stopping */
     isStopping?: boolean;
-    /** Enable streaming effect for latest segment */
+    /** Mark the current live paragraph */
     enableStreaming?: boolean;
     /** Show confidence indicators */
     showConfidence?: boolean;
@@ -65,30 +64,18 @@ function formatRecordingTime(seconds: number | undefined): string {
     return `[${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
 }
 
-// Helper function to remove filler words and repetitions
-function cleanStopWords(text: string): string {
-    const stopWords = ['uh', 'um', 'er', 'ah', 'hmm', 'hm', 'eh', 'oh'];
-
-    let cleanedText = text;
-    stopWords.forEach(word => {
-        const pattern = new RegExp(`\\b${word}\\b[,\\s]*`, 'gi');
-        cleanedText = cleanedText.replace(pattern, ' ');
-    });
-
-    return cleanedText.replace(/\s+/g, ' ').trim();
-}
-
 // A steady colour for each person's name: the same name always gets the same colour.
-const NAME_COLORS = ['#d97706', '#7c9a1e', '#2563eb', '#9333ea', '#0d9488', '#db2777', '#b45309', '#4f46e5'];
+const NAME_COLORS = ['#974c09', '#4d671b', '#245bb0', '#8230c2', '#0369a1', '#b21e66', '#a1470c', '#5145bf'];
 function speakerColor(name: string): string {
-    if (/^(Speaker \d+|Others)$/.test(name)) return '#6b7280';
+    if (name === 'You') return '#047857';
+    if (/^(Speaker \d+|Others|Unknown speaker|Speaker uncertain)$/i.test(name)) return '#6b7280';
     let h = 0;
     for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-    return NAME_COLORS[h % NAME_COLORS.length];
+    return NAME_COLORS[Math.imul(h, 0x9e3779b1) >>> 29];
 }
 
 function readableSegmentText(text: string): string {
-    return cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
+    return text.trim() || '[Silence]';
 }
 
 function SegmentTooltip({
@@ -118,128 +105,91 @@ function SegmentTooltip({
     );
 }
 
-// Memoized transcript segment or live paragraph.
+// Keep the original row identifiers inside a paragraph for jumps and line editing.
 const TranscriptSegment = memo(function TranscriptSegment({
-    id,
-    timestamp,
-    text,
-    confidence,
-    isStreaming,
-    showConfidence,
-    speaker,
-    rawSpeaker,
-    paragraph,
-    mixedAttribution,
-    streamingFragment,
-    onDelete,
-    onRename,
+    block, live, showConfidence, onDelete, onRename,
 }: {
-    id: string;
-    timestamp: number;
-    text: string;
-    confidence?: number;
-    isStreaming: boolean;
+    block: TranscriptDisplayBlock;
+    live: boolean;
     showConfidence: boolean;
-    speaker?: string; // "You" / "Others"; omitted when same as previous segment
-    rawSpeaker?: string; // this line's real speaker (for renaming)
-    paragraph?: TranscriptDisplaySegment[];
-    mixedAttribution?: boolean;
-    streamingFragment?: { id: string; text: string };
     onDelete?: (id: string) => void;
     onRename?: (from: string, to: string) => void;
 }) {
     const [renaming, setRenaming] = useState(false);
     const [draft, setDraft] = useState('');
+    const rows = block.segments;
+    const first = rows[0];
+    const speaker = block.partialSpeaker || block.speaker || 'Unknown speaker';
+    const color = speakerColor(speaker);
+    const canRename = onRename && block.speaker && speaker !== 'You'
+        && rows.every(row => row.speaker === speaker) && !block.mixedAttribution;
     const finishRename = () => {
         const to = draft.trim();
-        if (to && rawSpeaker && to !== rawSpeaker) onRename?.(rawSpeaker, to);
+        if (to && canRename && to !== speaker) onRename(speaker, to);
         setRenaming(false);
     };
-    const displayText = readableSegmentText(text);
-    const paragraphText = paragraph?.map(segment => readableSegmentText(
-        streamingFragment?.id === segment.id ? streamingFragment.text : segment.text,
-    ));
-
-    const mine = rawSpeaker === 'You';
-    const bubble = mine
-        ? 'bg-lime-100 text-gray-900'
-        : isStreaming
-            ? 'bg-gray-100 border border-gray-200 text-gray-800'
-            : 'bg-stone-200/70 text-gray-900';
-
+    const pieces = rows.map((row, i) => {
+        const text = readableSegmentText(row.text);
+        return i && !/^[.,!?%:;…。，！？’)]/.test(text) ? ' ' + text : text;
+    });
+    const label = "speaker-label mb-1 text-[13px] font-semibold";
+    const timestamp = formatRecordingTime(first.timestamp).slice(1, -1);
+    const deleteIcon = <Trash2 className="h-3.5 w-3.5" />;
+    const deleteClass = "rounded p-1 text-muted-foreground hover:bg-red-50 hover:text-red-600";
     return (
-        <div id={paragraph ? undefined : `segment-${id}`} className={`group mb-1.5 flex flex-col ${mine ? 'items-end' : 'items-start'}`}>
-            {speaker && !mine && !renaming && (
-                <span
-                    className={`speaker-label mb-0.5 mt-2 text-xs font-semibold ${onRename ? 'cursor-pointer hover:underline' : ''}`}
-                    style={{ '--speaker-color': speakerColor(speaker) } as React.CSSProperties}
-                    title={onRename ? 'Click to rename this speaker' : undefined}
-                    onClick={() => {
-                        if (onRename && rawSpeaker) {
-                            setDraft(rawSpeaker);
-                            setRenaming(true);
-                        }
-                    }}
-                >
-                    {speaker}
-                </span>
-            )}
-            {renaming && (
-                <input
-                    autoFocus
-                    value={draft}
-                    onChange={e => setDraft(e.target.value)}
-                    onBlur={finishRename}
-                    onKeyDown={e => {
-                        if (e.key === 'Enter') finishRename();
-                        if (e.key === 'Escape') setRenaming(false);
-                    }}
-                    className="mb-0.5 w-40 rounded border border-gray-300 px-1.5 py-0.5 text-xs outline-none focus:border-blue-500"
-                    aria-label="Speaker name"
-                />
-            )}
-            <div className={`flex max-w-[92%] items-center gap-1.5 ${mine ? 'flex-row-reverse' : ''}`}>
-                {paragraph ? (
-                    <p className={`min-w-0 break-words rounded-2xl px-3.5 py-2 text-[15px] leading-relaxed ${bubble}`}>
-                        {paragraph.map((segment, index) => (
-                            <SegmentTooltip
-                                key={segment.id}
-                                timestamp={segment.timestamp}
-                                confidence={segment.confidence}
-                                showConfidence={showConfidence}
-                                speaker={mixedAttribution ? segment.speaker ?? 'Unknown speaker' : undefined}
-                            >
-                                <span id={`segment-${segment.id}`}>{index > 0 && ' '}{paragraphText?.[index]}</span>
+        <div className="group flex min-w-0 gap-3 pb-4" style={{ '--speaker-color': color } as React.CSSProperties}>
+            <span className="shrink-0 pt-0.5 font-mono text-xs tabular-nums text-muted-foreground">{timestamp}</span>
+            <div className="flex min-w-0 flex-1 flex-col items-start">
+                {renaming ? (
+                    <input autoFocus value={draft} onChange={e => setDraft(e.target.value)}
+                        onBlur={finishRename} onKeyDown={e => {
+                            if (e.key === 'Enter') e.currentTarget.blur();
+                            if (e.key === 'Escape') setRenaming(false);
+                        }}
+                        className="mb-1 w-40 rounded border bg-background px-1.5 text-sm"
+                        aria-label="Speaker name" />
+                ) : canRename ? (
+                    <button type="button" className={label + ' hover:underline'} title="Rename this speaker"
+                        onClick={() => { setDraft(speaker); setRenaming(true); }}>{speaker}</button>
+                ) : <span className={label}>{speaker}{block.partialSpeaker &&
+                    <span className="ml-2 font-normal text-muted-foreground">Speaker unclear for underlined words</span>}</span>}
+                <div className="flex max-w-full items-center gap-1">
+                    <p className="min-w-0 max-w-[76ch] break-words rounded-2xl rounded-tl px-3.5 py-2 text-[15px] leading-relaxed text-foreground bg-muted"
+                        style={{ backgroundColor: 'color-mix(in srgb, var(--speaker-color) 9%, hsl(var(--muted)))' }}>
+                        {rows.map((row, i) => (
+                            <SegmentTooltip key={row.id} timestamp={row.timestamp} confidence={row.confidence}
+                                showConfidence={showConfidence} speaker={row.speaker !== speaker ? row.speaker ?? 'Unknown speaker' : undefined}>
+                                <span id={`segment-${row.id}`} className={block.partialSpeaker && row.speaker !== speaker
+                                    ? 'underline decoration-dotted underline-offset-4'
+                                    : live && row.isPartial ? 'opacity-70' : undefined}>{pieces[i]}</span>
                             </SegmentTooltip>
                         ))}
+                        {live && <span aria-hidden className="ml-1 inline-block animate-pulse text-muted-foreground motion-reduce:animate-none">···</span>}
                     </p>
-                ) : (
-                    <SegmentTooltip timestamp={timestamp} confidence={confidence} showConfidence={showConfidence}>
-                        <p className={`rounded-2xl px-3.5 py-2 text-[15px] leading-relaxed ${bubble}`}>{displayText}</p>
-                    </SegmentTooltip>
-                )}
-                {!isStreaming && (
-                    <div className="flex flex-shrink-0 gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                        <button
-                            className="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700"
-                            aria-label={paragraph ? "Copy this paragraph" : "Copy this line"}
-                            title="Copy"
-                            onClick={() => navigator.clipboard.writeText(paragraphText?.join(' ') ?? displayText).catch(() => {})}
-                        >
+                    <div className="flex shrink-0 flex-wrap gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                        <button type="button" className="rounded p-1 text-muted-foreground hover:bg-muted"
+                            aria-label={rows.length > 1 ? "Copy this paragraph" : "Copy this line"}
+                            onClick={() => navigator.clipboard.writeText(pieces.join('')).catch(() => toast.error('Could not copy transcript.'))}>
                             <Copy className="h-3.5 w-3.5" />
                         </button>
-                        {onDelete && (
-                            <button
-                                className="rounded p-1 text-gray-400 hover:bg-red-50 hover:text-red-600"
-                                aria-label="Delete this line"
-                                title="Delete"
-                                onClick={() => onDelete(id)}
-                            >
-                                <Trash2 className="h-3.5 w-3.5" />
+                        {onDelete && (rows.length === 1 ? (
+                            <button type="button" className={deleteClass} aria-label="Delete this line" onClick={() => onDelete(first.id)}>
+                                {deleteIcon}
                             </button>
-                        )}
+                        ) : (
+                            <DropdownMenu>
+                                <DropdownMenuTrigger className={deleteClass} aria-label="Choose a line to delete">{deleteIcon}</DropdownMenuTrigger>
+                                <DropdownMenuContent align="end" className="max-h-64 max-w-[min(22rem,80vw)] overflow-y-auto">
+                                    <DropdownMenuLabel>Delete a line</DropdownMenuLabel>
+                                    {rows.map(row => <DropdownMenuItem key={row.id} onSelect={() => onDelete(row.id)}>
+                                        <span className="mr-2 shrink-0 font-mono text-xs">{formatRecordingTime(row.timestamp)}</span>
+                                        <span className="break-words">{row.text}</span>
+                                    </DropdownMenuItem>)}
+                                </DropdownMenuContent>
+                            </DropdownMenu>
+                        ))}
                     </div>
-                )}
+                </div>
             </div>
         </div>
     );
@@ -248,7 +198,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
 export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps> = ({
     segments,
     snapshotJump,
-    groupSpeakerRows = false,
+    groupSpeakerRows = true,
     isRecording = false,
     isPaused = false,
     isProcessing = false,
@@ -283,7 +233,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         count: blocks.length,
         getItemKey: index => blocks[index].segments[0].id,
         getScrollElement: () => scrollRef.current,
-        estimateSize: () => 60, // Estimated height per segment
+        estimateSize: () => 94, // Estimated height per segment
         overscan: 10, // Render extra items above/below viewport
         onChange: () => {
             startTransition(() => {
@@ -341,41 +291,13 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
         return () => cancelAnimationFrame(frame);
     }, [snapshotJump, blocks, hasMore, isLoadingMore, onLoadMore, segments.length, setAutoScroll, useVirtualization, virtualizer]);
 
-    // Streaming text effect hook (typewriter animation for new transcripts)
-    const { streamingSegmentId, getDisplayText } = useTranscriptStreaming(
-        segments,
-        isRecording,
-        enableStreaming
+    // Show each revision immediately. A second, character-by-character animation can
+    // replay stale partial text after the recognizer has already corrected it.
+    const renderBlock = (block: TranscriptDisplayBlock, index: number) => (
+        <TranscriptSegment block={block}
+            live={enableStreaming && isRecording && !isPaused && !isStopping && !isProcessing && index === blocks.length - 1}
+            showConfidence={showConfidence} onDelete={onDeleteSegment} onRename={onRenameSpeaker} />
     );
-
-    const renderBlock = (block: TranscriptDisplayBlock, index: number) => {
-        const segment = block.segments[0];
-        const previousSpeaker = blocks[index - 1]?.speaker;
-        const paragraph = block.segments.length > 1 ? block.segments : undefined;
-        const streaming = paragraph?.find(row => row.id === streamingSegmentId);
-        const streamingText = streaming && getDisplayText(streaming);
-        const streamingFragment = streaming && streamingText !== streaming.text
-            ? { id: streaming.id, text: streamingText ?? streaming.text }
-            : undefined;
-
-        return (
-            <TranscriptSegment
-                id={segment.id}
-                timestamp={segment.timestamp}
-                text={getDisplayText(segment)}
-                confidence={segment.confidence}
-                isStreaming={paragraph ? !!streamingFragment : streamingSegmentId === segment.id}
-                showConfidence={showConfidence}
-                speaker={block.speaker !== previousSpeaker ? block.speaker : undefined}
-                rawSpeaker={block.speaker}
-                paragraph={paragraph}
-                mixedAttribution={block.mixedAttribution}
-                streamingFragment={streamingFragment}
-                onDelete={onDeleteSegment}
-                onRename={onRenameSpeaker}
-            />
-        );
-    };
 
     // Infinite scroll: IntersectionObserver to trigger loading more
     useEffect(() => {
@@ -435,17 +357,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
 
     return (
         <div ref={scrollRef} className="flex flex-col h-full overflow-y-auto px-4 py-2">
-            {/* Recording Status Bar - Sticky at top, always visible when recording */}
-            <AnimatePresence>
-                {isRecording && (
-                    <div className="sticky top-0 z-10 bg-white pb-2">
-                        <RecordingStatusBar isPaused={isPaused} />
-                    </div>
-                )}
-            </AnimatePresence>
 
-            {/* Content - add padding when recording to prevent overlap */}
-            <div className={isRecording ? 'pt-2' : ''}>
+            <div>
             {segments.length === 0 ? (
                 // Empty state
                 <motion.div
@@ -467,7 +380,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                         </>
                     ) : (
                         <>
-                            <p className="text-lg font-semibold">Welcome to meetily!</p>
+                            <p className="text-lg font-semibold">No transcript yet</p>
                             <p className="text-xs mt-1">Start transcribing to see the live transcript</p>
                         </>
                     )}
@@ -520,32 +433,15 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                         </div>
                     )}
 
-                    {/* Listening indicator when recording */}
-                    {!isStopping && isRecording && !isPaused && !isProcessing && segments.length > 0 && (
-                        <motion.div
-                            initial={{ opacity: 0 }}
-                            animate={{ opacity: 1 }}
-                            exit={{ opacity: 0 }}
-                            className="flex items-center gap-2 mt-4 text-gray-500"
-                        >
-                            <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse"></div>
-                            <span className="text-sm">Listening...</span>
-                        </motion.div>
-                    )}
                 </>
             ) : (
-                // Simple rendering for small lists (better animations)
+                // Small lists can render immediately without reanimating revised speech
                 <>
                     <div className="space-y-1">
                         {blocks.map((block, index) => (
-                            <motion.div
-                                key={block.segments[0].id}
-                                initial={{ opacity: 0, y: 5 }}
-                                animate={{ opacity: 1, y: 0 }}
-                                transition={{ duration: 0.15 }}
-                            >
+                            <div key={block.segments[0].id}>
                                 {renderBlock(block, index)}
-                            </motion.div>
+                            </div>
                         ))}
                     </div>
 
@@ -565,18 +461,6 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                         </div>
                     )}
 
-                    {/* Listening indicator when recording */}
-                    {!isStopping && isRecording && !isPaused && !isProcessing && segments.length > 0 && (
-                        <motion.div
-                            initial={{ opacity: 0 }}
-                            animate={{ opacity: 1 }}
-                            exit={{ opacity: 0 }}
-                            className="flex items-center gap-2 mt-4 text-gray-500"
-                        >
-                            <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse"></div>
-                            <span className="text-sm">Listening...</span>
-                        </motion.div>
-                    )}
                 </>
             )}
             </div>

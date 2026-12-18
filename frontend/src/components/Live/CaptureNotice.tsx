@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { useUpdateNotice } from '@/components/UpdateNotice';
 import { usePlatform } from '@/hooks/usePlatform';
 import { CaptureStatus, getCaptureStatus, openPrivacyPane, requestAccessibility, requestScreenRecording } from '@/lib/capture';
 
@@ -11,6 +12,7 @@ import { CaptureStatus, getCaptureStatus, openPrivacyPane, requestAccessibility,
 export function CaptureNotice() {
   const [s, setS] = useState<CaptureStatus | null>(null);
   const platform = usePlatform();
+  const update = useUpdateNotice();
 
   useEffect(() => {
     let alive = true;
@@ -30,6 +32,15 @@ export function CaptureNotice() {
   const needScreen = s.snapshots && !s.screen_recording;
   if (!needAccess && !needScreen) return null;
 
+  const permissions = needAccess && needScreen ? 'Accessibility and Screen Recording' : needAccess ? 'Accessibility' : 'Screen Recording';
+  if (update?.release?.installed) {
+    return (
+      <div role="status" className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+        Graphite can’t use {permissions} right now. Once this meeting saves, choose Restart to update before changing permissions.
+      </div>
+    );
+  }
+
   const fix = async () => {
     if (needAccess) {
       await requestAccessibility().catch(() => {});
@@ -43,10 +54,10 @@ export function CaptureNotice() {
   return (
     <div className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
       <span>
-        {features} need {needAccess && needScreen ? 'Accessibility and Screen Recording' : needAccess ? 'Accessibility' : 'Screen Recording'} access in macOS.
+        {features} need {permissions} access. If already enabled, quit and reopen Graphite after this meeting saves.
       </span>
       <button onClick={fix} className="shrink-0 rounded-md bg-amber-900 px-2.5 py-1 text-xs text-white hover:bg-amber-800">
-        Fix
+        Check access
       </button>
     </div>
   );

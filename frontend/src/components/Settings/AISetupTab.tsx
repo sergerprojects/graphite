@@ -159,7 +159,7 @@ export function AISetupTab({ onOpenCalendar }: { onOpenCalendar: () => void }) {
           <h3 className="font-medium">Calendar source</h3>
           <p className="text-sm text-gray-600">{calendarLabel}</p>
         </div>
-        <Button variant="outline" size="sm" onClick={onOpenCalendar}>Open Calendar settings</Button>
+        <Button variant="outline" size="sm" onClick={onOpenCalendar}>Open Connections</Button>
       </section>
     </div>
   );

@@ -1,13 +1,13 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
-import { ArrowLeft, Settings2, Sparkles, Mic, Database as DatabaseIcon, Calendar as CalendarIcon, ScanText } from 'lucide-react';
+import { ArrowLeft, Settings2, Sparkles, Mic, Database as DatabaseIcon, Plug, ScanText } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { TranscriptSettings } from '@/components/TranscriptSettings';
 import { RecordingSettings } from '@/components/RecordingSettings';
 import { PreferenceSettings } from '@/components/PreferenceSettings';
 import { AISetupTab } from '@/components/Settings/AISetupTab';
-import { CalendarTab } from '@/components/Settings/CalendarTab';
+import { ConnectionsTab } from '@/components/Settings/ConnectionsTab';
 import { CaptureTab } from '@/components/Settings/CaptureTab';
 import { useConfig } from '@/contexts/ConfigContext';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
@@ -15,7 +15,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 // Tabs configuration (constant)
 const TABS = [
   { value: 'recording', label: 'Meetings', icon: Mic },
-  { value: 'calendar', label: 'Calendar', icon: CalendarIcon },
+  { value: 'connections', label: 'Connections', icon: Plug },
   { value: 'ai-setup', label: 'AI Setup', icon: Sparkles },
   { value: 'capture', label: 'Capture', icon: ScanText },
   { value: 'transcription', label: 'Transcription', icon: DatabaseIcon },
@@ -29,7 +29,7 @@ export default function SettingsPage() {
   const [activeTab, setActiveTab] = useState('recording');
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   useEffect(() => {
-    const target = window.location.hash.slice(1);
+    const target = window.location.hash === '#calendar' ? 'connections' : window.location.hash.slice(1);
     if (TABS.some(tab => tab.value === target)) setActiveTab(target);
   }, []);
 
@@ -79,13 +79,13 @@ export default function SettingsPage() {
             <TabsContent value="recording" className="mt-6">
               <RecordingSettings />
             </TabsContent>
-            <TabsContent value="calendar" className="mt-6">
-              <CalendarTab />
+            <TabsContent value="connections" className="mt-6">
+              <ConnectionsTab />
             </TabsContent>
             <TabsContent value="ai-setup" className="mt-6">
               <AISetupTab onOpenCalendar={() => {
-                setActiveTab('calendar');
-                tabRefs.current[TABS.findIndex(tab => tab.value === 'calendar')]?.focus();
+                setActiveTab('connections');
+                tabRefs.current[TABS.findIndex(tab => tab.value === 'connections')]?.focus();
               }} />
             </TabsContent>
             <TabsContent value="capture" className="mt-6">

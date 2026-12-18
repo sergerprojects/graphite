@@ -20,7 +20,7 @@ test('the calendar assistant handoff shares Graphite status and counts without p
   expect(copied).toContain('Events returned: 2');
   expect(copied).toContain('Fresh events in Coming up: 0');
   expect(copied).not.toContain('Fictional private calendar');
-  expect(CALENDAR_SETUP_PROMPT).toContain('Graphite’s Settings › Calendar');
+  expect(CALENDAR_SETUP_PROMPT).toContain('Graphite’s Settings › Connections');
   expect(CALENDAR_SETUP_PROMPT).toContain('I handle sign-in, approval, and any permission prompts');
 });
 

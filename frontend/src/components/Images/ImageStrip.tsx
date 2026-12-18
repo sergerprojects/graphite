@@ -26,7 +26,7 @@ export function ImageStrip(props: Props) {
 const labels: Record<SnapshotStatus, string> = {
   waiting: 'Waiting for screen share',
   sharing: 'Taking snapshots',
-  blocked: 'Show one shared screen and close overlapping panels',
+  blocked: 'Can’t isolate the presentation yet. Retrying automatically…',
   permission: 'Snapshots need permission · Check Capture settings',
   own: 'Your own presentation is excluded',
   limit: 'Snapshot limit reached for this meeting',
@@ -40,7 +40,7 @@ function Gallery({ folder, live, paused, onJump }: Props) {
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
   const state = paused && status !== 'off' ? 'paused' : status;
-  const canCapture = !!folder && live && (state === 'sharing' || state === 'waiting');
+  const canCapture = !!folder && live && (state === 'sharing' || state === 'waiting' || state === 'blocked');
 
   const [images, setImages] = useState<MeetingImage[]>([]);
   // While the meeting runs the pictures are always in view, like a filmstrip; on a saved meeting

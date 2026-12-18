@@ -19,7 +19,7 @@ export function PracticeStep({ onBack, onContinue }: { onBack?: () => void; onCo
         <PracticeExample />
         <div className="flex flex-wrap items-center justify-between gap-3">
           {onBack && <Button onClick={onBack} variant="ghost"><ChevronLeft /> Back to permissions</Button>}
-          <Button onClick={onContinue} className="ml-auto">Continue to Calendar</Button>
+          <Button onClick={onContinue} className="ml-auto">Continue to Connections</Button>
         </div>
         <p className="pb-2 text-right text-xs text-gray-600">You can try meeting chat later in Settings → AI Setup.</p>
       </div>

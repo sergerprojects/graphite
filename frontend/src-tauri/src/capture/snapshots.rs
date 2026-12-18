@@ -118,7 +118,10 @@ fn share_crop(stage: [f64; 4], tiles: &[active::Tile], controls_top: Option<f64>
         }
         region
     };
-    let strip_removed = active::without_tile_strip(stage, tiles);
+    // A toolbar above the share or a sidebar outside it must not turn a
+    // bottom gallery into a right-hand grid. Validate against every tile below.
+    let inside: Vec<_> = tiles.iter().filter(|t| overlap_ratio(stage, t.rect) > 0.0).cloned().collect();
+    let strip_removed = active::without_tile_strip(stage, &inside);
     let region = trim_controls(active::without_tiles(strip_removed, tiles));
     let coverage = active::tile_coverage(region, tiles);
     if region[2] > 0.0 && region[3] > 0.0 && coverage == 0.0 {
@@ -442,6 +445,19 @@ pub(super) fn cropped(
 mod tests {
     use super::*;
 
+    // Geometry only. Never log titles, URLs, participant names or pixels.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires a live Meet presentation and local screen permissions"]
+    async fn probe_meet_snapshot() {
+        let view = discover().expect("one active share");
+        assert_eq!(view.app, CallApp::Chrome);
+        let windows = screen::windows_of_pid(view.pid).await.expect("window list");
+        let target = view.bind(&windows).expect("unique visible Meet window");
+        assert!(matches!(scan(view.app, view.pid), Ok(Some(ref after)) if after == &view));
+        println!("verified window {} crop {:?}", target.id, view.crop);
+    }
+
     fn tile(rect: [f64; 4]) -> active::Tile {
         active::Tile {
             name: String::new(),
@@ -498,6 +514,19 @@ mod tests {
             ShareCrop::NoShare
         ));
         assert!(largest_clear_stage(stage, &tiles).is_none());
+    }
+
+    #[test]
+    fn meet_bottom_gallery_ignores_controls_outside_the_stage() {
+        let stage = [-1296., -1210., 1611., 1030.];
+        let mut tiles: Vec<_> = (0..19).map(|i| {
+            tile([-1296. + 162. * (i % 10) as f64, -442. + 137. * (i / 10) as f64, 150., 125.])
+        }).collect();
+        tiles.push(tile([206., -1260., 66., 36.]));
+        tiles.push(tile([330., -1210., 1., 1030.]));
+        let ShareCrop::Clear(crop) = share_crop(stage, &tiles, None) else { panic!("expected a clear slide") };
+        assert_eq!(crop, [-1296., -1210., 1611., 766.]);
+        assert_eq!(active::tile_coverage(crop, &tiles), 0.);
     }
 
     #[test]

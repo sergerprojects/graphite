@@ -40,3 +40,7 @@ export async function openExternal(url: string): Promise<void> {
     // ignore: only https links are opened
   }
 }
+
+export function verifyChatProvider(provider: ChatProvider): Promise<void> {
+  return invoke<void>('chat_provider_verify', { provider });
+}

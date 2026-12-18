@@ -53,6 +53,8 @@ pub struct ContinuousVadProcessor {
     speech_start_sample: usize,
     voiced_start_ms: f64,
     minimum_speech_ms: u32,
+    live: bool,
+    emitted_samples: usize,
     // State tracking for smart logging
     last_logged_state: bool,
 }
@@ -86,8 +88,7 @@ impl ContinuousVadProcessor {
         // Use the caller's redemption time without additional capping. The batch
         // paths (`import.rs`, `retranscription.rs`) pass 2000ms to bridge natural
         // pauses; the live path (`pipeline.rs`) passes 500ms to reduce pause-induced
-        // latency. A qualifying silence is still required; bounded uninterrupted-
-        // speech delivery is tracked in #756.
+        // latency. Continuous live speech also gets incremental delivery.
         config.redemption_time = Duration::from_millis(redemption_time_ms as u64);
         config.pre_speech_pad = Duration::from_millis(u64::from(PRE_SPEECH_PAD_MS));
         config.post_speech_pad = Duration::from_millis(u64::from(POST_SPEECH_PAD_MS));
@@ -114,6 +115,8 @@ impl ContinuousVadProcessor {
             speech_start_sample: 0,
             voiced_start_ms: 0.0,
             minimum_speech_ms,
+            live: minimum_speech_ms == LIVE_MIN_SPEECH_MS,
+            emitted_samples: 0,
             // Initialize state tracking
             last_logged_state: false,
         })
@@ -255,9 +258,9 @@ impl ContinuousVadProcessor {
                     real_sample_count
                 ));
             }
-            let samples = active_speech[..real_sample_count].to_vec();
+            let samples = active_speech[self.emitted_samples..real_sample_count].to_vec();
             let start_ms =
-                (self.speech_start_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
+                ((self.speech_start_sample + self.emitted_samples) as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
             let end_ms = (real_end_sample as f64 / VAD_SAMPLE_RATE as f64) * 1000.0;
 
             debug!("VAD flush: Force-ending speech - start={}ms, end={}ms, duration={}ms, samples={}",
@@ -322,6 +325,7 @@ impl ContinuousVadProcessor {
                     // The only reader is the end-of-recording flush below, so the bug
                     // surfaced once per recording, on the final segment — which landed at
                     // ~2x the file duration and sorted to the end of the transcript.
+                    self.emitted_samples = 0;
                     self.speech_start_sample = timestamp_ms * VAD_SAMPLE_RATE as usize / 1000;
                     // Pin the unpadded start to the confirmed frame. Adding pre-roll
                     // to the padded start would mismeasure speech near recording start.
@@ -346,6 +350,13 @@ impl ContinuousVadProcessor {
                         self.current_speech.clone()
                     };
 
+                    // Silero returns the entire utterance, including live prefixes.
+                    let start_timestamp_ms = start_timestamp_ms + self.emitted_samples / 16;
+                    let speech_samples = if self.emitted_samples == 0 {
+                        speech_samples
+                    } else {
+                        speech_samples.get(self.emitted_samples..).unwrap_or_default().to_vec()
+                    };
                     if !speech_samples.is_empty() {
                         let segment = SpeechSegment {
                             samples: speech_samples,
@@ -372,6 +383,30 @@ impl ContinuousVadProcessor {
         // Accumulate speech if we're currently in a speech state
         if self.in_speech {
             self.current_speech.extend_from_slice(chunk);
+            if self.live {
+                // Keep a full second for silence redemption, final padding and short
+                // tails. Silero retains the original start until SpeechEnd, so never
+                // drain its buffer or reset its sample clock mid-utterance.
+                let second = VAD_SAMPLE_RATE as usize;
+                let active = self.session.get_current_speech();
+                while active.len() >= self.emitted_samples + 6 * second {
+                    let from = self.emitted_samples;
+                    let to = from + 5 * second;
+                    let start = (self.speech_start_sample + from) as f64 / 16.0;
+                    let end = (self.speech_start_sample + to) as f64 / 16.0;
+                    self.speech_segments.push_back(DetectedSpeech {
+                        segment: SpeechSegment {
+                            samples: active[from..to].to_vec(),
+                            start_timestamp_ms: start,
+                            end_timestamp_ms: end,
+                            confidence: 0.9,
+                        },
+                        voiced_ms: self.voiced_start_ms..end,
+                    });
+                    self.voiced_start_ms = end;
+                    self.emitted_samples = to;
+                }
+            }
         }
 
         self.processed_samples += chunk.len();
@@ -557,6 +592,43 @@ mod tests {
         };
         assert!(detected(740.0).is_short());
         assert!(!detected(770.0).is_short());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "uses macOS say to generate fictional continuous speech"]
+    fn live_continuous_speech() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("speech.wav");
+        assert!(std::process::Command::new("say").args(["-o"]).arg(&path)
+            .args(["--file-format=WAVE", "--data-format=LEI16@16000", "-r", "205"])
+            .arg("we can discuss the next step in our demonstration of continuous speech ".repeat(12))
+            .status().unwrap().success());
+        let wav = std::fs::read(path).unwrap();
+        let pos = wav.windows(4).position(|x| x == b"data").unwrap() + 8;
+        let audio: Vec<f32> = wav[pos..].chunks_exact(2)
+            .map(|x| i16::from_le_bytes([x[0], x[1]]) as f32 / 32768.0).collect();
+        for trailing_silence in [false, true] {
+            let mut input = vec![0.0; 16000];
+            input.extend_from_slice(&audio[..16 * 16000 + 157]);
+            if trailing_silence { input.extend(vec![0.0; 16000]); }
+            let mut live = ContinuousVadProcessor::new_live(16000, 500).unwrap();
+            let mut reference = ContinuousVadProcessor::new_live(16000, 500).unwrap();
+            reference.live = false;
+            let mut segments = Vec::new();
+            for (i, chunk) in input.chunks(3200).enumerate() {
+                segments.extend(live.process_audio(chunk).unwrap());
+                if i == 39 { assert!(!segments.is_empty()); }
+            }
+            segments.extend(live.flush().unwrap());
+            let mut expected = reference.process_audio(&input).unwrap();
+            expected.extend(reference.flush().unwrap());
+            assert!(segments.len() > expected.len());
+            assert_eq!(segments[0].start_timestamp_ms, expected[0].start_timestamp_ms);
+            assert_eq!(segments.last().unwrap().end_timestamp_ms, expected.last().unwrap().end_timestamp_ms);
+            assert!(segments.iter().all(|s| s.end_timestamp_ms - s.start_timestamp_ms <= 6100.0));
+            assert!(segments.iter().flat_map(|s| &s.samples).eq(expected.iter().flat_map(|s| &s.samples)));
+        }
     }
 
     #[test]

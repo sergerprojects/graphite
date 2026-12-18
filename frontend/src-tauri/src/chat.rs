@@ -1057,3 +1057,39 @@ mod tests {
         assert!(rt.block_on(open_external("https://a b".into())).is_err());
     }
 }
+
+// Only a fixed fictional question may bypass the meeting AI selection.
+fn verification_route(provider: ChatProvider) -> Result<SavedProvider, String> {
+    match provider {
+        ChatProvider::Claude => Ok(SavedProvider::Claude("haiku".into())),
+        ChatProvider::Chatgpt => Ok(SavedProvider::Chatgpt),
+        ChatProvider::Local => Err("On-device AI does not use an account.".into()),
+    }
+}
+
+fn verification_matches(reply: &str) -> bool {
+    reply.trim().trim_end_matches('.').eq_ignore_ascii_case("violet")
+}
+
+#[tauri::command]
+pub async fn chat_provider_verify(app: AppHandle, provider: ChatProvider) -> Result<(), String> {
+    let route = verification_route(provider)?;
+    let prompt = "A fictional kite is violet. What color is the kite? Reply with just the color.";
+    let reply = route.generate(&app, "", prompt, Duration::from_secs(45)).await
+        .map_err(|_| "The account could not answer the test question. Check your connection and try again.")?;
+    if verification_matches(&reply) {
+        Ok(())
+    } else {
+        Err("The test answer was unexpected. Try again.".into())
+    }
+}
+
+#[test]
+fn account_verification_is_explicit_and_checks_the_answer() {
+    assert_eq!(verification_route(ChatProvider::Claude).unwrap().kind(), ChatProvider::Claude);
+    assert_eq!(verification_route(ChatProvider::Chatgpt).unwrap().kind(), ChatProvider::Chatgpt);
+    assert!(verification_route(ChatProvider::Local).is_err());
+    assert!(verification_matches(" Violet.\n"));
+    assert!(!verification_matches("Please sign in"));
+    assert!(!verification_matches("Not violet"));
+}

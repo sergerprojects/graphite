@@ -121,11 +121,11 @@ describe('optional meeting chat onboarding', () => {
     await act(async () => { renderer = create(<OnboardingFlow onComplete={finishLayout} />); });
     expect(button('Ask practice question').props.disabled).toBe(true);
     expect(visible()).not.toContain('data-calendar-section');
-    await click('Continue to Calendar');
-    expect(visible()).toContain('Connect your calendar');
+    await click('Continue to Connections');
+    expect(visible()).toContain('Connect your work apps');
     expect(visible()).toContain('Calendar unavailable offline');
     expect(renderer!.root.findAllByType('div').find(node => node.props['data-calendar-section'])?.props['data-calendar-section']).toBe('calendar');
-    expect(visible()).toContain('Settings → Calendar');
+    expect(visible()).toContain('Settings → Connections');
     expect(visible()).toContain('Settings → AI Setup');
     expect(button('Skip for now').props.disabled).toBe(false);
     expect(complete).not.toHaveBeenCalled();
@@ -133,7 +133,7 @@ describe('optional meeting chat onboarding', () => {
     await click('Back to practice');
     expect(visible()).toContain('Fictional meeting practice');
     expect(visible()).not.toContain('data-calendar-section');
-    await click('Continue to Calendar');
+    await click('Continue to Connections');
     await click('Skip for now');
     expect(complete).toHaveBeenCalledTimes(1);
     expect(finishLayout).toHaveBeenCalledTimes(1);
@@ -149,8 +149,8 @@ describe('optional meeting chat onboarding', () => {
     expect(setPermissionsSkipped).toHaveBeenCalledWith(true);
     expect(visible()).toContain('Fictional meeting practice');
     expect(complete).not.toHaveBeenCalled();
-    await click('Continue to Calendar');
-    expect(visible()).toContain('Connect your calendar');
+    await click('Continue to Connections');
+    expect(visible()).toContain('Connect your work apps');
     await click('Back to practice');
     expect(visible()).toContain('Fictional meeting practice');
     await click('Back to permissions');
@@ -161,7 +161,7 @@ describe('optional meeting chat onboarding', () => {
   test('Calendar finish can be retried if local onboarding save fails', async () => {
     complete.mockImplementationOnce(async () => { throw new Error('Fictional local save failure'); });
     await act(async () => { renderer = create(<OnboardingFlow onComplete={finishLayout} />); });
-    await click('Continue to Calendar');
+    await click('Continue to Connections');
     await click('Skip for now');
     expect(visible()).toContain('Couldn’t finish setup. Try again.');
     expect(finishLayout).not.toHaveBeenCalled();
@@ -190,7 +190,7 @@ describe('calendar onboarding', () => {
     });
 
     await act(async () => { renderer = create(<OnboardingFlow onComplete={finishLayout} />); });
-    await click('Continue to Calendar');
+    await click('Continue to Connections');
     expect(visible()).toContain('Using Google Calendar through Claude');
     expect(visible()).not.toContain('Verified in Coming up');
 
@@ -237,7 +237,7 @@ describe('calendar onboarding', () => {
     });
 
     await act(async () => { renderer = create(<OnboardingFlow onComplete={finishLayout} />); });
-    await click('Continue to Calendar');
+    await click('Continue to Connections');
     expect(visible()).not.toContain('Calendar on this Mac');
     expect(visible()).not.toContain('Private calendar link');
     expect(visible()).toContain('Reads calendar events without model calls.');
@@ -271,7 +271,7 @@ describe('calendar onboarding', () => {
 
     await act(async () => { renderer = create(<OnboardingFlow onComplete={finishLayout} />); });
     await click('Skip permissions for now');
-    await click('Continue to Calendar');
+    await click('Continue to Connections');
     expect(button('Google Calendar').props['aria-pressed']).toBe(true);
     expect(button('Calendar on this Mac').props['aria-pressed']).toBe(false);
     await click('Calendar on this Mac');
@@ -305,7 +305,7 @@ describe('calendar onboarding', () => {
     });
 
     await act(async () => { renderer = create(<OnboardingFlow onComplete={finishLayout} />); });
-    await click('Continue to Calendar');
+    await click('Continue to Connections');
     expect(visible()).toContain('Using a private calendar link');
     expect(visible()).not.toContain('Secret address');
     expect(calls).toHaveBeenCalledTimes(1);

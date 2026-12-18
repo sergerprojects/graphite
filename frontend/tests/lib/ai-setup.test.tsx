@@ -91,7 +91,7 @@ test('AI Setup uses the existing model config until explicitly saved and downloa
     expect(tree()).toContain('Copied. Paste it into your assistant.');
     expect(tree()).not.toContain('Couldn’t copy the setup prompt.');
 
-    await click('Open Calendar settings');
+    await click('Open Connections');
     expect(openCalendar).toHaveBeenCalledTimes(1);
 
     await select('chatgpt');

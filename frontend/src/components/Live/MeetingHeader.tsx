@@ -7,18 +7,7 @@ import { openExternal } from '@/lib/chat';
 import { CalendarLink } from '@/components/Calendar/CalendarLink';
 import { FolderChip } from '@/components/Folders/FolderChip';
 
-function initials(name: string) {
-  const p = name.trim().split(/\s+/).filter(Boolean);
-  return ((p[0]?.[0] ?? '?') + (p.length > 1 ? p[p.length - 1][0] : '')).toUpperCase();
-}
-
-/** "Acme" for @acme.com; public mail domains become "Guests". */
-function orgOf(email: string) {
-  const domain = email.split('@')[1]?.toLowerCase() ?? '';
-  if (!domain || /^(gmail|yahoo|outlook|hotmail|icloud|proton)\./.test(domain)) return 'Guests';
-  const sld = domain.split('.').slice(-2)[0];
-  return sld.charAt(0).toUpperCase() + sld.slice(1);
-}
+import { Invitees } from '../Calendar/Invitees';
 
 function plain(html: string | null) {
   if (!html) return '';
@@ -55,9 +44,6 @@ export function MeetingHeader({ title, onTitleChange, event, choices = [], onPic
   const dateLine = start && end
     ? `${start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} · ${fmtTime(start)} – ${fmtTime(end)}`
     : '';
-
-  const groups: Record<string, CalendarEvent['attendees']> = {};
-  for (const a of event?.attendees ?? []) (groups[orgOf(a.email)] ||= []).push(a);
 
   const chip = 'inline-flex items-center gap-1.5 rounded-full border border-gray-200 px-2.5 py-1 text-xs text-gray-700 hover:bg-gray-50';
 
@@ -141,24 +127,7 @@ export function MeetingHeader({ title, onTitleChange, event, choices = [], onPic
               ))}
             </div>
           )}
-          <div className="mt-3 max-h-64 overflow-y-auto border-t border-gray-100 pt-2">
-            {Object.entries(groups).map(([org, people]) => (
-              <div key={org} className="mb-2">
-                <div className="px-1 pb-1 text-xs font-medium text-gray-400">{org}</div>
-                {people.map(a => (
-                  <div key={a.email} className="flex items-center gap-3 rounded-lg px-1 py-1.5">
-                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gray-200 text-[11px] font-medium text-gray-600">
-                      {initials(a.name)}
-                    </span>
-                    <span className="truncate text-sm text-gray-900">
-                      {a.name}
-                      {a.is_self && <span className="ml-1 text-gray-400">(you)</span>}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            ))}
-          </div>
+          <Invitees attendees={event.attendees} />
         </div>
       )}
     </div>

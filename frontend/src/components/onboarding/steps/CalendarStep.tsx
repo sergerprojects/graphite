@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ChevronLeft } from 'lucide-react';
-import { CalendarSettings, type CalendarConnectionState } from '@/components/Calendar/CalendarSettings';
+import { ConnectionsTab } from '@/components/Settings/ConnectionsTab';
+import { type CalendarConnectionState } from '@/components/Calendar/CalendarSettings';
 import { Button } from '@/components/ui/button';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { OnboardingContainer } from '../OnboardingContainer';
@@ -9,6 +10,7 @@ export function CalendarStep({ onBack, onComplete }: { onBack: () => void; onCom
   const { completeOnboarding } = useOnboarding();
   const [finishing, setFinishing] = useState(false);
   const [finishFailed, setFinishFailed] = useState(false);
+  const [slackVerified, setSlackVerified] = useState(false);
   const [calendar, setCalendar] = useState<CalendarConnectionState>({ connected: false, busy: false });
 
   async function finish() {
@@ -24,14 +26,14 @@ export function CalendarStep({ onBack, onComplete }: { onBack: () => void; onCom
     }
   }
 
-  const finishLabel = calendar.connected
+  const finishLabel = calendar.connected || slackVerified
     ? (calendar.needsVerification ? 'Finish without calendar verification' : 'Finish setup')
     : 'Skip for now';
 
   return (
     <OnboardingContainer
-      title="Connect your calendar"
-      description="Optional. Connect a calendar for meeting titles, attendees, and reminders."
+      title="Connect your work apps"
+      description="Choose what to connect. You can skip this step and keep working on this device."
       hideProgress
       footer={(
         <div className="mx-auto max-w-lg space-y-2">
@@ -43,13 +45,13 @@ export function CalendarStep({ onBack, onComplete }: { onBack: () => void; onCom
           </div>
           {finishFailed && <p role="alert" className="text-sm text-red-700">Couldn’t finish setup. Try again.</p>}
           <p className="text-xs text-gray-600">
-            You can connect later in Settings → Calendar. Your meeting AI is set separately in Settings → AI Setup.
+            You can connect later in Settings → Connections. Your meeting AI is set separately in Settings → AI Setup.
           </p>
         </div>
       )}
     >
       <div className="mx-auto max-w-lg">
-        <CalendarSettings section="calendar" onConnectionChange={setCalendar} />
+        <ConnectionsTab onboarding onSlackVerified={setSlackVerified} onConnectionChange={setCalendar} />
       </div>
     </OnboardingContainer>
   );

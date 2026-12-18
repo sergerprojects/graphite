@@ -282,7 +282,57 @@ pub fn meet_tiles(page: &Node) -> Vec<Tile> {
     let encloses = |o: &[f64; 4], i: &[f64; 4]| {
         o != i && i[0] >= o[0] - 2.0 && i[1] >= o[1] - 2.0 && i[0] + i[2] <= o[0] + o[2] + 2.0 && i[1] + i[3] <= o[1] + o[3] + 2.0
     };
-    tiles.retain(|t| !rects.iter().any(|r| encloses(&t.rect, r)));
+    // Meet may nest the floating preview in a full-size participant tile.
+    // Preserve only a video tile with its own lower label and one small inset.
+    // Never inherit the inset's active-speaker marker.
+    tiles.retain_mut(|t| {
+        let key = t.rect.map(|v| v as i64);
+        let Some((_, y, node)) = best.get(&key) else { return false };
+        let mut nested = HashSet::new();
+        node.walk(&mut |child| {
+            if let Some(rect) = child.frame {
+                if encloses(&t.rect, &rect) && rects.contains(&rect) {
+                    nested.insert(rect.map(|v| v as i64));
+                }
+            }
+        });
+        if nested.is_empty() { return true; }
+        if nested.len() != 1 || *y < t.rect[1] + t.rect[3] * 0.8 { return false; }
+        let inset = *nested.iter().next().unwrap();
+        if (inset[2] * inset[3]) as f64 > t.area * 0.15 { return false; }
+        fn collect(n: &Node, inset: [i64; 4], classes: &mut HashSet<String>) {
+            if n.frame.is_some_and(|r| r.map(|v| v as i64) == inset) { return; }
+            classes.extend(n.dom_classes.iter().cloned());
+            for child in &n.children { collect(child, inset, classes); }
+        }
+        t.classes.clear();
+        collect(node, inset, &mut t.classes);
+        t.classes.contains("dkjMxf")
+    });
+    // Meet can omit "(You)" entirely. A hidden join announcement identifies
+    // the other participant independently of preview size. Never use geometry
+    // alone, a visible chat message, or a conflicting announcement.
+    if tiles.len() == 2 && !tiles.iter().any(|t| t.is_self) && !meet_has_group_count(page) {
+        let outer = usize::from(tiles[1].area > tiles[0].area);
+        let inner = 1 - outer;
+        let big = &tiles[outer];
+        let small = &tiles[inner];
+        if big.classes.contains("dkjMxf") && small.area < big.area * 0.15 && encloses(&big.rect, &small.rect) {
+            let mut joined = HashSet::new();
+            page.walk(&mut |n| {
+                if n.role != "AXGroup" || !n.frame.is_some_and(|r| r[2] == 1. && r[3] == 1.) { return; }
+                for child in &n.children {
+                    if child.role != "AXStaticText" || child.frame != n.frame { continue; }
+                    if let Some(name) = child.value.trim().strip_suffix(" joined") {
+                        joined.insert(name.to_string());
+                    }
+                }
+            });
+            if joined.len() == 1 && joined.contains(&big.name) {
+                tiles[inner].is_self = true;
+            }
+        }
+    }
     tiles.sort_by(|a, b| a.name.cmp(&b.name));
     tiles
 }
@@ -364,6 +414,29 @@ impl MarkerTracker {
         learned.dedup();
         learned
     }
+}
+
+/// A webinar may show just one presenter without any active-speaker flag.
+/// This is only a candidate, never a voice-training marker.
+pub fn webinar_candidate(window: &Node) -> Option<String> {
+    if window.truncated || window.id != "zm.meeting.window.main" || window.title != "Zoom Webinar"
+        || !window.children.iter().any(|c| c.role == "AXUnknown" && c.desc == "Share content")
+    { return None; }
+    let mut tiles = window.children.iter().filter(|n| n.role == "AXTabGroup");
+    let tile = tiles.next()?;
+    if tiles.next().is_some() { return None; }
+    let name = tile.desc.strip_suffix(", Computer audio unmuted, Video on")?.trim();
+    if !looks_like_a_name(name) || name.contains(['(', ')', ',']) || name.eq_ignore_ascii_case("you")
+        || !tile.children.iter().any(|c| c.role == "AXButton" && c.desc == name)
+    { return None; }
+    let mut blocked = false;
+    window.walk(&mut |n| {
+        for text in [&n.title, &n.desc, &n.help] {
+            let label = text.to_lowercase();
+            blocked |= label.contains("unpin") || label.contains("spotlight") || label.contains("pinned");
+        }
+    });
+    (!blocked).then(|| name.to_string())
 }
 
 /// Zoom: tiles whose description ends ", active speaker" (three or more people).
@@ -653,6 +726,40 @@ mod tests {
     }
 
     #[test]
+    fn meet_pair_keeps_the_video_behind_a_floating_preview() {
+        let mut remote = tile(0.0, 0.0, "Ana Park", &["v5h6Xc"]);
+        remote.frame = Some([0.0, 0.0, 1500.0, 900.0]);
+        remote.children[0].frame = Some([8.0, 860.0, 100.0, 20.0]);
+        let preview = tile(1000.0, 500.0, "Alex Morgan (You)", &[]);
+        let tiles = meet_tiles(&page(vec![remote, preview]));
+        assert_eq!(tiles.len(), 2);
+        assert!(tiles[0].is_self);
+        assert_eq!(tiles[1].name, "Ana Park");
+        assert!(tiles[1].classes.contains("v5h6Xc"));
+    }
+
+    #[test]
+    fn nested_preview_does_not_hide_the_remote_or_transfer_its_speaking_marker() {
+        let mut remote = tile(0.0, 0.0, "Ana Park", &[]);
+        remote.frame = Some([0.0, 0.0, 1500.0, 900.0]);
+        remote.children[0].frame = Some([8.0, 860.0, 100.0, 20.0]);
+        remote.children.push(tile(1000.0, 500.0, "Alex Morgan", &["v5h6Xc"]));
+        let mut tree = page(vec![remote]);
+        let tiles = meet_tiles(&tree);
+        assert!(!tiles.iter().any(|t| t.is_self));
+        let hidden = Some([0.,0.,1.,1.]);
+        tree.children.push(n("AXStaticText", "Ana Park joined", hidden, &[], vec![]));
+        assert!(!meet_tiles(&tree).iter().any(|t| t.is_self));
+        let announcement = |label| n("AXGroup", "", hidden, &[], vec![n("AXStaticText", label, hidden, &[], vec![])]);
+        tree.children.push(announcement("Ana Park joined"));
+        assert!(meet_tiles(&tree)[0].is_self);
+        tree.children.push(announcement("Alex Morgan joined"));
+        assert!(!meet_tiles(&tree).iter().any(|t| t.is_self));
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(MarkerTracker::default().observe(&tiles), vec!["Alex Morgan"]);
+    }
+
+    #[test]
     fn a_wrapper_around_the_whole_grid_is_not_a_tile() {
         fn text(v: &str, f: [f64; 4]) -> Node {
             Node { role: "AXStaticText".into(), value: v.into(), frame: Some(f), ..Default::default() }
@@ -799,6 +906,25 @@ mod tests {
     fn nobody_marked_means_nobody_speaking() {
         let p = page(vec![tile(0.0, 0.0, "A One", &[]), tile(430.0, 0.0, "B Two", &[])]);
         assert!(MarkerTracker::default().observe(&meet_tiles(&p)).is_empty());
+    }
+
+    #[test]
+    fn zoom_webinar_requires_one_unambiguous_presenter_tile() {
+        let mut w = Node { title: "Zoom Webinar".into(), id: "zm.meeting.window.main".into(),
+            children: vec![Node {role:"AXUnknown".into(),desc:"Share content".into(),..Default::default()},
+            Node {role:"AXTabGroup".into(),desc:"Dana, Computer audio unmuted, Video on".into(),
+            children:vec![Node {role:"AXButton".into(),desc:"Dana".into(),..Default::default()}],..Default::default()}],
+            ..Default::default() };
+        assert_eq!(webinar_candidate(&w).as_deref(),Some("Dana"));
+        assert!(zoom_speaking(&w).is_empty());
+        w.children.push(w.children[1].clone());
+        assert!(webinar_candidate(&w).is_none());
+        w.children.pop();
+        w.truncated = true;
+        assert!(webinar_candidate(&w).is_none());
+        w.truncated = false;
+        w.children[1].desc = "Dana, Computer audio muted, Video on".into();
+        assert!(webinar_candidate(&w).is_none());
     }
 
     #[test]

@@ -35,10 +35,6 @@
   height: min(42dvh, 24rem);
   height: min(43cqh, 24rem);
 }
-.live-transcript-label { display: none; }
-@container live (min-width: 740px) {
-  .live-transcript-label { display: inline; }
-}
 @container live (max-width: 624px) {
   .live-dock {
     grid-template-columns: minmax(0,1fr) auto;

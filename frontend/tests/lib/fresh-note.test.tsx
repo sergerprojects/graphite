@@ -93,9 +93,9 @@ test('overlapping invites need an explicit choice and only the selected invite i
 test('saved note is linked only after click and keeps the returned custom title', async () => {
   const linked = mock(() => {});
   await act(async () => { renderer = create(<SavedCalendarLink meetingId="saved" onLinked={linked} />); });
-  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(invoke.mock.calls.map(([name]) => name)).toEqual(['calendar_event_for_meeting', 'calendar_link_choices']);
   expect(linked).not.toHaveBeenCalled();
   await act(async () => renderer!.root.findAllByType('button')[0].props.onClick());
-  expect(invoke.mock.calls[1].slice(0, 2)).toEqual(['calendar_attach_to_saved', { meetingId: 'saved', event: invite }]);
+  expect(invoke.mock.calls[2].slice(0, 2)).toEqual(['calendar_attach_to_saved', { meetingId: 'saved', event: invite }]);
   expect(linked).toHaveBeenCalledWith('Custom title');
 });

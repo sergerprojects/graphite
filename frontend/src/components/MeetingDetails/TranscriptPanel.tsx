@@ -1,10 +1,7 @@
 "use client";
 
 import { Transcript, TranscriptSegmentData } from '@/types';
-import { TranscriptView } from '@/components/TranscriptView';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
-import { TranscriptButtonGroup } from './TranscriptButtonGroup';
-import { MeetingChat } from './MeetingChat';
 import { useMemo } from 'react';
 import { toast } from 'sonner';
 import { deleteTranscriptSegment, relabelSpeaker } from '@/lib/capture';
@@ -14,10 +11,6 @@ import type { SnapshotJump } from '@/lib/snapshot-jump';
 interface TranscriptPanelProps {
   snapshotJump?: SnapshotJump;
   transcripts: Transcript[];
-  customPrompt: string;
-  onPromptChange: (value: string) => void;
-  onCopyTranscript: () => void;
-  onOpenMeetingFolder: () => Promise<void>;
   isRecording: boolean;
   disableAutoScroll?: boolean;
 
@@ -32,18 +25,12 @@ interface TranscriptPanelProps {
 
   // Retranscription props
   meetingId?: string;
-  meetingFolderPath?: string | null;
-  meetingTitle?: string;
   onRefetchTranscripts?: () => Promise<void>;
 }
 
 export function TranscriptPanel({
   snapshotJump,
   transcripts,
-  customPrompt,
-  onPromptChange,
-  onCopyTranscript,
-  onOpenMeetingFolder,
   isRecording,
   disableAutoScroll = false,
   usePagination = false,
@@ -54,8 +41,6 @@ export function TranscriptPanel({
   loadedCount,
   onLoadMore,
   meetingId,
-  meetingFolderPath,
-  meetingTitle,
   onRefetchTranscripts,
 }: TranscriptPanelProps) {
   // Convert transcripts to segments if pagination is not used but we want virtualization
@@ -76,22 +61,11 @@ export function TranscriptPanel({
 
   return (
     <div className="flex h-full min-w-0 w-full bg-white flex-col relative @container">
-      {/* Title area */}
-      <div className="p-4 border-b border-gray-200">
-        <TranscriptButtonGroup
-          transcriptCount={usePagination ? (totalCount ?? convertedSegments.length) : (transcripts?.length || 0)}
-          onCopyTranscript={onCopyTranscript}
-          onOpenMeetingFolder={onOpenMeetingFolder}
-          meetingId={meetingId}
-          meetingFolderPath={meetingFolderPath}
-          onRefetchTranscripts={onRefetchTranscripts}
-        />
-      </div>
-
       {/* Transcript content - use virtualized view for better performance */}
       <div className="flex-1 overflow-hidden pb-4">
         <VirtualizedTranscriptView
           snapshotJump={snapshotJump}
+          groupSpeakerRows
           segments={convertedSegments}
           isRecording={isRecording}
           isPaused={false}
@@ -123,25 +97,6 @@ export function TranscriptPanel({
           } : undefined}
         />
       </div>
-
-      {/* Ask questions of the finished meeting. The answer panel opens upward over the transcript. */}
-      {!isRecording && meetingId && convertedSegments.length > 0 && (
-        <div className="relative flex border-t border-gray-200 bg-gray-50 p-2">
-          <MeetingChat meetingId={meetingId} title={meetingTitle ?? ''} folder={meetingFolderPath} />
-        </div>
-      )}
-
-      {/* Custom prompt input at bottom of transcript section */}
-      {!isRecording && convertedSegments.length > 0 && (
-        <div className="p-1 border-t border-gray-200">
-          <textarea
-            placeholder="Add context for AI summary. For example people involved, meeting overview, objective etc..."
-            className="w-full px-3 py-2 border border-gray-200 rounded-md text-sm focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 bg-white shadow-sm min-h-[80px] resize-y"
-            value={customPrompt}
-            onChange={(e) => onPromptChange(e.target.value)}
-          />
-        </div>
-      )}
     </div>
   );
 }

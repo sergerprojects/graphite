@@ -446,3 +446,20 @@ mod tests {
         assert_eq!(first_link("ok"), None);
     }
 }
+
+mod directory;
+
+/// Check Slack independently of the model chosen for meeting AI.
+#[tauri::command]
+pub async fn slack_check_connection(app: AppHandle, provider: String) -> Result<(), String> {
+    directory::check(&app, &provider).await
+}
+
+#[tauri::command]
+pub async fn slack_attendee_titles(
+    app: AppHandle,
+    provider: String,
+    emails: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    directory::titles(&app, &provider, emails).await
+}

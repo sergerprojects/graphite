@@ -287,7 +287,7 @@ export const CALENDAR_SETUP_GUIDE = 'https://github.com/sergerprojects/graphite/
 
 export const CALENDAR_SETUP_PROMPT = [
   'Help me connect or troubleshoot my calendar in the Graphite desktop app. Follow the calendar steps in ' + CALENDAR_SETUP_GUIDE + '.',
-  'Use Graphite’s Settings › Calendar and its own connection check. Ask me to confirm my work account and intended calendar. I handle sign-in, approval, and any permission prompts.',
+  'Use Graphite’s Settings › Connections and its own connection check. Ask me to confirm my work account and intended calendar. I handle sign-in, approval, and any permission prompts.',
   'Only report verification after Graphite shows “Verified in Coming up” and I confirm privately that an expected meeting appears on Home. If the setup is blocked, tell me Graphite’s status, counts, and next action.',
   'Ask me to paste the result from “Copy calendar check for my assistant” if you cannot read the Graphite screen. Keep meeting details, account credentials, and calendar links out of this conversation.',
 ].join('\n\n');

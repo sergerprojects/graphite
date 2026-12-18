@@ -134,6 +134,9 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
             await update.download(undefined, { timeout: 300000 });
             downloaded.current = update;
           }
+          // Replacing the running Mac bundle can invalidate its capture permissions.
+          // Background checks may download, but installation requires Update and restart.
+          if (!restart) return;
           stage = 'recording';
           if (!alive || !(await canApply())) return;
           stage = 'install';
@@ -183,7 +186,7 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
         // Windows installation exits Graphite, so only act there on a user's click.
         if (alive && latest && found.current && host.current === 'macos' && blocked.current !== latest.version) {
           if (!busy.current) await apply(false);
-          if (installed.current !== latest.version && blocked.current !== latest.version) next = RETRY_WHILE_BUSY;
+          if (downloaded.current !== found.current && installed.current !== latest.version && blocked.current !== latest.version) next = RETRY_WHILE_BUSY;
         }
       } catch {
         // Leave any visible update in place while offline.

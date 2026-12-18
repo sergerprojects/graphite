@@ -1,7 +1,7 @@
 //! While a recording runs: watch who the call app marks as speaking (Google Meet in
 //! Chrome) and keep a timeline in `active_speakers.json` next to the recording. When
 //! the meeting is saved, `apply` writes those names onto the transcript lines that
-//! only say "Others" or "Speaker N".
+//! still have placeholder labels or a tightly bracketed gap.
 
 use super::ax::{self, CallApp, Limits};
 use super::speakers::{assign, collapse, is_placeholder, name_for, self_names, voice_names, Line, Sample, Span};
@@ -31,6 +31,7 @@ const LINE_COVERAGE: f64 = 0.65;
 
 #[derive(Default)]
 struct Live {
+    webinar: VecDeque<(f64, String)>,
     history: VecDeque<Sample>,
     pair: MeetPair,
     per_voice: HashMap<String, HashMap<String, u32>>,
@@ -108,7 +109,13 @@ fn remote_name(live: &Live, label: &str) -> Option<String> {
     let mut matches = live.attendees.iter().filter(|a| matches_attendee(label, a));
     match matches.next() {
         Some(a) if a.is_self || matches.next().is_some() => None,
-        Some(a) if !a.name.trim().is_empty() => Some(a.name.trim().to_string()),
+        Some(a) if !a.name.trim().is_empty() => {
+            let name = a.name.trim();
+            let display = roster_display_name(name, live.observed_labels.iter().map(String::as_str)).unwrap_or(name);
+            (!live.self_labels.contains(&identity_key(display))
+                && !live.attendees.iter().any(|owner| owner.is_self && matches_attendee(display, owner)))
+                .then(|| display.to_string())
+        },
         Some(_) => Some(label.to_string()),
         None => {
             let name = roster_display_name(label, live.observed_labels.iter().map(String::as_str)).unwrap_or(label);
@@ -223,9 +230,45 @@ pub(crate) fn meet_pair_remote(start: f64, end: f64) -> Option<String> {
     })
 }
 
+fn stable_webinar(history: &VecDeque<(f64, String)>, start: f64, end: f64) -> Option<&str> {
+    // A poll includes other call apps plus the 500ms sleep. Require two
+    // matching samples even for a brief turn between consecutive polls.
+    let mut points = history.iter().filter(|(t, _)| *t >= start - 1.7 && *t <= end + 1.1);
+    let (first, name) = points.next()?;
+    let mut last = *first;
+    for (t, label) in points {
+        if label != name || t - last > 1.7 { return None; }
+        last = *t;
+    }
+    (*first <= start + 0.6 && last >= end - 0.9 && last - first >= 0.45).then_some(name)
+}
+
+pub(crate) fn webinar_remote(start: f64, end: f64) -> Option<String> {
+    with_live(|l| {
+        let name = stable_webinar(&l.webinar, start, end)?;
+        remote_name(l, name).map(|n| format!("{n} (likely)"))
+    })
+}
+
 fn live_publish(t: f64, speaking: &[String], self_labels: &[String], roster: &[String], meet: bool) -> Vec<String> {
     with_live(|l| {
-        l.pair.observe(t, speaking, self_labels, roster, meet);
+        // Meet's floating preview can omit "(You)". Use a linked calendar
+        // owner only when both visible tiles uniquely match both attendees.
+        // Never invent a tile or treat presence as evidence of speech.
+        let mut own = self_labels;
+        if meet && own.is_empty() && roster.len() == 2 && l.attendees.len() == 2 {
+            if let (Some(owner), Some(guest)) = (l.attendees.iter().find(|a| a.is_self),
+                l.attendees.iter().find(|a| !a.is_self)) {
+                for i in 0..2 {
+                    if matches_attendee(&roster[i], owner) && !matches_attendee(&roster[i], guest)
+                        && matches_attendee(&roster[1 - i], guest) && !matches_attendee(&roster[1 - i], owner)
+                    {
+                        own = &roster[i..=i];
+                    }
+                }
+            }
+        }
+        l.pair.observe(t, speaking, own, roster, meet);
         l.self_labels.extend(self_labels.iter().map(|name| identity_key(name)));
         l.observed_labels.extend(roster.iter().cloned());
         let mut names: Vec<String> = speaking.iter().filter_map(|name| {
@@ -417,7 +460,7 @@ async fn run(app: AppHandle<Wry>) {
             attendee_refresh = Some(Instant::now());
         }
         let Some(observed) = read_speaker_observation(&mut observer) else {
-            with_live(|l| l.pair.samples.clear());
+            with_live(|l| { l.pair.samples.clear(); l.webinar.clear(); });
             super::trace::note("names", "no supported call found on screen");
             continue;
         };
@@ -425,6 +468,14 @@ async fn run(app: AppHandle<Wry>) {
             continue;
         }
         let Some(t) = clock::stream_now() else { continue };
+        with_live(|l| {
+            if let Some(name) = &observed.webinar {
+                l.webinar.push_back((t, name.clone()));
+                while l.webinar.front().is_some_and(|(at, _)| t - at > HISTORY_SECONDS) {
+                    l.webinar.pop_front();
+                }
+            } else { l.webinar.clear(); }
+        });
         if observed.group {
             with_live(|l| l.pair.group = true);
         }
@@ -458,6 +509,7 @@ pub(crate) fn read_speaking(observer: &mut SpeakerObserver) -> Option<(Vec<Strin
 
 #[derive(Default)]
 struct Observation {
+    webinar: Option<String>,
     meet: bool,
     group: bool,
     speaking: Vec<String>,
@@ -523,6 +575,7 @@ fn read_speaker_observation(observer: &mut SpeakerObserver) -> Option<Observatio
             who = meet::speaking(&window); // label-style marker, if Meet ever adds one
         }
         return Some(Observation {
+            webinar: None,
             meet: super::leave::live_meet_page(page),
             group: active::meet_has_group_count(page),
             speaking: who,
@@ -544,6 +597,12 @@ fn read_speaker_observation(observer: &mut SpeakerObserver) -> Option<Observatio
             }
             if !who.is_empty() {
                 return Some(Observation { speaking: who, ..Observation::default() });
+            }
+            let mut candidates = windows.iter().filter_map(active::webinar_candidate);
+            if let Some(name) = candidates.next() {
+                if candidates.next().is_none() {
+                    return Some(Observation { webinar: Some(name.clone()), roster: vec![name], ..Observation::default() });
+                }
             }
         }
     }
@@ -701,6 +760,41 @@ fn canonicalize_spans(spans: &mut Vec<Span>, display: impl Fn(&str) -> Option<St
     *spans = merged;
 }
 
+// Only bridge short holes between two independently named lines. Use the
+// original observations, never the output of another inference as an anchor.
+// Rows are ordered by audio start. Do not feed these guesses into voice learning.
+fn continuous_gaps(lines: &[Line], spans: &[Span], excluded: &HashSet<String>, text: &[&str]) -> Vec<(String, String)> {
+    let mut fills = Vec::new();
+    let mut covered_until = f64::NEG_INFINITY;
+    for (i, left) in lines.iter().enumerate() {
+        let overlapping = left.start < covered_until;
+        covered_until = covered_until.max(left.end);
+        if overlapping || left.end <= left.start || is_placeholder(&left.speaker)
+            || left.speaker == "Unknown speaker" || excluded.contains(&identity_key(&left.speaker))
+            || text[i].trim_end().ends_with(['.', '?', '!']) { continue; }
+        let mut j = i + 1;
+        while j < lines.len() && lines[j].speaker == "Unknown speaker" { j += 1; }
+        let Some(right) = lines.get(j) else { continue };
+        if j == i + 1 || right.speaker != left.speaker || right.start - left.end > 1.5
+            || lines.get(j + 1).is_some_and(|next| next.start < right.end)
+            || lines[i..=j].windows(2).any(|w| w[1].end <= w[1].start
+                || !(0.0..=0.35).contains(&(w[1].start - w[0].end))) { continue; }
+        // Don't absorb a separate reply into the surrounding turn.
+        if text[i+1..j].iter().any(|t| {
+            let t = t.trim();
+            t.is_empty() || t.ends_with(['.', '!', '?']) ||
+            matches!(t.trim_end_matches(',').to_ascii_lowercase().as_str(),
+                "yes" | "no" | "yeah" | "yep" | "right" | "ok" | "okay" | "sure" | "uh-huh" | "thanks")
+        }) { continue; }
+        let mut active = spans.iter().filter(|s| s.end > left.start && s.start < right.end);
+        let Some(span) = active.next() else { continue };
+        if active.next().is_some() || span.name != left.speaker || span.end - span.start < 2.0
+            || span.start > left.start || span.end < right.end { continue; }
+        fills.extend(lines[i+1..j].iter().map(|l| (l.id.clone(), left.speaker.clone())));
+    }
+    fills
+}
+
 /// Put the call app's names on the saved transcript. Never overwrites "You" or a name
 /// a person already chose. Returns how many lines were renamed.
 pub async fn apply(pool: &SqlitePool, meeting_id: &str, folder: &Path, manual_names: &HashSet<String>) -> usize {
@@ -711,7 +805,7 @@ pub async fn apply(pool: &SqlitePool, meeting_id: &str, folder: &Path, manual_na
         return 0;
     }
     let rows = match sqlx::query(
-        "SELECT id, audio_start_time, audio_end_time, speaker FROM transcripts WHERE meeting_id = ? AND audio_start_time IS NOT NULL",
+        "SELECT id, audio_start_time, audio_end_time, speaker, transcript FROM transcripts WHERE meeting_id = ? AND audio_start_time IS NOT NULL ORDER BY audio_start_time, id",
     )
     .bind(meeting_id)
     .fetch_all(pool)
@@ -760,6 +854,18 @@ pub async fn apply(pool: &SqlitePool, meeting_id: &str, folder: &Path, manual_na
         }
     }
 
+    let excluded: HashSet<_> = me.iter().chain(manual_names).map(|name| identity_key(name)).collect();
+    if !manual_names.contains("Unknown speaker") && !spans.is_empty() {
+        let text: Vec<&str> = rows.iter().map(|r| r.get("transcript")).collect();
+        for (id, name) in continuous_gaps(&lines, &spans, &excluded, &text) {
+            match sqlx::query("UPDATE transcripts SET speaker = ? WHERE id = ? AND meeting_id = ? AND speaker = 'Unknown speaker'")
+                .bind(name).bind(id).bind(meeting_id).execute(pool).await {
+                Ok(r) => changed += r.rows_affected() as usize,
+                Err(e) => log::warn!("speaker gap: {e}"),
+            }
+        }
+    }
+
     // The whole-meeting voice pass: re-cluster the journal, pair voices with names.
     if let Some(j) = &journal {
         changed += voice_pass(pool, meeting_id, j, &mut lines, &spans, &me).await;
@@ -799,6 +905,49 @@ pub async fn apply(pool: &SqlitePool, meeting_id: &str, folder: &Path, manual_na
 mod live_tests {
     use super::*;
 
+    #[test]
+    fn saved_turn_needs_two_independent_anchors_and_one_unbroken_marker() {
+        let mut lines: Vec<_> = ["Ana", "Unknown speaker", "Ana"].iter().enumerate()
+            .map(|(i, s)| Line { id: i.to_string(), start: i as f64 * 0.4, end: i as f64 * 0.4 + 0.3, speaker: s.to_string() }).collect();
+        let mut spans = vec![Span { start: 0., end: 3., name: "Ana".into() }];
+        let text = ["Please", "check", "this."];
+        let skip = HashSet::new();
+        assert_eq!(continuous_gaps(&lines, &spans, &skip, &text), vec![("1".into(),"Ana".into())]);
+        assert!(continuous_gaps(&lines, &spans, &HashSet::from(["ana".into()]), &text).is_empty());
+        assert!(continuous_gaps(&lines, &spans, &skip, &["Please","Yeah","this."]).is_empty());
+        for who in ["You", "Bob", "Speaker 1"] {
+            lines[1].speaker = who.into();
+            assert!(continuous_gaps(&lines, &spans, &skip, &text).is_empty());
+        }
+        lines[1].speaker = "Unknown speaker".into();
+        lines[1].start = 0.2;
+        assert!(continuous_gaps(&lines, &spans, &skip, &text).is_empty());
+        lines[1].start = 0.4;
+        spans.push(Span { start: 0.42, end: 0.43, name: "Bob".into() });
+        assert!(continuous_gaps(&lines, &spans, &skip, &text).is_empty());
+    }
+
+    #[test]
+    #[ignore = "set GRAPHITE_REPLAY_DIR to a local sidecar directory"]
+    fn replay_saved_turns() {
+        let dir = PathBuf::from(std::env::var("GRAPHITE_REPLAY_DIR").unwrap());
+        let input: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("transcripts.json")).unwrap()).unwrap();
+        let mut rows: Vec<_> = input["segments"].as_array().unwrap().iter().collect();
+        let mut spans = read_spans(&dir);
+        assert!(!spans.is_empty());
+        canonicalize_spans(&mut spans, |_| None);
+        rows.sort_by(|a,b| a["audio_start_time"].as_f64().partial_cmp(&b["audio_start_time"].as_f64()).unwrap());
+        let lines: Vec<_> = rows.iter().enumerate().map(|(i,r)| Line {
+            id:i.to_string(), start:r["audio_start_time"].as_f64().unwrap(), end:r["audio_end_time"].as_f64().unwrap(),
+            speaker:r["speaker"].as_str().unwrap_or_default().to_string()
+        }).collect();
+        let mut excluded: HashSet<_> = self_names(&lines,&spans).iter().map(|n| identity_key(n)).collect();
+        excluded.insert(identity_key("You"));
+        let text: Vec<_> = rows.iter().map(|r| r["text"].as_str().unwrap()).collect();
+        let fills = continuous_gaps(&lines, &spans, &excluded, &text);
+        println!("rows={} unknown={} filled={}",lines.len(),lines.iter().filter(|l| l.speaker=="Unknown speaker").count(),fills.len());
+    }
+
     // The live state is one shared global: tests that touch it run one at a time.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -825,6 +974,25 @@ mod live_tests {
         assert!(with_live(|l| l.per_voice.is_empty()));
         live_reset();
         assert_eq!(meet_pair_remote(7.0, 9.0), None);
+    }
+
+    #[test]
+    fn meet_pair_accepts_only_a_complete_calendar_match_for_unmarked_self() {
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let pair = ["Ana Park".to_string(), "Alex Morgan".to_string()];
+        for guest in ["Ben Cho", "Alex Morgan", "Ana Park"] {
+            live_reset();
+            let attendee = |name: &str, is_self| crate::calendar::CalendarAttendee {
+                name: name.into(), email: String::new(), is_self, response_status: None, organizer: false,
+            };
+            with_live(|l| l.attendees = vec![attendee("Alex Morgan", true), attendee(guest, false)]);
+            for i in 0..=6 {
+                live_publish(i as f64 / 2.0, &[], &[], &pair, true);
+            }
+            assert_eq!(meet_pair_remote(0.2, 2.9).as_deref(), (guest == "Ana Park").then_some("Ana Park"));
+            assert_eq!(live_turn_marker(0.2, 2.9), TurnMarker::Unobserved);
+        }
+        live_reset();
     }
 
     #[test]
@@ -957,6 +1125,22 @@ mod live_tests {
     }
 
     #[test]
+    fn visible_pair_names_replace_calendar_handles_without_explicit_self_marker() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        live_reset();
+        let attendee = |name: &str, is_self| crate::calendar::CalendarAttendee {
+            name: name.into(), email: format!("{name}@example.com"), is_self, response_status: None, organizer: false,
+        };
+        with_live(|l| l.attendees = vec![attendee("alex.morgan", true), attendee("ana.park", false)]);
+        let roster = ["Alex Morgan".into(), "Ana Park".into()];
+        for t in [1., 1.5, 2.] {
+            assert_eq!(live_publish(t, &roster[1..], &[], &roster, true), vec!["Ana Park"]);
+        }
+        assert_eq!(meet_pair_remote(1.1, 1.9).as_deref(), Some("Ana Park"));
+        live_reset();
+    }
+
+    #[test]
     fn calendar_aliases_resolve_without_naming_remote_audio_as_the_owner() {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         live_reset();
@@ -990,13 +1174,30 @@ mod voice_pass_tests {
     }
 
     #[tokio::test]
+    async fn normal_save_bridges_unknowns_without_overwriting_choices() {
+        let dir = std::env::temp_dir().join(format!("graphite-gap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, audio_start_time REAL, audio_end_time REAL, speaker TEXT, transcript TEXT)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts VALUES ('a','m',0,0.5,'Ana','The'), ('b','m',0.5,0.8,'Unknown speaker','blue'), ('c','m',0.8,1.3,'Ana','sky.')")
+            .execute(&pool).await.unwrap();
+        let spans = vec![Span { start: 0., end: 3., name: "Ana".into() }];
+        std::fs::write(dir.join(FILE), serde_json::to_vec(&spans).unwrap()).unwrap();
+        assert_eq!(apply(&pool, "m", &dir, &HashSet::from(["Ana".into()])).await, 0);
+        assert_eq!(apply(&pool, "m", &dir, &HashSet::new()).await, 1);
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT speaker FROM transcripts WHERE id='b'").fetch_one(&pool).await.unwrap(), "Ana");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn saved_aliases_and_overlapping_markers_use_the_roster_without_touching_manual_labels() {
         let dir = std::env::temp_dir().join(format!("graphite-speaker-alias-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::query("CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, audio_start_time REAL, audio_end_time REAL, speaker TEXT)")
+        sqlx::query("CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, audio_start_time REAL, audio_end_time REAL, speaker TEXT, transcript TEXT DEFAULT '')")
             .execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO transcripts VALUES ('a', 'm', 0.0, 1.0, 'ana.park'), ('b', 'm', 1.0, 2.0, 'Ana Park'), ('c', 'm', 2.0, 3.0, 'Others'), ('d', 'm', 3.0, 4.0, 'ben.cho'), ('e', 'm', 4.0, 5.0, 'Unknown speaker')")
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, audio_start_time, audio_end_time, speaker) VALUES ('a', 'm', 0.0, 1.0, 'ana.park'), ('b', 'm', 1.0, 2.0, 'Ana Park'), ('c', 'm', 2.0, 3.0, 'Others'), ('d', 'm', 3.0, 4.0, 'ben.cho'), ('e', 'm', 4.0, 5.0, 'Unknown speaker')")
             .execute(&pool).await.unwrap();
         std::fs::write(dir.join(voices::ROSTER_FILE), r#"{"names":["Ana Park","Ben Cho"]}"#).unwrap();
         let spans = vec![
@@ -1084,6 +1285,34 @@ mod live_probe {
     use super::*;
 
     #[test]
+    fn webinar_needs_stable_identity_across_the_turn() {
+        let mut samples = VecDeque::from([(1., "Dana".into()), (1.5, "Dana".into()), (2., "Dana".into())]);
+        assert_eq!(stable_webinar(&samples, 1., 2.), Some("Dana"));
+        assert_eq!(stable_webinar(&samples, 1., 4.), None);
+        samples[1].1 = "Sam".into();
+        assert_eq!(stable_webinar(&samples, 1., 2.), None);
+    }
+
+    #[test]
+    #[ignore = "requires an active local Zoom webinar"]
+    fn live_webinar_probe() {
+        let mut observer = SpeakerObserver::default();
+        let mut samples = VecDeque::new();
+        let start = Instant::now();
+        for _ in 0..6 {
+            let observed = read_speaker_observation(&mut observer).expect("no active call");
+            let name = observed.webinar.expect("no sole presenter");
+            assert!(observed.speaking.is_empty());
+            samples.push_back((start.elapsed().as_secs_f64(),name));
+            std::thread::sleep(FAST);
+        }
+        let candidate = stable_webinar(&samples, samples[0].0, samples[5].0).expect("unstable presenter");
+        with_live(|l| l.webinar = samples.clone());
+        assert_eq!(webinar_remote(samples[1].0, samples[4].0), Some(format!("{candidate} (likely)")));
+        assert!(std::env::var("GRAPHITE_EXPECT_PRESENTER").is_ok_and(|name| name == candidate));
+    }
+
+    #[test]
     #[ignore]
     fn live_meet_probe() {
         let pid = ax::find_pid(CallApp::Chrome);
@@ -1104,14 +1333,21 @@ mod live_probe {
                     println!("  stage {:?}\n  region {:?}", sh.stage, active::without_tile_strip(sh.stage, &tiles));
                 }
                 for t in &tiles {
-                    println!("    {:30} classes={} v5h6Xc={} Oaajhc={}", t.name, t.classes.len(), t.classes.contains("v5h6Xc"), t.classes.contains("Oaajhc"));
+                    println!("    {:30} self={} classes={} v5h6Xc={} Oaajhc={}", t.name, t.is_self, t.classes.len(), t.classes.contains("v5h6Xc"), t.classes.contains("Oaajhc"));
                 }
             }
         }
         let mut observer = SpeakerObserver::default();
+        live_reset();
+        let started = Instant::now();
+        let mut last = None;
         for round in 0..6 {
-            if let Some((who, listed)) = read_speaking(&mut observer) {
-                println!("round {round}: speaking={who:?} roster={}", listed.len());
+            if let Some(o) = read_speaker_observation(&mut observer) {
+                let t = started.elapsed().as_secs_f64();
+                if o.group { with_live(|l| l.pair.group = true); }
+                let who = live_publish(t, &o.speaking, &o.self_labels, &o.roster, o.meet);
+                println!("round {round}: speaking={who:?} roster={} own={:?} pair={:?}", o.roster.len(),o.self_labels,last.and_then(|prev| meet_pair_remote(prev, t)));
+                last = Some(t);
             } else {
                 println!("round {round}: no call found");
             }

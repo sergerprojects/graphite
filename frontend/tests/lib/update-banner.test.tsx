@@ -64,7 +64,7 @@ test('the sidebar and Home share signed updates and wait until recording saves',
   let start!: () => unknown;
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
-    value: Object.assign(new EventTarget(), { __TAURI_INTERNALS__: { invoke: async () => {} } }),
+    value: Object.assign(new EventTarget(), { __TAURI_INTERNALS__: { invoke: async (cmd: string) => cmd === 'capture_status' ? { names: true, snapshots: true, accessibility: false, screen_recording: false } : undefined } }),
   });
   globalThis.setTimeout = ((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
     if (timeout !== 8000) return originalTimeout(handler, timeout, ...args);
@@ -144,12 +144,23 @@ test('the sidebar and Home share signed updates and wait until recording saves',
     expect(badge('9.9.10')).toBeUndefined();
     expect(badge('9.9.11')).toBeDefined();
 
-    // A failed automatic installation must allow recovery without endlessly
+    // A failed user-requested installation must allow recovery without endlessly
     // retrying or reusing the old package, even after a manual update check.
     platform = 'macos';
     await act(async () => { renderer!.update(render()); });
     install.mockImplementationOnce(async () => { throw new Error('permission denied /Users/private'); });
     await act(async () => { await start(); });
+    expect(download).toHaveBeenCalledTimes(2);
+    expect(install).toHaveBeenCalledTimes(1);
+    await act(async () => { await start(); });
+    expect(download).toHaveBeenCalledTimes(2);
+    expect(install).toHaveBeenCalledTimes(1);
+    nativeRecording = true;
+    await act(async () => { action().props.onClick(); });
+    expect(install).toHaveBeenCalledTimes(1);
+    nativeRecording = false;
+    await act(async () => { action().props.onClick(); });
+    expect(download).toHaveBeenCalledTimes(2);
     expect(install).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(renderer!.toJSON())).toContain('Installation failed');
     expect(JSON.stringify(renderer!.toJSON())).toContain('Get installer');
@@ -162,6 +173,10 @@ test('the sidebar and Home share signed updates and wait until recording saves',
     expect(download).toHaveBeenCalledTimes(3);
     expect(install).toHaveBeenCalledTimes(3);
     expect(JSON.stringify(renderer!.toJSON())).toContain('Update installed');
+    const { CaptureNotice } = await import('../../src/components/Live/CaptureNotice');
+    await act(async () => { renderer!.update(<UpdateNotice><UpdateBanner /><CaptureNotice /></UpdateNotice>); });
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Restart to update before changing permissions');
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('Check access');
     await act(async () => { action().props.onClick(); });
     expect(restart).toHaveBeenCalledTimes(2);
     expect(install).toHaveBeenCalledTimes(3);

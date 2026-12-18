@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.57
+- Switch between My notes and Transcript during a call or when reviewing a saved meeting. Nearby fragments appear together in readable paragraphs. Underlines flag uncertain speaker assignments.
+- Graphite checks surrounding audio and sustained speaker indicators before splitting a sentence. After saving, it checks short gaps between matching speaker names. Overlapping speech can still be hard to identify.
+- Improved recognition of Google Meet participants when your camera preview floats over another person’s video, plus shared slide detection in Chrome and Zoom webinar speaker hints on Mac.
+- Find connection checks in Settings and during setup. Available integrations depend on the accounts and tools configured on your device.
+
 ## 0.9.56
 - On Mac, use View → Zoom In, Zoom Out or Actual Size. Graphite remembers the main window zoom level between launches.
 - On Mac, capture shared presentations in Google Meet in Chrome, Slack Desktop Huddles, Teams Desktop and Zoom. Capture depends on detecting a separate, visible shared area. These layouts have been tested in simulation and still need live-call verification.

@@ -4,7 +4,9 @@ import { PermissionWarning } from '@/components/PermissionWarning';
 import { UpcomingMeetings } from '@/components/Calendar/UpcomingMeetings';
 import { Button } from '@/components/ui/button';
 import { ButtonGroup } from '@/components/ui/button-group';
-import { AudioLines, ChevronUp, Copy, GlobeIcon, MessageSquare, X } from 'lucide-react';
+import { Search, Users, Copy, GlobeIcon, MessageSquare, X } from 'lucide-react';
+import { MeetingViewToggle } from '@/components/MeetingViewToggle';
+import { transcriptDisplayBlocks } from '@/lib/transcript-display-blocks';
 import { MeetingHeader } from '@/components/Live/MeetingHeader';
 import { CaptureNotice } from '@/components/Live/CaptureNotice';
 import { getLiveRoster } from '@/lib/capture';
@@ -94,30 +96,40 @@ export function TranscriptPanel({
   }, [isRecording]);
   const [notes, setNotes] = useState('');
   const [snapshotJump, setSnapshotJump] = useState<SnapshotJump>();
-  const [activePanel, setActivePanel] = useState<'transcript' | 'chat' | null>(null);
-  const showTranscript = activePanel === 'transcript';
-  const showChat = activePanel === 'chat';
-  const transcriptToggleRef = useRef<HTMLButtonElement>(null);
+  const [view, setView] = useState<'transcript' | 'notes'>('transcript');
+  const showTranscript = isRecording && view === 'transcript';
+  const [showChat, setShowChat] = useState(false);
+  const [search, setSearch] = useState<string | null>(null);
+  const [editingNames, setEditingNames] = useState(false);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const namesButton = useRef<HTMLButtonElement>(null);
   const chatToggleRef = useRef<HTMLButtonElement>(null);
   const [speakerNames, setSpeakerNames] = useState<Record<string, string>>({});
   const [automaticSpeakerNames, setAutomaticSpeakerNames] = useState<Record<string, string>>({});
   const [wasRecording, setWasRecording] = useState(false);
   const closeChat = () => {
-    setActivePanel(null);
+    setShowChat(false);
     chatToggleRef.current?.focus();
   };
 
-  // ⌘1 returns to notes, ⌘2 shows the transcript, and Escape closes the open panel.
+  // Ask overlays either view. Escape closes only the active tool.
   useEffect(() => {
     if (!isRecording) return;
     const onView = (e: Event) => {
-      setActivePanel((e as CustomEvent<string>).detail === 'transcript' ? 'transcript' : null);
+      setView((e as CustomEvent<string>).detail === 'transcript' ? 'transcript' : 'notes');
+      setShowChat(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented || !activePanel) return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
       if ((e.target as HTMLElement | null)?.closest?.('[role="dialog"]')) return;
-      setActivePanel(null);
-      (activePanel === 'transcript' ? transcriptToggleRef : chatToggleRef).current?.focus();
+      if (showChat) closeChat();
+      else if (showTranscript && search !== null) {
+        setSearch(null);
+        searchButton.current?.focus();
+      } else if (showTranscript && editingNames) {
+        setEditingNames(false);
+        namesButton.current?.focus();
+      }
     };
     window.addEventListener(VIEW_EVENT, onView);
     window.addEventListener('keydown', onKey);
@@ -125,7 +137,7 @@ export function TranscriptPanel({
       window.removeEventListener(VIEW_EVENT, onView);
       window.removeEventListener('keydown', onKey);
     };
-  }, [activePanel, isRecording]);
+  }, [showChat, showTranscript, search, editingNames, isRecording]);
   // Folder of the recording in progress (snapshots are saved there).
   const [liveFolder, setLiveFolder] = useState<string | null>(null);
   useEffect(() => {
@@ -153,7 +165,10 @@ export function TranscriptPanel({
       setCallRoster([]);
       setEvent(null);
       setChoices([]);
-      setActivePanel(null);
+      setView('transcript');
+      setShowChat(false);
+      setSearch(null);
+      setEditingNames(false);
       setSpeakerNames({});
       setAutomaticSpeakerNames({});
     }
@@ -265,9 +280,17 @@ export function TranscriptPanel({
     return [...earlier.map(t => toSegment(t, 'earlier-', 0)), ...transcripts.map((t, index) => toSegment(t, '', shift, earlier.length > 0 && index === 0))];
   }, [earlier, transcripts, otherName, speakerNames, automaticSpeakerNames]);
 
+  const query = search?.trim().toLowerCase();
+  const matches = useMemo(() => {
+    if (!query) return segments;
+    return transcriptDisplayBlocks(segments, true)
+      .filter(block => [block.speaker, block.partialSpeaker, ...block.segments.map(row => row.text.trim())].join(' ').toLowerCase().includes(query))
+      .flatMap(block => block.segments.map((row, i) => i ? row : { ...row, startsNewBlock: true }));
+  }, [segments, query]);
+
   return (
     <div className={`flex min-h-0 w-full flex-col border-r border-gray-200 ${showLiveView ? 'live-workspace bg-[#f7f6f1]' : 'bg-white'}`}>
-      <div ref={showLiveView ? undefined : transcriptContainerRef} className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={showLiveView ? undefined : transcriptContainerRef} className={`min-h-0 flex-1 overflow-y-auto ${showLiveView ? 'flex flex-col' : ''}`}>
         {/* Title area - Sticky header */}
         {!showLiveView && <div className="sticky top-0 z-10 bg-white p-4 border-gray-200">
           <div className="flex flex-col space-y-3">
@@ -325,10 +348,10 @@ export function TranscriptPanel({
           </div>
         )}
 
-        {/* Live meeting: title + chips, then notes (the transcript runs in the background) */}
+        {/* Keep both panes mounted so scroll positions and editor selection survive switching. */}
         {showLiveView && (
           <>
-            <div className="flex justify-center px-4 pt-8">
+            <div className="flex shrink-0 justify-center px-4 pt-5">
               <div className="w-full max-w-[750px]">
                 <CaptureNotice />
                 <MeetingHeader
@@ -345,15 +368,113 @@ export function TranscriptPanel({
                 />
               </div>
             </div>
-            <div className="flex justify-center px-4 pb-6 pt-4">
-              <div className="w-full max-w-[750px]">
+            {isRecording && (
+              <div className="mx-auto w-full max-w-[782px] shrink-0 px-4">
+                <div className="flex flex-wrap items-center justify-between gap-1 border-b border-stone-200 py-3">
+                  <MeetingViewToggle value={view} onChange={setView} />
+                  {showTranscript && (
+                    <div className="flex items-center gap-1 text-gray-600">
+                      {speakerLabels.length > 0 && (
+                        <button ref={namesButton} type="button" onClick={() => setEditingNames(v => !v)}
+                          aria-expanded={editingNames} aria-label="Identify speakers" title="Identify speakers"
+                          className="rounded-full p-2 hover:bg-stone-100 aria-expanded:bg-stone-200">
+                          <Users className="h-4 w-4" />
+                        </button>
+                      )}
+                      <button type="button" onClick={copyTranscript} aria-label="Copy transcript" title="Copy transcript"
+                        className="rounded-full p-2 hover:bg-stone-100">
+                        <Copy className="h-4 w-4" />
+                      </button>
+                      <button ref={searchButton} type="button" onClick={() => setSearch(v => v === null ? '' : null)}
+                        aria-expanded={search !== null} aria-label="Search transcript" title="Search transcript"
+                        className="rounded-full p-2 hover:bg-stone-100 aria-expanded:bg-stone-200">
+                        <Search className="h-4 w-4" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+            <div className="relative mx-auto min-h-[12rem] w-full max-w-[782px] flex-1">
+              <section aria-label="My notes" aria-hidden={showTranscript}
+                className={`absolute inset-0 overflow-y-auto px-4 pb-6 pt-4 ${showTranscript ? 'invisible' : ''}`}>
                 <ImageStrip folder={liveFolder} live={isRecording} paused={isPaused} onJump={at => {
                   const shift = earlier.length ? Math.max(0, ...earlier.map(t => t.audio_end_time ?? t.audio_start_time ?? 0)) + 1 : 0;
-                  setActivePanel('transcript');
+                  setView('transcript');
+                  setSearch(null);
+                  setShowChat(false);
                   setSnapshotJump({ at: at + shift, done: () => setSnapshotJump(undefined) });
                 }} />
                 <NotesBox value={notes} onChange={setNotes} />
-              </div>
+              </section>
+              {isRecording && (
+                <section id="live-transcript-panel" aria-label="Live transcript" aria-hidden={!showTranscript}
+                  className={`absolute inset-0 flex flex-col overflow-hidden ${showTranscript ? '' : 'invisible'}`}>
+                  {search !== null && (
+                    <div className="mx-4 mt-2 flex items-center gap-2 rounded-lg border bg-white px-3 text-sm">
+                      <Search className="h-4 w-4 text-gray-500" />
+                      <input autoFocus type="text" aria-label="Find a word or speaker" placeholder="Find a word or speaker"
+                        value={search} onChange={e => setSearch(e.target.value)} className="min-w-0 flex-1 bg-transparent py-2" />
+                      <button type="button" aria-label="Close search" onClick={() => { setSearch(null); searchButton.current?.focus(); }}>
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  )}
+                  {editingNames && speakerLabels.length > 0 && (
+                    <div className="flex max-h-[30%] shrink-0 flex-wrap items-center gap-2 overflow-y-auto border-b border-gray-100 px-4 py-2 text-xs text-gray-500">
+                      <span className="font-medium text-gray-600">Who's who</span>
+                      {speakerLabels.map(label => {
+                        const selected = speakerNames[label] ?? automaticSpeakerNames[label] ?? '';
+                        const options = selected && !rosterNames.includes(selected) ? [...rosterNames, selected] : rosterNames;
+                        return (
+                          <label key={label} className="inline-flex max-w-full items-center gap-1.5">
+                            <span>{label}</span>
+                            {rosterNames.length > 0 ? (
+                              <select
+                                value={selected}
+                                onChange={e => setSpeakerNames(m => ({ ...m, [label]: e.target.value }))}
+                                className="max-w-[160px] rounded-md border border-gray-200 bg-white px-1.5 py-0.5 text-xs text-gray-800"
+                                aria-label={`Who is ${label}`}
+                              >
+                                <option value="">Not sure</option>
+                                {options.map(name => (
+                                  <option key={name} value={name}>
+                                    {name}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                value={selected}
+                                onChange={e => setSpeakerNames(m => ({ ...m, [label]: e.target.value }))}
+                                placeholder="Name"
+                                className="w-28 rounded-md border border-gray-200 bg-white px-1.5 py-0.5 text-xs text-gray-800"
+                                aria-label={`Who is ${label}`}
+                              />
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div className="min-h-0 flex-1 py-2">
+                    {query && !matches.length ? <p role="status" className="p-4 text-sm text-gray-500">No matching speech yet.</p> : (
+                      <VirtualizedTranscriptView
+                        snapshotJump={snapshotJump}
+                        segments={matches}
+                        isRecording={isRecording}
+                        isPaused={isPaused}
+                        isProcessing={isProcessingStop}
+                        isStopping={isStopping}
+                        enableStreaming={!query}
+                        disableAutoScroll={!!query}
+                        groupSpeakerRows
+                        showConfidence={true}
+                      />
+                    )}
+                  </div>
+                </section>
+              )}
             </div>
           </>
         )}
@@ -378,88 +499,10 @@ export function TranscriptPanel({
         )}
       </div>
 
-      {/* One panel above the dock, outside the scrollable notes area. */}
+      {/* Recording controls and Ask stay pinned in either view. */}
       {isRecording && (
         <div className="shrink-0 bg-[#f7f6f1] px-2 pb-3 pt-1 sm:px-4">
           <div className="mx-auto grid min-w-0 max-w-[750px] grid-cols-1 gap-2">
-            {showTranscript && (
-              <section id="live-transcript-panel" aria-label="Live transcript" className="live-drawer flex min-w-0 flex-col overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-sm">
-                <div className="flex shrink-0 items-center justify-between border-b border-gray-100 px-4 py-1.5">
-                  <span className="text-sm font-medium text-gray-700">Transcript</span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={copyTranscript}
-                      className="rounded-md p-1.5 text-gray-500 hover:bg-gray-100"
-                      title="Copy transcript"
-                      aria-label="Copy transcript"
-                    >
-                      <Copy className="h-4 w-4" />
-                    </button>
-                    <button
-                      onClick={() => {
-                        setActivePanel(null);
-                        transcriptToggleRef.current?.focus();
-                      }}
-                      className="rounded-md p-1.5 text-gray-500 hover:bg-gray-100"
-                      title="Hide transcript"
-                      aria-label="Hide transcript"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-                {speakerLabels.length > 0 && (
-                  <div className="flex max-h-[30%] shrink-0 flex-wrap items-center gap-2 overflow-y-auto border-b border-gray-100 px-4 py-2 text-xs text-gray-500">
-                    <span className="font-medium text-gray-600">Who's who</span>
-                    {speakerLabels.map(label => {
-                      const selected = speakerNames[label] ?? automaticSpeakerNames[label] ?? '';
-                      const options = selected && !rosterNames.includes(selected) ? [...rosterNames, selected] : rosterNames;
-                      return (
-                        <label key={label} className="inline-flex max-w-full items-center gap-1.5">
-                          <span>{label}</span>
-                          {rosterNames.length > 0 ? (
-                            <select
-                              value={selected}
-                              onChange={e => setSpeakerNames(m => ({ ...m, [label]: e.target.value }))}
-                              className="max-w-[160px] rounded-md border border-gray-200 bg-white px-1.5 py-0.5 text-xs text-gray-800"
-                              aria-label={`Who is ${label}`}
-                            >
-                              <option value="">Not sure</option>
-                              {options.map(name => (
-                                <option key={name} value={name}>
-                                  {name}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <input
-                              value={selected}
-                              onChange={e => setSpeakerNames(m => ({ ...m, [label]: e.target.value }))}
-                              placeholder="Name"
-                              className="w-28 rounded-md border border-gray-200 bg-white px-1.5 py-0.5 text-xs text-gray-800"
-                              aria-label={`Who is ${label}`}
-                            />
-                          )}
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-                <div className="min-h-0 flex-1 px-5 py-3">
-                  <VirtualizedTranscriptView
-                    snapshotJump={snapshotJump}
-                    segments={segments}
-                    isRecording={isRecording}
-                    isPaused={isPaused}
-                    isProcessing={isProcessingStop}
-                    isStopping={isStopping}
-                    enableStreaming={isRecording}
-                    groupSpeakerRows
-                    showConfidence={true}
-                  />
-                </div>
-              </section>
-            )}
             <LiveChat
               snapshotFolder={liveFolder}
               getTranscript={() =>
@@ -477,24 +520,10 @@ export function TranscriptPanel({
               attendees={others.map(a => a.name)}
               dock={{
                 open: showChat,
-                onOpen: () => setActivePanel('chat'),
+                onOpen: () => setShowChat(true),
                 onClose: closeChat,
                 audioControls: (
                   <div className="live-audio flex shrink-0 items-center rounded-full border border-stone-200 bg-white px-1 shadow-sm">
-                    <button
-                      ref={transcriptToggleRef}
-                      type="button"
-                      onClick={() => setActivePanel(showTranscript ? null : 'transcript')}
-                      className={`flex h-9 items-center gap-1 rounded-full px-2 text-xs font-medium hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${showTranscript ? 'bg-stone-100 text-gray-900' : 'text-gray-600'}`}
-                      aria-label={showTranscript ? 'Hide transcript' : 'Show transcript'}
-                      aria-expanded={showTranscript}
-                      aria-controls={showTranscript ? 'live-transcript-panel' : undefined}
-                      title={showTranscript ? 'Hide transcript' : 'Show transcript'}
-                    >
-                      <AudioLines className="h-4 w-4" aria-hidden />
-                      <span className="live-transcript-label">Transcript</span>
-                      <ChevronUp className={`h-3 w-3 motion-safe:transition-transform ${showTranscript ? 'rotate-180' : ''}`} aria-hidden />
-                    </button>
                     {recordingControls}
                   </div>
                 ),
@@ -502,7 +531,7 @@ export function TranscriptPanel({
                   <button
                     ref={chatToggleRef}
                     type="button"
-                    onClick={showChat ? closeChat : () => setActivePanel('chat')}
+                    onClick={showChat ? closeChat : () => setShowChat(true)}
                     className={`live-ask-toggle flex h-[46px] shrink-0 items-center justify-center gap-1.5 rounded-full border border-stone-200 bg-white px-3 shadow-sm text-sm font-medium text-gray-700 hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-stone-500 ${showChat ? 'border-stone-300' : ''}`}
                     aria-label={showChat ? 'Close Ask' : 'Open Ask'}
                     aria-expanded={showChat}

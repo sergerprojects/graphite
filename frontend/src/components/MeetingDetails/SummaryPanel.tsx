@@ -303,6 +303,7 @@ export function SummaryPanel({
 
       <div className="max-h-[32vh] shrink-0 overflow-y-auto px-5">
         <ImageStrip folder={meeting.folder_path} onJump={onSnapshotJump} />
+        <MyNotes folder={meeting.folder_path} collapsed={hasSummary} />
       </div>
       {isSummaryLoading ? (
         <div className="flex items-center justify-center flex-1">
@@ -322,8 +323,6 @@ export function SummaryPanel({
         <div className="flex-1 overflow-y-auto overflow-x-auto min-h-0">
           <div className="p-6 w-full">
             <div className="mb-3"><FolderChip meetingId={meeting.id} /></div>
-            {/* Once the summary exists your notes are already in it; show them alone only before that. */}
-            {!aiSummary && <MyNotes folder={meeting.folder_path} />}
             <BlockNoteSummaryView
               ref={summaryRef}
               summaryData={aiSummary}

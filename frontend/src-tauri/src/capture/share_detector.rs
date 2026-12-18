@@ -14,6 +14,7 @@ pub(crate) struct Share {
     pub pid: i32,
     pub window: Rect,
     pub title: String,
+    meet_page_title: Option<String>,
     pub owner: String,
     pub own: bool,
     pub crop: Rect,
@@ -32,10 +33,15 @@ impl Share {
                 .unwrap_or(title)
                 .trim()
         }
+        // Chrome appends a speaker glyph to the captured window while audio
+        // plays. Compare the *whole* active Meet title, never a prefix.
+        let title = normalize(&w.title);
+        let meet_title = title.strip_suffix(" 🔊").unwrap_or(title);
         if matches.next().is_some()
             || (!w.title.is_empty()
                 && !self.title.is_empty()
-                && normalize(&w.title) != normalize(&self.title))
+                && normalize(&w.title) != normalize(&self.title)
+                && self.meet_page_title.as_deref() != Some(meet_title))
         {
             return None;
         }
@@ -182,6 +188,76 @@ fn blocker(n: &Node) -> bool {
     })
 }
 
+// Zoom Webinar exposes the received stream as an unnamed pane even when
+// the toolbar, selected share tab and Leave button are hidden. Do not use
+// the speaker tile as presenter identity: these can be different people.
+fn webinar(window: &Node) -> Result<Option<(Rect, String, bool)>, ()> {
+    let mut stages = window
+        .children
+        .iter()
+        .filter(|n| n.role == "AXUnknown" && n.desc == "Share content");
+    let Some(pane) = stages.next() else {
+        return Ok(None);
+    };
+    if stages.next().is_some() || !pane.children.is_empty() {
+        return Err(());
+    }
+    let stage = pane.frame.filter(|r| valid(*r)).ok_or(())?;
+    let divider = window.children.iter().any(|n| {
+        n.role == "AXSplitter"
+            && n.frame.is_some_and(|r| {
+                valid(r) && (r[1] + r[3] - stage[1]).abs() <= 2. && r[2] >= stage[2] * 0.9
+            })
+    });
+    let video = window.children.iter().any(|n| {
+        n.role == "AXTabGroup"
+            && blocker(n)
+            && n.frame.is_some_and(|r| valid(r) && r[1] + r[3] <= stage[1])
+    });
+    if !divider || !video {
+        return Err(());
+    }
+    let mut selected = None;
+    for item in &window.children {
+        if item.role == "AXUnknown" {
+            if let Some(tab) = item.desc.strip_suffix(", selected") {
+                let owner = presenter(tab).ok_or(())?;
+                if selected.replace(owner).is_some() {
+                    return Err(());
+                }
+            }
+        }
+    }
+    let mut own = false;
+    window.walk(&mut |n| {
+        own |= labels(n).any(|label| {
+            presenter(label).as_deref() == Some("you")
+                || label.to_lowercase().starts_with("stop shar")
+                || label.to_lowercase().starts_with("stop screen shar")
+        });
+    });
+    // Buttons occupy only part of the bottom bar; trim its entire width
+    // before the general overlay pass so no toolbar background survives.
+    let mut stage = stage;
+    for child in &window.children {
+        if child.role != "AXButton" {
+            continue;
+        }
+        let Some(r) = child.frame else {
+            return Err(());
+        };
+        if valid(r) && r[1] >= stage[1] + stage[3] * 0.8 && r[1] < stage[1] + stage[3] {
+            stage[3] = r[1] - stage[1] - 2.;
+        }
+    }
+    // Anonymous receiving pane when the selected share tab is hidden.
+    let owner = selected.unwrap_or_else(|| "zoom-webinar-stream".into());
+    own |= matches!(owner.as_str(), "you" | "your" | "me" | "my")
+        || owner.contains("(you)")
+        || owner.contains("(me)");
+    Ok(Some((stage, owner, own)))
+}
+
 fn native(app: CallApp, window: &Node) -> Result<Option<(Rect, String, bool)>, ()> {
     let mut stages = Vec::new();
     let mut names = std::collections::HashSet::new();
@@ -260,6 +336,9 @@ pub(crate) fn detect(app: CallApp, pid: i32, window: &Node) -> Result<Option<Sha
     if window.role != "AXWindow" {
         return Ok(None);
     }
+    let is_webinar = app == CallApp::Zoom
+        && window.id == "zm.meeting.window.main"
+        && window.title == "Zoom Webinar";
     let mut tiles = vec![];
     let (stage, owner, mut own, root) = if app == CallApp::Chrome {
         let Some(page) = meet::meet_page(window) else {
@@ -292,7 +371,12 @@ pub(crate) fn detect(app: CallApp, pid: i32, window: &Node) -> Result<Option<Sha
             page,
         )
     } else {
-        let Some((stage, owner, own)) = native(app, window)? else {
+        let result = if is_webinar {
+            webinar(window)?
+        } else {
+            native(app, window)?
+        };
+        let Some((stage, owner, own)) = result else {
             return Ok(None);
         };
         (stage, owner, own, window)
@@ -317,7 +401,12 @@ pub(crate) fn detect(app: CallApp, pid: i32, window: &Node) -> Result<Option<Sha
         {
             own = true;
         }
-        if !blocker(n) {
+        // Webinar controls float inside the pane. Exclude every sibling
+        // and descendant, including unlabeled buttons and chat drawers.
+        let overlay = is_webinar
+            && !std::ptr::eq(n, window)
+            && !(n.role == "AXUnknown" && n.desc == "Share content");
+        if !overlay && !blocker(n) {
             return;
         }
         let Some(rect) = n.frame else {
@@ -354,6 +443,9 @@ pub(crate) fn detect(app: CallApp, pid: i32, window: &Node) -> Result<Option<Sha
         pid,
         window: frame,
         title: window.title.clone(),
+        // Chrome can decorate the accessibility window with account and media
+        // status. ScreenCaptureKit may expose only the verified Meet tab title.
+        meet_page_title: (app == CallApp::Chrome).then(|| root.title.trim().to_owned()),
         owner,
         own,
         crop,
@@ -371,6 +463,56 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn webinar_isolates_received_pane_with_and_without_controls() {
+        let mut w = node("AXWindow", "Zoom Webinar", [8., 89., 1180., 931.]);
+        w.id = "zm.meeting.window.main".into();
+        let stage = [8., 251., 1180., 769.];
+        let mut pane = node("AXUnknown", "", stage);
+        pane.desc = "Share content".into();
+        w.children = vec![
+            pane,
+            node(
+                "AXTabGroup",
+                "Dana, Computer audio unmuted, Video on",
+                [518., 147., 160., 90.],
+            ),
+            node("AXSplitter", "", [8., 243., 1180., 8.]),
+        ];
+        let scan = |n: &Node| detect(CallApp::Zoom, 7, n).unwrap().unwrap();
+        assert_eq!(scan(&w).crop, stage);
+        w.children
+            .push(node("AXButton", "Leave", [1103., 961., 82., 56.]));
+        assert!(scan(&w).crop[3] <= 710.);
+        let mut tab = node("AXUnknown", "", [137., 88., 242., 54.]);
+        tab.desc = "Alex’s screen, selected".into();
+        w.children.push(tab);
+        assert_eq!(scan(&w).owner, "alex");
+        w.children
+            .push(node("AXButton", "Stop Share", [200., 961., 82., 56.]));
+        assert!(scan(&w).own);
+        w.children
+            .push(node("AXGroup", "", [888., 251., 300., 769.]));
+        assert!(scan(&w).crop[2] <= 880.);
+        w.children[2].frame = None;
+        assert!(detect(CallApp::Zoom, 7, &w).is_err());
+        w.children[0].role = "AXButton".into();
+        assert_eq!(detect(CallApp::Zoom, 7, &w), Ok(None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires an active Zoom webinar, checks geometry only"]
+    async fn live_webinar_geometry() {
+        use crate::capture::{ax, screen};
+        let pid = ax::find_pid(CallApp::Zoom).unwrap();
+        let share = super::super::scan(CallApp::Zoom, pid).unwrap().unwrap();
+        assert!(!share.own);
+        println!("window {:?}, share {:?}", share.window, share.crop);
+        let windows = screen::windows_of_pid(pid).await.unwrap();
+        assert!(share.bind(&windows).is_some());
+    }
+
     fn window(app: CallApp) -> Node {
         let mut w = node("AXWindow", "Example meeting", [0., 0., 1200., 810.]);
         let mut stage = node("AXGroup", "Ana Park’s screen", [12., 85., 901., 620.]);
@@ -467,6 +609,23 @@ mod tests {
         w.children[0].title = "Ana Park’s screen".into();
         assert!(detect(CallApp::Teams, 7, &w).is_err());
     }
+    #[test]
+    fn meet_audio_marker_matches_only_the_exact_active_page() {
+        let mut browser = window(CallApp::Chrome);
+        browser.title = "Meet - Example - Work - Google Chrome".into();
+        let share = detect(CallApp::Chrome, 7, &browser).unwrap().unwrap();
+        let candidate = |title: &str| WindowInfo {
+            pid: 7, id: 42, frame: share.window, on_screen: true, title: title.into(),
+        };
+        for title in ["Meet - Example 🔊", "Meet - Example", "Meet - Example 🔊 - Google Chrome"] {
+            assert!(share.bind(&[candidate(title)]).is_some());
+        }
+        for title in ["Meet - Example 2 🔊", "Meet - Other", "Meet - Example - Private", "Chat"] {
+            assert!(share.bind(&[candidate(title)]).is_none());
+        }
+        assert!(share.bind(&[candidate("Meet - Example 🔊"), candidate("Chat")]).is_none());
+    }
+
     #[test]
     fn requires_exactly_one_visible_window_from_the_matching_process() {
         let share = detect(CallApp::Zoom, 7, &window(CallApp::Zoom))
