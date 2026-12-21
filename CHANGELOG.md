@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.59
+Graphite can now refresh recipes, prompts, templates and release notes while you work. Install 0.9.59 once to enable this. Future app updates can install quietly when you quit after your meeting is saved.
+
+## What changes while Graphite is open
+
+- Open **What’s new** in the sidebar for release notes. Graphite checks for signed content updates about once a minute while visible. Use Refresh to check sooner.
+- Built-in recipes, Ask prompts, note templates and summary templates can change without restarting. Personal recipes stay yours. Offline, Graphite uses the last verified content or the built-in defaults.
+
+## What happens when you quit
+
+- Graphite can install a downloaded, verified update on a normal quit without reopening. Closing the window or ending a call won’t trigger installation.
+- If you quit while Graphite is starting, recording, paused, stopping, saving or generating a summary, Graphite stays open. Quit again after it finishes. An incomplete save skips automatic installation for that session.
+- Both one-line installers now ask you to close Graphite first. Finish and save your meeting before running one.
+
 ## 0.9.58
 Graphite 0.9.58 makes it easier to organize saved meetings from the sidebar. On Mac, a slow text recognition request can no longer hold up every snapshot.
 
