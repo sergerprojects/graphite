@@ -1,0 +1,97 @@
+name: validate-windows-installer
+
+# Proves Graphite still builds on Windows and produces an installer you can download
+# from the run's "Artifacts". Not a release: nothing is published from here.
+on:
+  push:
+    branches: [codex/graphite-059-validation]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The runner's CMake is updated now and then. A cached llama.cpp build configured by an
+      # older CMake fails with "include could not find requested file", so the cache is keyed
+      # to the CMake version.
+      - name: Note the CMake version
+        id: cmake
+        shell: bash
+        run: echo "ver=$(cmake --version | head -n1 | tr -c '0-9.\n' '-')" >> "$GITHUB_OUTPUT"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: cmake-${{ steps.cmake.outputs.ver }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      # The local-summary helper is a separate program the installer bundles.
+      - name: Build llama-helper (CPU)
+        shell: bash
+        run: |
+          (cd llama-helper && cargo build --release)
+          mkdir -p frontend/src-tauri/binaries
+          cp target/release/llama-helper.exe frontend/src-tauri/binaries/llama-helper-x86_64-pc-windows-msvc.exe
+
+      # ort-sys copies the ONNX Runtime DLLs next to the build output and into "examples"
+      # and "deps" there; on a fresh runner those folders are missing and the copy panics.
+      - name: Pre-create folders ort-sys copies into
+        shell: bash
+        run: mkdir -p target/release/examples target/release/deps target/release/build/examples target/release/build/deps
+
+      - name: Install frontend packages
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the installer
+        env:
+          NEXT_PUBLIC_GRAPHITE_FEEDBACK_URL: ${{ vars.GRAPHITE_FEEDBACK_URL }}
+        working-directory: frontend
+        shell: bash
+        # The installer is finished before Tauri asks for an updater signing key we don't have;
+        # the next step fails the run if no installer was produced.
+        run: pnpm run tauri:build -- --bundles nsis || echo "(updater key error at the end is expected)"
+
+      - name: Name the installer
+        shell: bash
+        run: |
+          set -e
+          mkdir -p dist
+          f=$(ls target/release/bundle/nsis/*-setup.exe | head -n1)
+          [ -f "$f" ] || { echo "BUILD FAILED: no installer produced"; exit 1; }
+          cp "$f" dist/Graphite-windows-x64-setup.exe
+
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Test the final Windows installer against synthetic capture
+        shell: pwsh
+        timeout-minutes: 30
+        env:
+          GRAPHITE_RUNNER_KIND: ${{ runner.environment }}
+        run: python -u .github/probe/windows.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Graphite-windows-x64-setup
+          path: dist/Graphite-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 3
