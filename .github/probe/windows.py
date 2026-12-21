@@ -43,12 +43,14 @@ assert exe.is_file() and ffmpeg.is_file() and not processes(), "Initial install 
 original = digest(exe)
 ffmpeg_hash = digest(ffmpeg)
 print("Installed production executable SHA256", original)
-assert original == digest(release / "graphite.exe"), "Installer does not contain this build"
+expected = (Path(os.environ["RUNNER_TEMP"]) / "graphite.sha").read_text().strip().lower()
+print("NSIS input SHA256", expected)
+assert original == expected, "Installer does not contain this build"
 
 # Keep original installer immutable. Rebuild only the probe executable.
 source = scratch / "candidate"
 source.mkdir()
-run("git", "archive", "--format=tar", "--output", scratch / "source.tar", "HEAD")
+run("git", "archive", "--format=tar", f"--output={scratch / 'source.tar'}", "HEAD")
 run("tar", "-xf", scratch / "source.tar", "-C", source)
 for rel in ("frontend/out", "frontend/src-tauri/binaries"):
     shutil.copytree(root / rel, source / rel, dirs_exist_ok=True)

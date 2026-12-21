@@ -59,6 +59,13 @@ jobs:
         working-directory: frontend
         run: pnpm install --frozen-lockfile
 
+      - name: Measure NSIS input after Tauri stamps the bundle type
+        shell: pwsh
+        run: |
+          $path = "frontend/src-tauri/scripts/sign-windows.ps1"
+          $sample = 'if ((Split-Path -Leaf $FilePath) -eq "graphite.exe") { (Get-FileHash -Algorithm SHA256 -LiteralPath $FilePath).Hash | Set-Content "$env:RUNNER_TEMP/graphite.sha" -Encoding ascii }'
+          (Get-Content $path -Raw).Replace('# Check if signing is enabled', $sample) | Set-Content $path
+
       - name: Build the installer
         env:
           NEXT_PUBLIC_GRAPHITE_FEEDBACK_URL: ${{ vars.GRAPHITE_FEEDBACK_URL }}
