@@ -29,6 +29,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
+          cache-on-failure: true
           key: cmake-${{ steps.cmake.outputs.ver }}
 
       - uses: pnpm/action-setup@v4
@@ -94,6 +95,7 @@ jobs:
         timeout-minutes: 30
         env:
           GRAPHITE_RUNNER_KIND: ${{ runner.environment }}
+          PYTHONUTF8: "1"
         run: python -u .github/probe/windows.py
 
       - uses: actions/upload-artifact@v4

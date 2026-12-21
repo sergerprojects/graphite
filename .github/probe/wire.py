@@ -5,9 +5,9 @@ assert not (root/'.git').exists(), "use disposable copy"
 src=root/'frontend/src-tauri/src'
 def replace(path, old, new):
     p=src/path
-    s=p.read_text()
+    s=p.read_text(encoding="utf-8")
     assert s.count(old)==1, (p,old)
-    p.write_text(s.replace(old,new))
+    p.write_text(s.replace(old,new),encoding="utf-8")
 replace('lib.rs','pub fn run() {','mod probe;\npub fn run() { probe::run() }\n#[allow(dead_code)]\nfn unused_production_run() {')
 replace('audio/recording_commands.rs','static IS_RECORDING: AtomicBool', 'pub(crate) static IS_RECORDING: AtomicBool')
 replace('audio/recording_commands.rs','static IS_RECORDING_STOPPING: AtomicBool', 'pub(crate) static IS_RECORDING_STOPPING: AtomicBool')
