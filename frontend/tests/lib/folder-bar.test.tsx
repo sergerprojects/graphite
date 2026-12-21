@@ -71,3 +71,14 @@ test('creating from collapsed view selects new folder and deleting final folder 
   await act(async () => { window.dispatchEvent(new Event(FOLDERS_CHANGED)); });
   expect(button('Expand folders').props.title).toBe('Folders');
 });
+
+test('drag reveals collapsed folders temporarily, highlights the destination and excludes All notes', async () => {
+  await click('Collapse folders');
+  const bar = (overFolders: boolean) => <FolderBar active={null} onChange={setFilter} counts={counts} total={12} overFolders={overFolders} folderTarget="42" />;
+  const setFilter = () => {};
+  await act(async () => view.update(bar(true)));
+  expect(view.root.findByProps({ 'data-folder-drop': '42' }).props.className).toContain('ring-2');
+  expect(view.root.findByProps({ title: 'All notes' }).props['data-folder-drop']).toBeUndefined();
+  await act(async () => view.update(bar(false)));
+  expect(button('Expand folders').props['aria-expanded']).toBe(false);
+});

@@ -7,21 +7,33 @@ import { mergeSavedMeetings } from '@/lib/merge-saved-meetings';
 import type { CurrentMeeting } from './SidebarProvider';
 
 // Use pointer capture so native file-drop handling in the desktop shell stays intact.
-export function useMergeDrag(open: (ids: string[]) => void) {
+export function useMergeDrag(
+  open: (ids: string[]) => void,
+  file?: (id: string, folderId: string, name: string) => void,
+) {
   const origin = useRef<{ id: string; x: number; y: number; moved: boolean } | null>(null);
   const skipClick = useRef(false);
   const [target, setTarget] = useState<string | null>(null);
-  function hit(event: PointerEvent, id: string) {
-    const hovered = document.elementFromPoint(event.clientX, event.clientY)
-      ?.closest<HTMLElement>('[data-merge-note]')?.dataset.mergeNote;
-    return hovered && hovered !== id ? hovered : null;
+  const [folderTarget, setFolderTarget] = useState<string | null>(null);
+  const [overFolders, setOverFolders] = useState(false);
+  function hit(event: PointerEvent, id: string, merge: boolean) {
+    const data = document.elementFromPoint(event.clientX, event.clientY)
+      ?.closest<HTMLElement>('[data-merge-note], [data-folder-drop], [data-folder-area]')?.dataset;
+    return {
+      note: merge && data?.mergeNote && data.mergeNote !== id ? data.mergeNote : null,
+      folder: data?.folderDrop,
+      label: data?.folderName,
+      area: !!data?.folderDrop || data?.folderArea !== undefined,
+    };
   }
   function clear() {
     setTarget(null);
+    setFolderTarget(null);
+    setOverFolders(false);
     origin.current = null;
   }
-  return { target, handlers: (id: string, enabled: boolean) => ({
-    'data-merge-note': enabled ? id : undefined,
+  return { target, folderTarget, overFolders, handlers: (id: string, enabled: boolean, merge = enabled) => ({
+    'data-merge-note': merge ? id : undefined,
     onPointerDown(event: PointerEvent<HTMLButtonElement>) {
       skipClick.current = false;
       if (!enabled || event.button !== 0 || event.pointerType === 'touch') return;
@@ -33,15 +45,20 @@ export function useMergeDrag(open: (ids: string[]) => void) {
       if (!start || start.id !== id || !enabled) return;
       if (!start.moved && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6) return;
       start.moved = true;
-      setTarget(hit(event, id));
+      const hovered = hit(event, id, merge);
+      setTarget(hovered.note);
+      setFolderTarget(hovered.folder ?? null);
+      setOverFolders(hovered.area);
     },
     onPointerUp(event: PointerEvent<HTMLButtonElement>) {
-      const moved = origin.current?.moved;
+      const moved = origin.current?.id === id && origin.current.moved;
       clear();
       if (!moved) return;
       skipClick.current = true;
-      const other = hit(event, id);
-      if (enabled && other) open([id, other]);
+      if (!enabled) return;
+      const other = hit(event, id, merge);
+      if (other.folder) file?.(id, other.folder, other.label ?? 'folder');
+      else if (other.note) open([id, other.note]);
     },
     onLostPointerCapture: clear,
     onPointerCancel: clear,

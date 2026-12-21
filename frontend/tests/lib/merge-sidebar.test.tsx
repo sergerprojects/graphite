@@ -61,3 +61,43 @@ test('drag opens a preview only on a different meeting and suppresses the follow
     else Reflect.deleteProperty(globalThis,'document');
   }
 });
+
+test('folder drops stay separate from merges, including during recording and cancellation', async () => {
+  const open = mock();
+  const file = mock();
+  let handlers!: ReturnType<ReturnType<typeof useMergeDrag>['handlers']>;
+  function Drag() {
+    handlers = useMergeDrag(open, file).handlers('saved-id', true, false);
+    return null;
+  }
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(<Drag />); });
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  let dataset: DOMStringMap = { folderDrop: 'plans', folderName: 'Plans' };
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+    elementFromPoint: () => ({ closest: () => ({ dataset }) }),
+  } });
+  try {
+    const event = { button: 0, clientX: 0, clientY: 0, currentTarget: { setPointerCapture: mock() } } as unknown as React.PointerEvent<HTMLButtonElement>;
+    const drag = (cancel = false) => {
+      handlers.onPointerDown(event);
+      handlers.onPointerMove({ ...event, clientY: 80 });
+      if (cancel) handlers.onPointerCancel();
+      handlers.onPointerUp({ ...event, clientY: 80 });
+    };
+    act(() => drag(true));
+    expect(file).not.toHaveBeenCalled();
+    act(() => drag());
+    expect(file).toHaveBeenCalledWith('saved-id', 'plans', 'Plans');
+    dataset = { mergeNote: 'other' };
+    act(() => drag());
+    dataset = { folderArea: '' };
+    act(() => drag());
+    expect(open).not.toHaveBeenCalled();
+    expect(file).toHaveBeenCalledTimes(1);
+  } finally {
+    act(() => view.unmount());
+    if (before) Object.defineProperty(globalThis, 'document', before);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+});

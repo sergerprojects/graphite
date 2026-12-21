@@ -120,7 +120,11 @@ fn share_crop(stage: [f64; 4], tiles: &[active::Tile], controls_top: Option<f64>
     };
     // A toolbar above the share or a sidebar outside it must not turn a
     // bottom gallery into a right-hand grid. Validate against every tile below.
-    let inside: Vec<_> = tiles.iter().filter(|t| overlap_ratio(stage, t.rect) > 0.0).cloned().collect();
+    let inside: Vec<_> = tiles
+        .iter()
+        .filter(|t| overlap_ratio(stage, t.rect) > 0.0)
+        .cloned()
+        .collect();
     let strip_removed = active::without_tile_strip(stage, &inside);
     let region = trim_controls(active::without_tiles(strip_removed, tiles));
     let coverage = active::tile_coverage(region, tiles);
@@ -144,7 +148,7 @@ fn share_crop(stage: [f64; 4], tiles: &[active::Tile], controls_top: Option<f64>
 
 use crate::audio::recording_commands as recording;
 use std::sync::{Mutex, OnceLock};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 #[path = "share_detector.rs"]
 pub(crate) mod detector;
 use detector::Share;
@@ -328,6 +332,37 @@ async fn check(app: &AppHandle<Wry>, id: Epoch, dir: &Path, view: &Share) -> Res
     Ok(())
 }
 
+// Vision can hang inside a synchronous native call. Keep one worker at most,
+// even across session changes. Only the watcher may commit a verified frame.
+static OCR_SLOT: Semaphore = Semaphore::const_new(1);
+
+async fn limited_ocr(
+    slot: &'static Semaphore,
+    limit: Duration,
+    recognize: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Option<String> {
+    let permit = slot.try_acquire().ok()?;
+    let (tx, rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("snapshot-ocr".into())
+        .spawn(move || {
+            let result = recognize();
+            drop(permit);
+            let _ = tx.send(result);
+        })
+        .ok()?;
+    match tokio::time::timeout(limit, rx).await {
+        Ok(Ok(text)) => text,
+        _ => {
+            super::trace::note(
+                "snapshots",
+                "Text recognition unavailable, continuing with image only",
+            );
+            None
+        }
+    }
+}
+
 impl Watcher {
     async fn tick(
         &mut self,
@@ -388,7 +423,12 @@ impl Watcher {
             self.keeper = candidate;
             return Ok(None);
         }
-        let text = screen::ocr_frame(&shared);
+        let size = (shared.w, shared.h);
+        let png = shared.to_png().map_err(|_| BLOCKED)?;
+        let text = limited_ocr(&OCR_SLOT, Duration::from_secs(1), move || {
+            screen::ocr_frame(&shared)
+        })
+        .await;
         if !manual && text.as_deref().is_some_and(|t| candidate.text_is_repeat(t)) {
             // Remember the checked pixels so a tiny animation doesn't cause
             // OCR every poll. Do not count it against the meeting limit.
@@ -396,19 +436,17 @@ impl Watcher {
             self.keeper = candidate;
             return Ok(None);
         }
-        let png = shared.to_png().map_err(|_| BLOCKED)?;
         // Text recognition may outlast the share or a presenter handoff.
         if scan(view.app, view.pid)?.as_ref() != Some(&view) {
             return Err(BLOCKED);
         }
         check(app, id, &dir, &view).await?;
-        let name =
-            store::save(&dir, &png, text.as_deref(), at, (shared.w, shared.h)).map_err(|_| {
-                (
-                    "storage",
-                    "Couldn’t save this snapshot. Check free space and try again.",
-                )
-            })?;
+        let name = store::save(&dir, &png, text.as_deref(), at, size).map_err(|_| {
+            (
+                "storage",
+                "Couldn’t save this snapshot. Check free space and try again.",
+            )
+        })?;
         if let Some(t) = text {
             candidate.remember_text(&t);
         }
@@ -444,6 +482,33 @@ pub(super) fn cropped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_ocr_does_not_block_following_snapshots_or_publish_late_text() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let (release, wait) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(2);
+        let text = limited_ocr(&SLOT, Duration::from_millis(30), move || {
+            wait.recv_timeout(limit).unwrap();
+            Some("previous slide".into())
+        })
+        .await;
+        assert_eq!(text, None);
+        assert_eq!(SLOT.available_permits(), 0);
+        assert_eq!(
+            limited_ocr(&SLOT, limit, || Some("busy".into())).await,
+            None
+        );
+        release.send(()).unwrap();
+        drop(
+            tokio::time::timeout(limit, SLOT.acquire())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let next = limited_ocr(&SLOT, limit, || Some("current slide".into())).await;
+        assert_eq!(next.as_deref(), Some("current slide"));
+    }
 
     // Geometry only. Never log titles, URLs, participant names or pixels.
     #[cfg(target_os = "macos")]
@@ -519,12 +584,21 @@ mod tests {
     #[test]
     fn meet_bottom_gallery_ignores_controls_outside_the_stage() {
         let stage = [-1296., -1210., 1611., 1030.];
-        let mut tiles: Vec<_> = (0..19).map(|i| {
-            tile([-1296. + 162. * (i % 10) as f64, -442. + 137. * (i / 10) as f64, 150., 125.])
-        }).collect();
+        let mut tiles: Vec<_> = (0..19)
+            .map(|i| {
+                tile([
+                    -1296. + 162. * (i % 10) as f64,
+                    -442. + 137. * (i / 10) as f64,
+                    150.,
+                    125.,
+                ])
+            })
+            .collect();
         tiles.push(tile([206., -1260., 66., 36.]));
         tiles.push(tile([330., -1210., 1., 1030.]));
-        let ShareCrop::Clear(crop) = share_crop(stage, &tiles, None) else { panic!("expected a clear slide") };
+        let ShareCrop::Clear(crop) = share_crop(stage, &tiles, None) else {
+            panic!("expected a clear slide")
+        };
         assert_eq!(crop, [-1296., -1210., 1611., 766.]);
         assert_eq!(active::tile_coverage(crop, &tiles), 0.);
     }

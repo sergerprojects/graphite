@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.58
+Graphite 0.9.58 makes it easier to organize saved meetings from the sidebar. On Mac, a slow text recognition request can no longer hold up every snapshot.
+
+### Organize meetings from the sidebar
+
+- Open a meeting’s **…** menu and choose **Add to folder**. Pick an existing folder or create one. For a meeting already in a folder, choose **Move to folder**.
+- Drag a meeting onto a folder to file it. Hover over **Folders** to reveal a collapsed list. Dropping onto another meeting still opens the merge dialog when recording is off.
+
+### More reliable snapshots on Mac
+
+- Graphite saves the shared image even if text recognition takes too long. That image may have no searchable text.
+- The snapshot status now distinguishes a detected screen share from a saved image and shows how many snapshots the meeting has saved.
+
 ## 0.9.57
 - Switch between My notes and Transcript during a call or when reviewing a saved meeting. Nearby fragments appear together in readable paragraphs. Underlines flag uncertain speaker assignments.
 - Graphite checks surrounding audio and sustained speaker indicators before splitting a sentence. After saving, it checks short gaps between matching speaker names. Overlapping speech can still be hard to identify.

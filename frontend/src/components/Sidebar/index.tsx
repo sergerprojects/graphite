@@ -21,9 +21,10 @@ import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { useConfig } from '@/contexts/ConfigContext';
+import { FolderChip } from '@/components/Folders/FolderChip';
 import { FolderBar } from '@/components/Folders/FolderBar';
 import { setLiveFocus, useLiveFocus } from '@/lib/liveView';
-import { FOLDERS_CHANGED, meetingFolders } from '@/lib/folders';
+import { FOLDERS_CHANGED, meetingFolders, setMeetingFolder } from '@/lib/folders';
 
 import {
   Dialog,
@@ -68,7 +69,7 @@ const Sidebar: React.FC = () => {
   const isHomePage = pathname === '/' && !(isRecording && liveFocused);
   const [actionsFor, setActionsFor] = useState<string | null>(null);
   const [mergeIds, setMergeIds] = useState<string[] | null>(null);
-  const drag = useMergeDrag(ids => { setActionsFor(null); setMergeIds(ids); });
+
   const recordingAction = () => {
     if (!isRecording) return handleRecordingToggle();
     setLiveFocus(true);
@@ -256,7 +257,7 @@ const Sidebar: React.FC = () => {
 
       // Show success toast
       toast.success("Meeting deleted successfully", {
-        description: "All associated data has been removed"
+        description: "Removed from the library. Recording files and exports may remain on disk."
       });
 
       // If deleting the active meeting, navigate to home
@@ -463,6 +464,20 @@ const Sidebar: React.FC = () => {
     return () => window.removeEventListener(FOLDERS_CHANGED, load);
   }, []);
 
+  const drag = useMergeDrag(
+    ids => { setActionsFor(null); setMergeIds(ids); },
+    async (id, folderId, name) => {
+      setActionsFor(null);
+      if (folderOf[id] === folderId) return;
+      try {
+        await setMeetingFolder(id, folderId);
+        toast.success(`Filed in ${name}`);
+      } catch {
+        toast.error('Could not file this meeting. Try again.');
+      }
+    },
+  );
+
   const folderCounts = React.useMemo(() => {
     const counts = new Map<string, number>();
     for (const meeting of meetings) {
@@ -534,7 +549,7 @@ const Sidebar: React.FC = () => {
         }}
         className={`group my-0.5 rounded-[10px] ${drag.target === item.id ? 'ring-2 ring-ring bg-ring/10' : ''} transition-colors duration-150 motion-reduce:transition-none ${active ? selection : 'text-gray-800 hover:bg-stone-100 focus-within:bg-stone-100'}`}>
         <div className="flex items-start">
-          <button type="button" {...drag.handlers(item.id, editable && !isRecording)} title={item.title} aria-current={active ? 'page' : undefined}
+          <button type="button" {...drag.handlers(item.id, editable, editable && !isRecording)} title={item.title} aria-current={active ? 'page' : undefined}
             className="flex select-none min-w-0 flex-1 items-start gap-2 rounded-[10px] px-2 py-2 text-left"
             onClick={() => { setActionsFor(null); openMeeting(item); }}>
             <FileText aria-hidden className="mt-0.5 h-4 w-4 shrink-0 opacity-70" />
@@ -553,6 +568,7 @@ const Sidebar: React.FC = () => {
         </div>
         {expanded && (
           <div className="grid gap-0.5 px-2 pb-2 pl-7 text-xs">
+            <FolderChip meetingId={item.id} onFiled={() => setActionsFor(null)} />
             <button type="button" disabled={isRecording || meetings.length < 2}
               title={isRecording ? 'Wait until the recording has saved' : 'Combine saved notes and transcripts'}
               className="flex items-center gap-1 rounded-md p-1.5 hover:bg-white disabled:opacity-50"
@@ -611,7 +627,7 @@ const Sidebar: React.FC = () => {
                 <NotebookPen aria-hidden className="h-4 w-4" /> Meeting notes
               </h2>
             )}
-            {!isCollapsed && <FolderBar active={activeFolder} onChange={setActiveFolder} counts={folderCounts} total={meetings.length} />}
+            {!isCollapsed && <FolderBar folderTarget={drag.folderTarget} overFolders={drag.overFolders} active={activeFolder} onChange={setActiveFolder} counts={folderCounts} total={meetings.length} />}
 
             {/* Scrollable meeting items */}
             {!isCollapsed && (

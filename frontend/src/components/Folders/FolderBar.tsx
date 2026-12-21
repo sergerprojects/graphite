@@ -9,13 +9,16 @@ interface Props {
   onChange: (id: string | null) => void;
   counts: ReadonlyMap<string, number>;
   total: number;
+  folderTarget?: string | null;
+  overFolders?: boolean;
 }
 
 const KEY = 'graphite.sidebar.foldersOpen';
 
-export function FolderBar({ active, onChange, counts, total }: Props) {
+export function FolderBar({ active, onChange, counts, total, folderTarget, overFolders = false }: Props) {
   const [folders, setFolders] = useState<Folder[]>([]);
   const [expanded, setExpanded] = useState(false);
+  const visible = expanded || overFolders;
   const [adding, setAdding] = useState(false);
   const [saving, setSaving] = useState(false);
   const [name, setName] = useState('');
@@ -82,8 +85,9 @@ export function FolderBar({ active, onChange, counts, total }: Props) {
   const icon = 'grid h-7 w-7 shrink-0 place-items-center rounded-md text-gray-500 hover:bg-gray-100 hover:text-gray-900';
   const row = (id: string | null, label: string, count: number) => (
     <button key={id ?? 'all'} type="button" ref={id === active ? selectedRow : undefined}
+      data-folder-drop={id ?? undefined} data-folder-name={id ? label : undefined}
       aria-pressed={id === active} title={label} onClick={() => onChange(id)}
-      className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm ${id === active ? 'bg-[#86133a]/[0.07] font-medium text-[#86133a] dark:bg-[#e48fa6]/10 dark:text-[#e48fa6]' : 'text-gray-700 hover:bg-gray-50'}`}>
+      className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm ${id && folderTarget === id ? 'ring-2 ring-inset ring-ring bg-ring/10' : id === active ? 'bg-[#86133a]/[0.07] font-medium text-[#86133a] dark:bg-[#e48fa6]/10 dark:text-[#e48fa6]' : 'text-gray-700 hover:bg-gray-50'}`}>
       <FolderIcon aria-hidden className="h-3.5 w-3.5 shrink-0 text-gray-500" />
       <span className="min-w-0 flex-1 truncate">{label}</span>
       <span className="shrink-0 text-xs tabular-nums text-gray-500">{count}</span>
@@ -91,9 +95,9 @@ export function FolderBar({ active, onChange, counts, total }: Props) {
   );
 
   return (
-    <section aria-label="Folders" className="mx-3 flex min-h-8 max-h-[40%] shrink-0 flex-col border-b border-stone-100">
+    <section data-folder-area="" aria-label="Folders" className="mx-3 flex min-h-8 max-h-[40%] shrink-0 flex-col border-b border-stone-100">
       <div className="flex shrink-0 items-center gap-0.5 pb-1">
-        <button type="button" aria-controls={listId} aria-expanded={expanded}
+        <button type="button" aria-controls={listId} aria-expanded={visible}
           aria-label={expanded ? 'Collapse folders' : 'Expand folders'}
           title={selected?.name ?? 'Folders'} onClick={toggle}
           className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-gray-600 hover:bg-gray-100">
@@ -118,14 +122,14 @@ export function FolderBar({ active, onChange, counts, total }: Props) {
           {error && <div role="alert" className="mt-1 break-words text-xs text-red-600">{error}</div>}
         </form>
       )}
-      <div id={listId} hidden={!expanded} className="custom-scrollbar min-h-0 max-h-48 overflow-y-auto overflow-x-hidden overscroll-contain">
-        {expanded && folders.length > 0 && (
+      <div id={listId} hidden={!visible} className="custom-scrollbar min-h-0 max-h-48 overflow-y-auto overflow-x-hidden overscroll-contain">
+        {visible && folders.length > 0 && (
           <>
             {row(null, 'All notes', total)}
             {folders.map(f => row(f.id, f.name, counts.get(f.id) ?? 0))}
           </>
         )}
-        {expanded && folders.length === 0 && !adding && (
+        {visible && folders.length === 0 && !adding && (
           <button type="button" className="pb-2 pl-2 text-xs text-gray-500 hover:underline" onClick={() => setAdding(true)}>Create your first folder</button>
         )}
       </div>

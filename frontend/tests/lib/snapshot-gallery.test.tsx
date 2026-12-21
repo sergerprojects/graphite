@@ -13,6 +13,7 @@ const onJump = mock((_seconds: number) => {});
 const events = new Map<string, (event: {payload: string}) => void>();
 const preferences = mock((_command: string, _enabled: boolean) => {});
 let captures = 0;
+let readFailure = false;
 const shortcut = () => window.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }), {
   key: 'S', shiftKey: true, metaKey: true,
 }));
@@ -20,6 +21,7 @@ const button = (label: string) => gallery!.root.findByProps({ 'aria-label': labe
 
 beforeEach(() => {
   captures = 0;
+  readFailure = false;
   rows = [];
   onJump.mockClear();
   events.clear();
@@ -28,7 +30,10 @@ beforeEach(() => {
       snapshots: true, own_shares: false, accessibility: true, names: false, screen_recording: true,
     };
     if (command.startsWith('set_capture_')) return preferences(command, options.enabled);
-    if (command === 'list_meeting_images') return rows;
+    if (command === 'list_meeting_images') {
+      if (readFailure) throw Error('Read failure');
+      return rows;
+    }
     if (command === 'get_snapshot_status') return 'waiting';
     if (command === 'capture_snapshot_now') { captures++; rows = [image]; return image.name; }
     if (command === 'plugin:event|listen') { events.set(options.event, options.handler); return events.size; }
@@ -48,13 +53,32 @@ afterEach(async () => {
   else Reflect.deleteProperty(globalThis, 'window');
 });
 
+test('detected share waits for this meeting’s files and retries failed reads', async () => {
+  await act(async () => { gallery = create(<ImageStrip live folder="/fixture" />); });
+  const status = () => gallery!.root.findByProps({ role: 'status' }).children.join('');
+  const added = () => act(async () => { events.get('snapshot-added')!({ payload: image.name }); });
+  await act(async () => { events.get('snapshot-status')!({ payload: 'sharing' }); });
+  expect(status()).toBe('Screen share detected · No snapshots saved yet. Click Snapshot to capture now.');
+  expect(button('Take snapshot').props.disabled).toBe(false);
+  await added();
+  expect(status()).toContain('No snapshots saved yet');
+  readFailure = true;
+  await added();
+  expect(status()).toContain('Couldn’t check saved snapshots');
+  readFailure = false;
+  rows = [image];
+  await added();
+  expect(status()).toBe('Screen share detected · 1 saved');
+  expect(button('Open image 1')).toBeTruthy();
+});
+
 test('manual capture and hotkey, live events, pause, blocked and disabled', async () => {
   await act(async () => { gallery = create(<ImageStrip live folder="/fixture" onJump={onJump} />); });
   const status = () => gallery!.root.findByProps({ role: 'status' }).children.join('');
   expect(status()).toBe('Waiting for screen share');
   await act(async () => { events.get('snapshot-status')!({ payload: 'sharing' }); });
   await act(async () => { await button('Take snapshot').props.onClick(); });
-  expect(status()).toBe('Taking snapshots · 1 captured');
+  expect(status()).toBe('Screen share detected · 1 saved');
   button('Jump to transcript at 1:23').props.onClick();
   expect(onJump).toHaveBeenCalledWith(83.5);
   await act(async () => { shortcut(); });

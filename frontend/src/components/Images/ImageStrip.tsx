@@ -25,7 +25,7 @@ export function ImageStrip(props: Props) {
 
 const labels: Record<SnapshotStatus, string> = {
   waiting: 'Waiting for screen share',
-  sharing: 'Taking snapshots',
+  sharing: 'Screen share detected',
   blocked: 'Can’t isolate the presentation yet. Retrying automatically…',
   permission: 'Snapshots need permission · Check Capture settings',
   own: 'Your own presentation is excluded',
@@ -42,6 +42,7 @@ function Gallery({ folder, live, paused, onJump }: Props) {
   const state = paused && status !== 'off' ? 'paused' : status;
   const canCapture = !!folder && live && (state === 'sharing' || state === 'waiting' || state === 'blocked');
 
+  const [library, setLibrary] = useState<'checking' | 'ready' | 'failed'>('checking');
   const [images, setImages] = useState<MeetingImage[]>([]);
   // While the meeting runs the pictures are always in view, like a filmstrip; on a saved meeting
   // they start folded.
@@ -54,8 +55,12 @@ function Gallery({ folder, live, paused, onJump }: Props) {
     if (!folder) return;
     const id = ++sequence.current;
     listMeetingImages(folder).then(rows => {
-      if (id === sequence.current) setImages(rows);
-    }).catch(() => {});
+      if (id !== sequence.current) return;
+      setImages(rows);
+      setLibrary('ready');
+    }).catch(() => {
+      if (id === sequence.current) setLibrary('failed');
+    });
   }, [folder]);
 
   useEffect(() => {
@@ -71,7 +76,10 @@ function Gallery({ folder, live, paused, onJump }: Props) {
     };
     const events = [
       listen<SnapshotStatus>('snapshot-status', ({ payload }) => {
-        if (active) { revision++; setStatus(payload); }
+        if (!active) return;
+        revision++;
+        setStatus(payload);
+        if (payload === 'sharing') load();
       }),
       listen('snapshot-added', () => { if (active) load(); }),
     ].map(p => p.catch(() => undefined));
@@ -135,6 +143,14 @@ function Gallery({ folder, live, paused, onJump }: Props) {
 
   if (!folder || (!images.length && (!live || state === 'off'))) return null;
 
+  // Native 'sharing' confirms a detected share, even on ticks that skip a frame.
+  // Only count files returned for this meeting, never a global snapshot event.
+  const detail = library === 'failed' ? 'Couldn’t check saved snapshots. Retrying…'
+    : library === 'checking' ? ''
+    : images.length ? `${images.length} saved`
+    : state === 'sharing' && canCapture ? 'No snapshots saved yet. Click Snapshot to capture now.'
+    : '';
+
   return (
     <section className={live ? 'mb-3' : 'mt-6'} aria-label="Images from shared screens">
       {live && state !== 'off' && (
@@ -145,7 +161,7 @@ function Gallery({ folder, live, paused, onJump }: Props) {
             disabled={!canCapture || busy} onClick={capture}>
             <Camera className="h-4 w-4" aria-hidden />{busy ? 'Saving…' : 'Snapshot'}
           </button>
-          <span role="status">{labels[state]}{images.length > 0 && ` · ${images.length} captured`}</span>
+          <span role="status">{labels[state]}{detail && ` · ${detail}`}</span>
         </div>
       )}
       {open && images.length > 0 && (
