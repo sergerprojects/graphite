@@ -474,6 +474,7 @@ pub async fn api_process_transcript<R: Runtime>(
     only_if_unstarted: Option<bool>,
     _auth_token: Option<String>,
 ) -> Result<ProcessTranscriptResponse, String> {
+    let activity = crate::quit_update::activity()?;
     use uuid::Uuid;
 
     let m_id = meeting_id.unwrap_or_else(|| format!("meeting-{}", Uuid::new_v4()));
@@ -555,6 +556,7 @@ pub async fn api_process_transcript<R: Runtime>(
         SummaryService::register_cancellation_token(&m_id, started_at);
     let meeting_id_clone = m_id.clone();
     tauri::async_runtime::spawn(async move {
+        let _activity = activity;
         SummaryService::process_transcript_background(
             app,
             pool,

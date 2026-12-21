@@ -1,3 +1,4 @@
+import { useLiveContent } from '@/lib/live-content';
 import { useState, useEffect, useCallback } from 'react';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
@@ -12,8 +13,9 @@ export function useTemplates() {
   }>>([]);
   const [selectedTemplate, setSelectedTemplate] = useState(DEFAULT_SUMMARY_TEMPLATE);
 
-  // Fetch available templates on mount
+  const revision = useLiveContent()?.revision;
   useEffect(() => {
+    let active = true;
     const fetchTemplates = async () => {
       try {
         const templates = await invokeTauri('api_list_templates') as Array<{
@@ -21,14 +23,16 @@ export function useTemplates() {
           name: string;
           description: string;
         }>;
-        console.log('Available templates:', templates);
+        if (!active) return;
         setAvailableTemplates(templates);
+        setSelectedTemplate(previous => templates.some(t => t.id === previous) ? previous : DEFAULT_SUMMARY_TEMPLATE);
       } catch (error) {
         console.error('Failed to fetch templates:', error);
       }
     };
-    fetchTemplates();
-  }, []);
+    void fetchTemplates();
+    return () => { active = false; };
+  }, [revision]);
 
   // Handle template selection
   const handleTemplateSelection = useCallback((templateId: string, templateName: string) => {

@@ -1,0 +1,23 @@
+{
+  "schema": "graphite-content-v1",
+  "revision": 1,
+  "recipes": [
+    { "id": "handoff", "name": "Team handoff", "prompt": "Summarize decisions and next steps for the next shift." }
+  ],
+  "prompts": [
+    { "id": "missed", "label": "Catch me up", "question": "What changed in the last five minutes?" }
+  ],
+  "noteTemplates": [
+    { "key": "handoff", "label": "Handoff", "body": "## Handoff\n- [ ] " }
+  ],
+  "templates": {
+    "handoff": {
+      "name": "Shift handoff",
+      "description": "Actions for the next shift.",
+      "sections": [{ "title": "Actions", "instruction": "List outstanding tasks.", "format": "list" }]
+    }
+  },
+  "releaseNotes": [
+    { "version": "0.9.58", "date": "2026-12-21", "items": ["File a saved meeting from the sidebar."] }
+  ]
+}

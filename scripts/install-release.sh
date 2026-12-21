@@ -16,6 +16,14 @@ if [ "$(printf '%s\n14.4\n' "$MACOS" | sort -V | head -n1)" != "14.4" ]; then
   echo "Graphite needs macOS 14.4 or newer (this Mac has $MACOS)."; exit 1
 fi
 
+require_closed() {
+  if pgrep -ix graphite >/dev/null; then
+    echo "Graphite is open. Finish and save your recording, then quit Graphite and try again." >&2
+    exit 1
+  fi
+}
+require_closed
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -23,12 +31,18 @@ echo "Downloading Graphite (about 50 MB)..."
 curl -fL --progress-bar -o "$TMP/Graphite.zip" "$URL"
 
 echo "Installing..."
-osascript -e 'tell application id "com.graphite.ai" to quit' >/dev/null 2>&1 || true
-sleep 1
 ditto -x -k "$TMP/Graphite.zip" "$TMP/out"
 [ -d "$TMP/out/Graphite.app" ] || { echo "Download looks wrong: no Graphite.app inside."; exit 1; }
-[ -d "$APP" ] && rm -rf "$APP"
-ditto "$TMP/out/Graphite.app" "$APP"
+codesign --verify --deep --strict "$TMP/out/Graphite.app"
+require_closed
+if [ -d "$APP" ]; then mv "$APP" "$TMP/previous.app"; fi
+if ! mv "$TMP/out/Graphite.app" "$APP"; then
+  if [ -d "$TMP/previous.app" ]; then
+    trap - EXIT
+    mv "$TMP/previous.app" "$APP" || echo "Previous app retained in $TMP/previous.app" >&2
+  fi
+  exit 1
+fi
 xattr -cr "$APP"
 
 echo "Done. Opening Graphite..."

@@ -5,6 +5,8 @@ const wrap = ({children}: {children: React.ReactNode}) => <div>{children}</div>;
 mock.module('../../src/components/ui/dialog', () => ({
   Dialog:wrap, DialogContent:wrap, DialogDescription:wrap, DialogTitle:wrap,
 }));
+let updates: {id: string; name: string; prompt: string}[] = [];
+mock.module('../../src/lib/live-content', () => ({ useLiveContent: () => ({ recipes: updates }) }));
 const {RecipeLibrary} = await import('../../src/components/Home/RecipeLibrary');
 const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
 const run = mock();
@@ -20,7 +22,7 @@ function click(label:string){act(()=>{button(label).props.onClick()})}
 function change(tag:'input'|'select'|'textarea',value:string){act(()=>view.root.findByType(tag).props.onChange({target:{value}}))}
 function submit(){act(()=>view.root.findByType('form').props.onSubmit({preventDefault(){}}))}
 beforeEach(()=>{
-  saved=null;full=false;run.mockClear();
+  updates=[];saved=null;full=false;run.mockClear();
   Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
     getItem:()=>saved,setItem:(_:string,value:string)=>{if(full) throw Error();saved=value;},
   }});
@@ -77,4 +79,15 @@ test('corrupted storage stays intact, built-ins still work',()=>{
   click('Run Draft email');
   expect(run).toHaveBeenCalledWith(expect.objectContaining({action:'email'}));
   expect(saved).toBe('broken');
+});
+
+test('updated library keeps personal recipes and cannot inject an action', () => {
+  saved = JSON.stringify([{id: 'mine-demo', name: 'My recap', prompt: 'Only my tasks.'}]);
+  const custom = {id: 'new', name: 'Review risks', prompt: 'Review risks.', action: 'prep'};
+  updates = [custom, {id: 'mine-demo', name: 'Other', prompt: 'Ignored.'}];
+  mount();
+  expect(button('Run My recap')).toBeDefined();
+  expect(button('Run Other')).toBeUndefined();
+  click('Run Review risks');
+  expect(run.mock.calls[0][0].action).toBeUndefined();
 });

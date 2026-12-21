@@ -1,5 +1,6 @@
 'use client';
 
+import { useLiveContent } from '@/lib/live-content';
 import { useRef, useState } from 'react';
 import { ArrowUpRight, LayoutGrid, Mail, Pencil, Plus, Trash2 } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
@@ -26,8 +27,9 @@ const primary = 'inline-flex items-center justify-center gap-1 rounded-full bg-f
 const subtle = 'rounded-lg p-2 text-muted-foreground hover:bg-muted hover:text-foreground';
 const field = 'w-full min-w-0 rounded-lg border bg-card px-3 py-2 text-sm font-normal focus-visible:outline-ring';
 
-function builtins(folder?: string): Recipe[] {
-  return [
+export function useRecipes(folder?: string): Recipe[] {
+  const updates = useLiveContent()?.recipes;
+  const originals: Recipe[] = [
     { id: 'todos', action: 'todos', name: 'This week’s to-dos', prompt: 'List my to-dos this week with owners and due dates. Separate other people’s tasks.' },
     { id: 'summary', action: 'summary', name: folder ? 'Summarize folder' : 'Summarize recent meetings', prompt: 'Summarize recent conversations, key decisions and open items.' },
     { id: 'prep', action: 'prep', name: 'Prep next meeting', prompt: 'Prepare a brief with relevant decisions, open items and questions for the next event on my calendar.' },
@@ -36,6 +38,15 @@ function builtins(folder?: string): Recipe[] {
     { id: 'decisions', name: 'Decision log', prompt: 'List confirmed decisions by date and explain what changed. Keep proposals separate and cite the meetings.' },
     { id: 'risks', name: 'What’s blocked?', prompt: 'Find unresolved blockers and dependencies. For each, identify who can help, the next step and any deadline. Flag missing details.' },
   ];
+  if (!updates?.length) return originals;
+  const recipes = new Map(originals.map(r => [r.id, r]));
+  for (const { id, name, prompt, output } of updates) {
+    if (id.startsWith('mine-') || !valid({ id, name, prompt, output })) continue;
+    // Only a shipped action can select a calendar event or change meeting scope.
+    const action = recipes.get(id)?.action;
+    recipes.set(id, { id, name, prompt, action, output: action ? undefined : output });
+  }
+  return Array.from(recipes.values());
 }
 
 const byteLimit = (r: Recipe) => r.output === 'email' ? 1760 : 2000;
@@ -68,7 +79,7 @@ export function RecipeLibrary({ disabled, hasNext, folderName, onRun, seed }: Pr
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
   const [unavailable, setUnavailable] = useState(false);
-  const defaults = builtins(folderName);
+  const defaults = useRecipes(folderName);
   function edit(item: Recipe | null) {
     setDraft(item);
     setDeleting(false);

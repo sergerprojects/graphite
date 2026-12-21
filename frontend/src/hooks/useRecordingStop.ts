@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { listen } from '@tauri-apps/api/event';
@@ -132,6 +133,7 @@ export function useRecordingStop(
       return;
     }
     stopInProgressRef.current = true;
+    let complete = false;
 
     // Set status to STOPPING immediately
     setStatus(RecordingStatus.STOPPING);
@@ -321,6 +323,7 @@ export function useRecordingStop(
           });
           try {
             await queueSavedRecordingSummary(openId);
+            complete = true;
           } catch (error) {
             console.error('Could not start automatic summary:', error);
             toast.error('Meeting saved. Could not start its summary.', {
@@ -431,6 +434,7 @@ export function useRecordingStop(
       setIsRecordingDisabled(false);
     } finally {
       // Always reset the guard flag when done
+      await invoke('meeting_save_finished', { complete }).catch(() => {});
       stopInProgressRef.current = false;
     }
   }, [

@@ -7,6 +7,7 @@ import { getDefaultReactSlashMenuItems, SuggestionMenuController, useCreateBlock
 import { BlockNoteView } from '@blocknote/shadcn';
 import '@blocknote/core/fonts/inter.css';
 import '@blocknote/shadcn/style.css';
+import { useLiveContent } from '@/lib/live-content';
 import { NOTE_TEMPLATES } from '@/lib/notes-editing';
 
 // Dead simple: the "/" menu offers only what you need in a meeting, plus the templates.
@@ -52,7 +53,9 @@ export function NotesBox({ value, onChange }: Props) {
     onChange(md);
   };
 
-  const templateItems = NOTE_TEMPLATES.map(t => ({
+  const templates = new Map(NOTE_TEMPLATES.map(t => [t.key, t]));
+  for (const item of useLiveContent()?.noteTemplates ?? []) templates.set(item.key, item);
+  const templateItems = Array.from(templates.values(), t => ({
     title: t.label,
     subtext: 'Meeting template',
     group: 'Templates',

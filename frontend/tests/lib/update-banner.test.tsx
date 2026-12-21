@@ -83,8 +83,8 @@ test('the sidebar and Home share signed updates and wait until recording saves',
 
   let renderer: ReactTestRenderer | undefined;
   try {
-    const { UpdateNotice, UpdateBanner, SidebarUpdateBadge } = await import('../../src/components/UpdateNotice');
-    const render = (collapsed = true) => <UpdateNotice><SidebarUpdateBadge collapsed={collapsed} /><UpdateBanner /></UpdateNotice>;
+    const { UpdateNotice, UpdateBanner, UpdateAction, SidebarUpdateBadge } = await import('../../src/components/UpdateNotice');
+    const render = (collapsed = true) => <UpdateNotice><SidebarUpdateBadge collapsed={collapsed} /><UpdateBanner /><UpdateAction /></UpdateNotice>;
     const checkFromMenu = () => window.dispatchEvent(new Event('check-updates-from-tray'));
     await act(async () => { renderer = create(render()); });
     expect(renderer!.toJSON()).toBeNull();
@@ -143,6 +143,12 @@ test('the sidebar and Home share signed updates and wait until recording saves',
     await act(async () => { await start(); });
     expect(badge('9.9.10')).toBeUndefined();
     expect(badge('9.9.11')).toBeDefined();
+    // Windows now stages its verified installer, but never invokes install on a timer.
+    expect(download).toHaveBeenCalledTimes(2);
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(restart).not.toHaveBeenCalled();
+    expect(badge('9.9.11')?.props.title).toContain('Installs when you quit Graphite.');
+    expect(renderer!.root.findAllByType('section')).toHaveLength(0);
 
     // A failed user-requested installation must allow recovery without endlessly
     // retrying or reusing the old package, even after a manual update check.

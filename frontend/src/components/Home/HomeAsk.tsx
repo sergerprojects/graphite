@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, ChevronDown, Clock3, Copy, Sparkles, X } from 'lucide-react';
-import { RecipeLibrary, type Recipe } from './RecipeLibrary';
+import { RecipeLibrary, useRecipes, type Recipe } from './RecipeLibrary';
 import { EmailComposer, emailFormat } from './EmailComposer';
 import { useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
@@ -180,17 +180,18 @@ function Conversation({ events, expanded, close, onHint }: {
       if (mine === generation.current) setBusy(false);
     }
   };
-  const prep = () => {
+  const recipes = useRecipes(selected?.name);
+  const prep = (prompt: string) => {
     if (!next) return;
     const people = next.attendees.filter(a => !a.is_self).map(a => a.name).join(', ');
-    void ask('Prepare a brief for ' + next.summary + (people ? ' with ' + people : '') +
-      '. Include relevant decisions, open items and questions. Say if there is no prior context.', range, next.summary + ' ' + people);
+    void ask(prompt + ' Meeting: ' + next.summary + (people ? ' with ' + people : '') +
+      '. Say if there is no prior context.', range, next.summary + ' ' + people);
   };
   const runRecipe = (recipe: Recipe) => {
     switch (recipe.action) {
       case 'todos': return void ask(recipe.prompt, 'week', 'action items next steps due owner follow up');
       case 'summary': return void ask(recipe.prompt, range, '');
-      case 'prep': return prep();
+      case 'prep': return prep(recipe.prompt);
       case 'email':
       case 'slack':
         return void ask(recipe.prompt + (last ? ' Base it on the last answer.' : ''), range, '', !!last, recipe.action === 'email');
@@ -249,11 +250,12 @@ function Conversation({ events, expanded, close, onHint }: {
       {!review && <div className="mb-3 flex flex-wrap gap-1.5">
         {input.trim() && !emailMode && <button className={chip} disabled={!ready}
           onClick={() => void ask(input, range, input, !!last, true)}>Use prompt for email</button>}
-        {!last ? <>
-          <button className={chip} disabled={!ready} onClick={() => void ask('List my to-dos this week with owners and due dates. Separate other people’s tasks.', 'week', 'action items next steps due owner follow up')}>This week’s to-dos</button>
-          <button className={chip} disabled={!ready} onClick={() => void ask('Summarize recent conversations, key decisions and open items.', range, '')}>{selected ? 'Summarize folder' : 'Summarize recent meetings'}</button>
-          <button className={chip} disabled={!ready || !next} title={next?.summary ?? 'No upcoming meeting'} onClick={prep}>Prep next meeting</button>
-        </> : (['Slack message','email'] as const).map(kind => <button key={kind} className={chip} disabled={!ready} onClick={() => void ask('Draft a concise follow-up ' + kind + ' based on the last answer. Include next steps.', range, '', true, kind === 'email')}>Draft {kind}</button>)}
+        {recipes.filter(r => last ? r.action === 'slack' || r.action === 'email'
+          : r.action === 'todos' || r.action === 'summary' || r.action === 'prep').map(r => (
+          <button key={r.id} className={chip} disabled={!ready || (r.action === 'prep' && !next)}
+            title={r.action === 'prep' ? next?.summary ?? 'No upcoming meeting' : r.prompt}
+            onClick={() => runRecipe(r)}>{r.name}</button>
+        ))}
         <RecipeLibrary disabled={!ready} hasNext={!!next} folderName={selected?.name} seed={input || last?.question || ''} onRun={runRecipe} />
       </div>}
       <form onSubmit={e => { e.preventDefault(); void ask(input,range,last ? last.question + ' ' + input : input, false, emailMode); }} className="flex items-center gap-2 rounded-xl border border-gray-200 px-3 py-1.5 focus-within:border-ring">

@@ -2,6 +2,7 @@
 
 if (process.env.NEXT_PUBLIC_MOCK_TAURI && typeof window !== 'undefined') { require('@/lib/dev-tauri-mock') }
 
+import { useLiveContent } from '@/lib/live-content';
 import { AppShortcuts } from '@/components/AppShortcuts';
 import './globals.css'
 import { useApplyAppearance, useColorScheme } from '@/lib/appearance'
@@ -91,6 +92,7 @@ function AppShell({
 }: {
   children: React.ReactNode
 }) {
+  useLiveContent();
   const [showOnboarding, setShowOnboarding] = useState(false)
   const [onboardingCompleted, setOnboardingCompleted] = useState(false)
 

@@ -63,6 +63,7 @@ export function HealthSettings() {
             {update?.release
               ? `Graphite ${update.release.version} ${update.release.installed ? 'is ready' : 'is available'}`
               : update?.checkMessage ?? 'Graphite checks for updates automatically.'}
+            {update?.release?.staged && !update.error && <p>Installs when you quit Graphite after your meeting is saved.</p>}
             {update?.release && update.checkMessage && <p>{update.checkMessage}</p>}
             {update?.release && update.meetingBusy && <p>Update after your meeting is saved.</p>}
             {update?.error && <p className="text-red-700">{update.error}</p>}

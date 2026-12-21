@@ -21,24 +21,58 @@ export function isValidPrompt(p: unknown): p is SavedPrompt {
     && x.label.trim() !== '' && x.question.trim() !== '';
 }
 
-export function loadPrompts(): SavedPrompt[] {
-  if (typeof window === 'undefined') return DEFAULT_PROMPTS;
+// Older copies stored a full list. Infer edits and removals against the shipped
+// defaults once, so a refreshed catalog cannot resurrect a deleted question.
+const preferencesKey = 'graphite.chatPrompts.v2';
+type Preferences = { hidden: string[]; custom: SavedPrompt[] };
+
+function preferences(): Preferences {
+  const current = window.localStorage.getItem(preferencesKey);
+  if (current) {
+    const prefs = JSON.parse(current);
+    if (Array.isArray(prefs?.hidden) && Array.isArray(prefs?.custom) && prefs.custom.every(isValidPrompt)) return prefs;
+  }
+  const list = JSON.parse(window.localStorage.getItem(KEY) ?? 'null');
+  return Array.isArray(list) && list.every(isValidPrompt)
+    ? differences(list, DEFAULT_PROMPTS, []) : { hidden: [], custom: [] };
+}
+
+function differences(list: SavedPrompt[], defaults: SavedPrompt[], previous: string[]): Preferences {
+  const ids = new Set(list.map(p => p.id));
+  const hidden = [...new Set([...previous, ...defaults.map(p => p.id)])].filter(id => !ids.has(id));
+  const custom = list.filter(p => !defaults.some(d => d.id === p.id && d.label === p.label && d.question === p.question));
+  return { hidden, custom };
+}
+
+export function promptDefaults(updates: SavedPrompt[] = []): SavedPrompt[] {
+  return Array.from(new Map([...DEFAULT_PROMPTS, ...updates].map(p => [p.id, p])).values());
+}
+
+export function loadPrompts(defaults = DEFAULT_PROMPTS): SavedPrompt[] {
+  if (typeof window === 'undefined') return defaults;
   try {
-    const raw = window.localStorage.getItem(KEY);
-    if (!raw) return DEFAULT_PROMPTS;
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) && parsed.every(isValidPrompt) ? parsed : DEFAULT_PROMPTS;
+    const { hidden, custom } = preferences();
+    return promptDefaultsFromPreferences(defaults, hidden, custom);
   } catch {
-    return DEFAULT_PROMPTS;
+    return defaults;
   }
 }
 
-export function savePrompts(list: SavedPrompt[]): void {
-  window.localStorage.setItem(KEY, JSON.stringify(list.filter(isValidPrompt)));
+function promptDefaultsFromPreferences(defaults: SavedPrompt[], hidden: string[], custom: SavedPrompt[]) {
+  const merged = new Map(defaults.filter(p => !hidden.includes(p.id)).map(p => [p.id, p]));
+  for (const item of custom) merged.set(item.id, item);
+  return Array.from(merged.values());
+}
+
+export function savePrompts(list: SavedPrompt[], defaults = DEFAULT_PROMPTS): void {
+  let hidden: string[] = [];
+  try { hidden = preferences().hidden; } catch { /* Replace corrupt preferences on edit. */ }
+  window.localStorage.setItem(preferencesKey, JSON.stringify(differences(list.filter(isValidPrompt), defaults, hidden)));
   window.dispatchEvent(new Event('graphite-prompts-changed'));
 }
 
 export function resetPrompts(): void {
+  window.localStorage.removeItem(preferencesKey);
   window.localStorage.removeItem(KEY);
   window.dispatchEvent(new Event('graphite-prompts-changed'));
 }

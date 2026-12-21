@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { ArrowDownToLine } from 'lucide-react';
 import { toast } from 'sonner';
 import { invoke } from '@tauri-apps/api/core';
-import type { Update } from '@tauri-apps/plugin-updater';
+import type { StagedUpdate as Update } from '@/lib/updater';
 import { checkForUpdate } from '@/lib/beta';
 import { openExternal } from '@/lib/chat';
 import { findUpdate, restartGraphite } from '@/lib/updater';
@@ -21,6 +21,7 @@ const RETRY_WHILE_BUSY = 10 * 60 * 1000;
 interface Release {
   version: string;
   installed?: boolean;
+  staged?: boolean;
   downloadUrl?: string;
 }
 
@@ -105,7 +106,7 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
         setProblem(issue && update ? recovery(issue, update, host.current, await location) : null);
       }
       found.current = update;
-      const next = update ? { version: update.version, installed: installed.current === update.version } : null;
+      const next = update ? { version: update.version, staged: downloaded.current === update, installed: installed.current === update.version } : null;
       void invoke('set_update_ready', { version: update?.version ?? null }).catch(() => {});
       setRelease(next);
       return next;
@@ -115,6 +116,7 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
       if (applying || busy.current) return;
       applying = true;
       setUpdating(true);
+      let held = false;
       let stage: UpdateStage = 'recording';
       try {
         if (!(await canApply())) return;
@@ -131,11 +133,12 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
           if (source === 'disk image' || source === 'translocated') throw new Error('App location');
           if (downloaded.current !== update) {
             stage = 'download';
-            await update.download(undefined, { timeout: 300000 });
+            await update.download();
+            if (alive) setRelease({ version: update.version, staged: true });
             downloaded.current = update;
           }
           // Replacing the running Mac bundle can invalidate its capture permissions.
-          // Background checks may download, but installation requires Update and restart.
+          // Leave the verified package with the native quit handler.
           if (!restart) return;
           stage = 'recording';
           if (!alive || !(await canApply())) return;
@@ -143,16 +146,25 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
           // Windows may exit during install, before its promise resolves.
           if (host.current === 'windows') rememberAttempt(update, 'installed');
           await update.install();
+          held = true;
           rememberAttempt(update, 'installed');
           installed.current = update.version;
           if (alive) setRelease({ version: update.version, installed: true });
         }
         stage = 'recording';
         if (restart && host.current !== 'windows' && alive && await canApply()) {
+          if (!held) {
+            await invoke('guard_update_restart');
+            held = true;
+          }
           stage = 'restart';
           await restartGraphite();
         }
       } catch (error) {
+        if (String(error).includes('Meeting still active')) {
+          toast('Wait for your meeting and summary to save before updating.');
+          return;
+        }
         const update = found.current;
         if (alive && update) {
           const source = await location;
@@ -170,6 +182,7 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
           toast.error('Couldn’t check for updates. Check your connection to GitHub.');
         }
       } finally {
+        if (held) await invoke('release_install_guard').catch(() => {});
         applying = false;
         if (alive) setUpdating(false);
       }
@@ -183,8 +196,8 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
           return;
         }
         const latest = await getLatest();
-        // Windows installation exits Graphite, so only act there on a user's click.
-        if (alive && latest && found.current && host.current === 'macos' && blocked.current !== latest.version) {
+        // Background checks only stage signed bytes, including on Windows.
+        if (alive && latest && found.current && (host.current === 'macos' || host.current === 'windows') && blocked.current !== latest.version) {
           if (!busy.current) await apply(false);
           if (downloaded.current !== found.current && installed.current !== latest.version && blocked.current !== latest.version) next = RETRY_WHILE_BUSY;
         }
@@ -221,6 +234,8 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
       }
     };
 
+    const explainQuit = () => toast('Finish recording and wait for your meeting and summary to save before quitting.');
+    window.addEventListener('quit-meeting-busy', explainQuit);
     const fromMenu = () => {
       if (busy.current) {
         toast('Finish saving the meeting before updating.');
@@ -236,6 +251,7 @@ export function UpdateNotice({ children }: { children: ReactNode }) {
     timer = setTimeout(tick, 8000);
     return () => {
       alive = false;
+      window.removeEventListener('quit-meeting-busy', explainQuit);
       clearTimeout(timer);
       window.removeEventListener('update-and-restart-from-tray', fromMenu);
       window.removeEventListener('check-updates-from-tray', checkFromMenu);
@@ -260,6 +276,7 @@ function ReleaseDetails({ update }: { update: UpdateState & { release: Release }
   return (
     <div role="status">
       <p className="text-sm font-medium text-stone-900">{releaseMessage(update.release)}</p>
+      {update.release.staged && !update.error && <p className="text-xs text-stone-600">Installs when you quit Graphite.</p>}
       {update.meetingBusy && <p className="text-xs text-stone-600">Update after your meeting is saved.</p>}
       {update.error && <p className="text-xs text-red-700">{update.error}</p>}
     </div>
@@ -301,7 +318,7 @@ export function UpdateAction() {
 export function SidebarUpdateBadge({ collapsed }: { collapsed: boolean }) {
   const update = useUpdateNotice();
   if (!update?.release) return null;
-  const label = releaseMessage(update.release);
+  const label = releaseMessage(update.release) + (update.release.staged && !update.error ? '. Installs when you quit Graphite.' : '');
   return (
     <div className={collapsed ? 'flex w-full justify-center pb-1 pt-0.5' : 'ml-auto pr-1'}>
       <Popover>
@@ -327,7 +344,8 @@ export function SidebarUpdateBadge({ collapsed }: { collapsed: boolean }) {
 
 export function UpdateBanner() {
   const update = useUpdateNotice();
-  if (!update?.release) return null;
+  // Healthy updates need no action. Keep the manual controls in Settings and the sidebar.
+  if (!update?.release || (!update.error && !update.release.downloadUrl && !update.release.installed)) return null;
   return (
     <section aria-label="Graphite update" className="shrink-0 border-y border-stone-200 bg-stone-100 px-4 py-2 sm:px-6">
       <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2">

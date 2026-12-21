@@ -1,3 +1,4 @@
+mod quit_update;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex as StdMutex;
@@ -65,6 +66,7 @@ pub mod openrouter;
 pub mod parakeet_engine;
 pub mod state;
 pub mod summary;
+mod live_content;
 pub mod tray;
 pub mod utils;
 pub mod whisper_engine;
@@ -507,6 +509,7 @@ pub fn run() {
         .manage(audio::init_system_audio_state())
         .manage(summary::summary_engine::ModelManagerState(Arc::new(tokio::sync::Mutex::new(None))))
         .setup(|_app| {
+            live_content::restore(_app.handle());
             #[cfg(target_os = "macos")]
             tray::apply_zoom(_app.handle(), "restore");
             #[cfg(target_os = "windows")]
@@ -678,6 +681,12 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            quit_update::meeting_save_finished,
+            quit_update::stage_quit_update,
+            quit_update::discard_quit_update,
+            quit_update::install_staged_update,
+            quit_update::release_install_guard,
+            quit_update::guard_update_restart,
             start_recording,
             stop_recording,
             is_recording,
@@ -820,6 +829,8 @@ pub fn run() {
             summary::commands::api_detect_transcript_summary_language,
             summary::commands::api_cancel_summary,
             // Template commands
+            live_content::cached_live_content,
+            live_content::refresh_live_content,
             summary::template_commands::api_list_templates,
             summary::template_commands::api_get_template_details,
             summary::template_commands::api_validate_template,
@@ -1007,6 +1018,9 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => {
                     tray::focus_main_window(_app_handle);
+                }
+                tauri::RunEvent::ExitRequested { api, code, .. } if quit_update::ordinary_quit(code) => {
+                    quit_update::request(_app_handle, api);
                 }
                 tauri::RunEvent::Exit => {
                     log::info!("Application exiting, cleaning up resources...");

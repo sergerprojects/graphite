@@ -7,6 +7,8 @@ mock.module('next/navigation', () => ({ useRouter: () => ({ push }) }));
 mock.module('../../src/hooks/useMeetingAi', () => ({ useMeetingAi: () => ({
   provider, label: provider, loading: false, connection: { status: 'ready' },
 }) }));
+let updates: {id: string; name: string; prompt: string}[] = [];
+mock.module('../../src/lib/live-content', () => ({ useLiveContent: () => ({ recipes: updates }) }));
 const { HomeAsk, bounds } = await import('../../src/components/Home/HomeAsk');
 const event = {summary:'Orchid review',start:new Date(Date.now()+3600000).toISOString(),attendees:[{name:'Pat'}]} as CalendarEvent;
 const source = { id:'a', title:'Orchid', date:'2026-12-11', excerpt:'Private fictional excerpt' };
@@ -27,7 +29,7 @@ const click = async (text:string) => {
   await act(async()=>{await b!.props.onClick();});
 };
 beforeEach(async()=>{
-  saved=''; provider='local'; empty=false; invoke.mockClear();
+  updates=[]; saved=''; provider='local'; empty=false; invoke.mockClear();
   Object.defineProperty(globalThis,'window',{configurable:true,value:Object.assign(new EventTarget(),{__TAURI_INTERNALS__:{invoke}})});
   Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:()=>saved||null,setItem:(_:string,s:string)=>{saved=s;}}});
   await act(async()=>{renderer=create(<HomeAsk events={[event]} />);});
@@ -145,4 +147,12 @@ test('a typed prompt can produce a draft without opening the mail app',async()=>
   expect(invoke.mock.calls.at(-1)?.[1].question).toContain('Thank the design team');
   expect(renderer.root.findByProps({'aria-label':'Email body'}).props.value).toBe('Draft summary [1]');
   expect(invoke.mock.calls.some(([c])=>c==='open_email_draft')).toBe(false);
+});
+
+test('updated prep chip uses the new prompt and retains calendar scope', async () => {
+  updates = [{id: 'prep', name: 'Brief me', prompt: 'Explain open issues.'}];
+  await click('Ask across');
+  await click('Brief me');
+  expect(invoke.mock.calls.at(-2)?.[1].query).toContain('Orchid review Pat');
+  expect(invoke.mock.calls.at(-1)?.[1].question).toContain('Explain open issues.');
 });

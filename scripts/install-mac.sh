@@ -42,8 +42,9 @@ APP="$ROOT/target/release/bundle/macos/Graphite.app"
 [ -d "$APP" ] || fail "bundle not found at $APP - read the build output above"
 
 echo "==> 4/4 install to /Applications"
-osascript -e 'tell application "Graphite" to quit' >/dev/null 2>&1 || true
-for _ in $(seq 1 15); do pgrep -x graphite >/dev/null || break; sleep 1; done
+if pgrep -ix graphite >/dev/null; then
+  fail "Finish saving your recording, quit Graphite, and retry."
+fi
 if [ -d /Applications/Graphite.app ]; then
   mkdir -p "$HOME/graphite-backup"
   rm -rf "$HOME/graphite-backup/graphite-previous.app"

@@ -8,19 +8,19 @@ if (-not [Environment]::Is64BitOperatingSystem) { throw 'Graphite needs 64-bit W
 $url = 'https://github.com/sergerprojects/graphite/releases/latest/download/Graphite-windows-x64-setup.exe'
 $file = Join-Path $env:TEMP 'Graphite-windows-x64-setup.exe'
 
-Write-Host 'Downloading Graphite...'
-try {
-  Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing
-} catch {
-  # The newest release has no Windows build yet: use the newest build of main.
-  Invoke-WebRequest -Uri 'https://github.com/sergerprojects/graphite/releases/download/windows-beta/Graphite-windows-x64-setup.exe' -OutFile $file -UseBasicParsing
+function Assert-GraphiteClosed {
+  if (Get-Process -Name 'Graphite' -ErrorAction SilentlyContinue) {
+    throw 'Finish and save your recording, then quit Graphite and try again.'
+  }
 }
+Assert-GraphiteClosed
+Write-Host 'Downloading Graphite...'
+Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing
 Unblock-File $file
-
+Assert-GraphiteClosed
 Write-Host 'Installing...'
-Get-Process -Name 'Graphite' -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Process -FilePath $file -ArgumentList '/S' -Wait
+$installer = Start-Process -FilePath $file -ArgumentList '/S' -Wait -PassThru
 Remove-Item $file -ErrorAction SilentlyContinue
+if ($installer.ExitCode -ne 0) { throw 'Installation stopped. Check that Graphite is closed and retry.' }
 
 Write-Host 'Done. Open Graphite from the Start menu.'
-Write-Host "Tip: summaries and chat use Claude Code (claude.com/claude-code). Install it and run 'claude' once to sign in."

@@ -95,10 +95,12 @@ fn load_custom_template(template_id: &str) -> Option<String> {
 pub fn get_template(template_id: &str) -> Result<Template, String> {
     info!("Loading template: {}", template_id);
 
-    // Try custom template first, then bundled, then built-in
+    // Custom templates override live defaults, bundled resources and built-ins
     let json_content = if let Some(custom_content) = load_custom_template(template_id) {
         debug!("Using custom template for '{}'", template_id);
         custom_content
+    } else if let Some(updated) = crate::live_content::template(template_id) {
+        return Ok(updated);
     } else if let Some(bundled_content) = load_bundled_template(template_id) {
         debug!("Using bundled template for '{}'", template_id);
         bundled_content
@@ -193,7 +195,9 @@ pub fn list_template_ids() -> Vec<String> {
         }
     }
 
+    ids.extend(crate::live_content::template_ids());
     ids.sort();
+    ids.dedup();
     ids
 }
 

@@ -5,7 +5,8 @@ import { ArrowUp, Maximize2, Minimize2, SquarePen, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { createPortal } from 'react-dom';
 import { askMeeting, type ChatTurn } from '@/lib/chat';
-import { SavedPrompt, loadPrompts } from '@/lib/prompts';
+import { useLiveContent } from '@/lib/live-content';
+import { SavedPrompt, promptDefaults, loadPrompts } from '@/lib/prompts';
 import { ShareToSlack } from '@/components/Slack/ShareToSlack';
 import { ChatProviderConnection } from '@/components/AI/ChatProviderConnection';
 import { AIProviderSettings } from '@/components/AI/AIProviderSettings';
@@ -46,16 +47,17 @@ export function LiveChat({ getTranscript, notes, title, attendees, finished = fa
   useEffect(() => {
     if (dock?.open) inputRef.current?.focus({ preventScroll: true });
   }, [dock?.open]);
+  const updates = useLiveContent()?.prompts;
   const [prompts, setPrompts] = useState<SavedPrompt[]>([]);
   const { provider, label, loading, connection } = useMeetingAi();
   const canAsk = !busy && provider !== null && connection.status === 'ready';
 
   useEffect(() => {
-    const load = () => setPrompts(loadPrompts());
+    const load = () => setPrompts(loadPrompts(promptDefaults(updates)));
     load();
     window.addEventListener('graphite-prompts-changed', load);
     return () => window.removeEventListener('graphite-prompts-changed', load);
-  }, []);
+  }, [updates]);
 
   useEffect(() => {
     const scroller = messagesRef.current;

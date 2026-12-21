@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import Image from 'next/image';
+import { ReleaseNotes } from './ReleaseNotes';
 import { getVersion } from '@tauri-apps/api/app';
 import { MergeMeetingsDialog, useMergeDrag } from "./MergeMeetingsDialog";
 import { Merge, Ellipsis, FileText, Settings, PanelLeftClose, PanelLeftOpen, Home, Trash2, Mic, AudioLines, Pencil, NotebookPen, Upload } from 'lucide-react';
@@ -696,7 +697,7 @@ const Sidebar: React.FC = () => {
           <div className={`flex items-center ${isCollapsed ? 'flex-col gap-1 p-1' : 'gap-1 px-2 pb-0.5 pt-1.5'}`}>
             <Image src="/icon_32x32@2x.png" alt="Graphite" width={20} height={20} className="rounded-md" />
             <FeedbackLink collapsed={isCollapsed} />
-            {!isCollapsed && appVersion && <span className="ml-auto text-xs text-gray-400">v{appVersion}</span>}
+            {!isCollapsed && appVersion && <ReleaseNotes version={appVersion} />}
           </div>
         </footer>
       </div>

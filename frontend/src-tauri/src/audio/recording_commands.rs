@@ -45,6 +45,10 @@ static IS_RECORDING: AtomicBool = AtomicBool::new(false);
 /// and surfaces a spurious "Microphone fallback failed" toast.
 static IS_RECORDING_STOPPING: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn capture_busy() -> bool {
+    IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst)
+}
+
 /// Recording is live and not being torn down — the only state in which the
 /// mic-disconnect fallback should run or report.
 fn recording_live() -> bool {
@@ -331,6 +335,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
+    let _startup = crate::quit_update::activity()?;
     info!(
         "Starting recording with default devices, meeting: {:?}",
         meeting_name
@@ -522,6 +527,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
+    let _startup = crate::quit_update::activity()?;
     info!(
         "Starting recording with specific devices: mic={:?}, system={:?}, meeting={:?}",
         mic_device_name, system_device_name, meeting_name
@@ -1070,6 +1076,7 @@ pub async fn stop_recording<R: Runtime>(
 
     // Set recording flag to false
     info!("🔍 Setting IS_RECORDING to false");
+    crate::quit_update::saving();
     IS_RECORDING.store(false, Ordering::SeqCst);
     // IS_RECORDING_STOPPING is cleared by stopping on scope exit.
 

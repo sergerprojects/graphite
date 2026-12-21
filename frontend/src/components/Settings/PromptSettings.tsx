@@ -4,19 +4,28 @@ import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { SavedPrompt, loadPrompts, newPromptId, resetPrompts, savePrompts } from '@/lib/prompts';
+import { useLiveContent } from '@/lib/live-content';
+import { SavedPrompt, promptDefaults, loadPrompts, newPromptId, resetPrompts, savePrompts } from '@/lib/prompts';
 
 /** Edit the quick questions shown above the meeting chat. */
 export function PromptSettings() {
+  const updates = useLiveContent()?.prompts;
   const [list, setList] = useState<SavedPrompt[]>([]);
 
   useEffect(() => {
-    setList(loadPrompts());
-  }, []);
+    setList(previous => {
+      const refreshed = loadPrompts(promptDefaults(updates));
+      // A field may be temporarily blank between keystrokes.
+      for (const [index, row] of previous.entries()) {
+        if (!row.label.trim() || !row.question.trim()) refreshed.splice(index, 0, row);
+      }
+      return refreshed;
+    });
+  }, [updates]);
 
   const update = (next: SavedPrompt[]) => {
     setList(next);
-    savePrompts(next);
+    savePrompts(next, promptDefaults(updates));
   };
 
   return (
@@ -64,7 +73,7 @@ export function PromptSettings() {
           variant="ghost"
           onClick={() => {
             resetPrompts();
-            setList(loadPrompts());
+            setList(loadPrompts(promptDefaults(updates)));
           }}
         >
           Restore the originals

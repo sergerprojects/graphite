@@ -3710,7 +3710,7 @@ dependencies = [
 
 [[package]]
 name = "meetily"
-version = "0.9.58"
+version = "0.9.59"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3740,6 +3740,7 @@ dependencies = [
  "lazy_static",
  "log",
  "memory-stats",
+ "minisign-verify",
  "ndarray",
  "nnnoiseless",
  "objc",
